@@ -3448,8 +3448,9 @@ export function InPlaceParagraphEditor({
     const ascentBp = anchor.font_ascent_bp && anchor.font_ascent_bp > 0
       ? anchor.font_ascent_bp
       : anchor.font_size_bp * 0.85;
-    const caretTopBp = line.baseline_y_bp - ascentBp;
-    const caretHeightBp = anchor.font_size_bp * 1.15;
+    const topOffsetBp = Math.max(ascentBp, anchor.font_size_bp * 0.84) + anchor.font_size_bp * 0.06;
+    const caretTopBp = line.baseline_y_bp - topOffsetBp;
+    const caretHeightBp = anchor.font_size_bp * 1.08;
     const caretCenterY = line.baseline_y_bp - anchor.font_size_bp * 0.35;
     return (
       <div
@@ -3464,7 +3465,7 @@ export function InPlaceParagraphEditor({
             top: `${(caretTopBp / pageSize[1]) * 100}%`,
             height: `${(caretHeightBp / pageSize[1]) * 100}%`,
           }}
-          className="pdf-caret pointer-events-none absolute w-[1.5px] -translate-x-[0.5px] bg-[#111]"
+          className="pdf-caret pointer-events-none absolute w-[2px] -translate-x-[1px] rounded-full bg-brand shadow-[0_0_4px_rgba(5,150,105,0.3)]"
         />
         {imeComposingText && (
           <div
@@ -3729,6 +3730,7 @@ export function InPlaceParagraphEditor({
           textIndent: !isLineLocked && anchor.first_line_indent_bp > 0.5 ? `${anchor.first_line_indent_bp * scale}px` : undefined,
           textAlign: isLineLocked ? "left" : (anchor.text_align ?? "justify"),
           textAlignLast: isLineLocked ? "left" : ((anchor.text_align ?? "justify") === "center" ? "center" : "left"),
+          caretColor: "var(--brand)",
         }}
         className={cn(
           "relative m-0 size-full bg-white p-0 text-[#111] whitespace-pre-wrap break-words outline-none select-text [&_sup]:leading-none [&_sub]:leading-none",
