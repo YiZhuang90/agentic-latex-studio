@@ -940,6 +940,173 @@ class PDFTests(TemporaryCase):
         self.assertEqual(sub_res["phrase_tex"], "Facility")
         self.assertTrue(sub_res["direct_editable"])
 
+    def test_direct_edit_mid_paragraph_note_figure_caption_and_table_cells(self):
+        workspace = self.directory / "jfm_floats"
+        workspace.mkdir()
+        tex_path = workspace / "main_v2.tex"
+        tex_source = (
+            "\\documentclass[lineno]{jfm}\n"
+            "\\newcommand{\\note}[1]{{\\color{red}[#1]}}\n"
+            "\\newcommand{\\Rey}{Re}\n"
+            "\\begin{document}\n"
+            "For each curvature the tube was bent against a machined guide wall; $\\delta = d/D$ is therefore set by the machining of the wall. "
+            "\\note{Length of the curved section for each $\\delta$ (for $\\delta$-25 the circumference is 5\\,m, so it must be shorter than the tube) "
+            "and the arc length between the start of the curvature and the trigger.} "
+            "Because the puff statistics are the only quantity compared between curvatures, the tube, the pump, the detectors and the trigger are identical throughout.\n"
+            "\n"
+            "\\begin{figure}\n"
+            "  \\centering\n"
+            "  \\includegraphics[width=0.7\\textwidth]{Setup-schematic_v2}\n"
+            "  \\caption{Schematic of the facility. The test section is a circular arc of radius $R$ formed by a machined guide wall; the perturbation pin and detectors all lie within the curved section.}\n"
+            "  \\label{fig:setup}\n"
+            "\\end{figure}\n"
+            "\n"
+            "\\begin{table}\n"
+            "  \\begin{center}\n"
+            "  \\begin{tabular}{lccccc}\n"
+            "    $\\delta \\times 10^{4}$ & $\\Rey$ & $N$ at $250d$ / $625d$ / $1000d$ & survival $250d\\to625d$ & survival $625d\\to1000d$ & difference \\\\[3pt]\n"
+            "    2    & 2035 & 285 / 208 / 153 & $0.730 \\pm 0.026$ & $0.736 \\pm 0.031$ & $0.1\\sigma$ \\\\\n"
+            "    12.5 & 2170 & 377 / 276 / 208 & $0.732 \\pm 0.023$ & $0.754 \\pm 0.026$ & $0.6\\sigma$ \\\\\n"
+            "  \\end{tabular}\n"
+            "  \\caption{Test of memoryless decay. Number of puffs passing three detectors at $250d$, $625d$ and $1000d$.}\n"
+            "  \\label{tab:memory}\n"
+            "  \\end{center}\n"
+            "\\end{table}\n"
+            "\\end{document}\n"
+        )
+        tex_path.write_text(tex_source, encoding="utf-8")
+        lines_list = tex_source.splitlines()
+        line_note_para = next(i + 1 for i, ln in enumerate(lines_list) if r"\note{Length of the curved section" in ln)
+        line_fig_cap = next(i + 1 for i, ln in enumerate(lines_list) if r"\caption{Schematic of the facility." in ln)
+        line_tbl_row = next(i + 1 for i, ln in enumerate(lines_list) if "2035 & 285" in ln)
+        line_tbl_cap = next(i + 1 for i, ln in enumerate(lines_list) if r"\caption{Test of memoryless decay." in ln)
+
+        def sp(pt):
+            return round(pt * 65536 * 72.27 / 72)
+
+        sync_path = workspace / "studio.synctex.gz"
+        sync_rows = [
+            "SyncTeX Version:1",
+            "Input:1:./main_v2.tex",
+            "Magnification:1000", "Unit:1",
+            "X Offset:0", "Y Offset:0",
+            "Content:", "{1",
+            f"(1,{line_note_para}:{sp(50)},{sp(120)}:{sp(400)},{sp(40)},{sp(4)}",
+            f"x1,{line_note_para}:{sp(80)},{sp(105)}", ")",
+            f"(1,{line_fig_cap}:{sp(50)},{sp(220)}:{sp(400)},{sp(30)},{sp(4)}",
+            f"x1,{line_fig_cap}:{sp(80)},{sp(205)}", ")",
+            f"(1,{line_tbl_row}:{sp(50)},{sp(320)}:{sp(400)},{sp(30)},{sp(4)}",
+            f"x1,{line_tbl_row}:{sp(80)},{sp(305)}", ")",
+            f"(1,{line_tbl_cap}:{sp(50)},{sp(380)}:{sp(400)},{sp(20)},{sp(4)}",
+            f"x1,{line_tbl_cap}:{sp(80)},{sp(370)}", ")",
+            "}1",
+        ]
+        with gzip.open(sync_path, "wt", encoding="utf-8") as stream:
+            stream.write("\n".join(sync_rows))
+
+        index = SyncIndex(tex_path, sync_path, source_root=workspace)
+
+        # 1. Screenshot 6: partial drag inside mid-paragraph \note{...} stays inside \note{...}
+        note_res = index.inverse(1, 80, 105, [50, 95, 110, 12], "gth between the")
+        self.assertEqual(note_res["phrase_tex"], "length between the")
+        self.assertLess(len(note_res["phrase_tex"]), 30)
+        self.assertTrue(note_res["direct_editable"])
+
+        note_end_partial = index.inverse(1, 80, 105, [50, 95, 110, 12], "between the sta")
+        self.assertEqual(note_end_partial["phrase_tex"], "between the start")
+        self.assertTrue(note_end_partial["direct_editable"])
+
+        # 2. Screenshot 7: Figure \caption{...} unwraps out of \begin{figure}...\end{figure}
+        for cap_query in ("Schematic of the facility.", "Figure 1: Schematic of the facility.", "Figure 1. Schematic of the facility."):
+            with self.subTest(cap_query=cap_query):
+                fig_res = index.inverse(1, 80, 205, [50, 195, 180, 12], cap_query)
+                self.assertEqual(fig_res["phrase_tex"], "Schematic of the facility.")
+                self.assertTrue(fig_res["direct_editable"])
+
+        # 3. Table cells & table caption never cross '&' or '\\'
+        tbl_int = index.inverse(1, 80, 305, [50, 295, 40, 12], "2035")
+        self.assertEqual(tbl_int["phrase_tex"], "2035")
+        self.assertTrue(tbl_int["direct_editable"])
+
+        tbl_math = index.inverse(1, 80, 305, [50, 295, 80, 12], "0.730 ± 0.026")
+        self.assertEqual(tbl_math["phrase_tex"], r"$0.730 \pm 0.026$")
+        self.assertTrue(tbl_math["is_math"])
+        self.assertEqual(tbl_math["math_inner"], r"0.730 \pm 0.026")
+
+        tbl_cap = index.inverse(1, 80, 370, [50, 360, 180, 12], "Table 1: Test of memoryless decay.")
+        self.assertEqual(tbl_cap["phrase_tex"], "Test of memoryless decay.")
+        self.assertTrue(tbl_cap["direct_editable"])
+
+        # Cross-cell selection must never slice across '&'
+        cross_cell = index.inverse(1, 80, 305, [50, 295, 120, 12], "2035 285")
+        self.assertNotEqual(cross_cell["phrase_tex"], "2035 & 285")
+
+    def test_conversation_uuid_meta_resolves_workspace_with_strict_isolation(self):
+        from contextlib import closing
+        import sqlite3
+        from server.mcp_server import dispatch
+        from server.projects import resolve_conversation_workspace
+
+        agy_dir = self.directory / "agy_conv"
+        agy_dir.mkdir()
+        proj = self.directory / "ConvPaper"
+        proj.mkdir()
+        main_tex = proj / "main_v2.tex"
+        main_tex.write_text(r"\documentclass{article}\begin{document}Hi\end{document}", encoding="utf-8")
+        studio = Studio(self.directory / "studio_data")
+        self.addCleanup(studio.close)
+        studio.workspace = ROOT
+        studio.projects.write_manifest(proj, main_tex, project_name="ConvPaper", target_journal="JFM")
+
+        conv_uuid = "11111111-2222-3333-4444-555555555555"
+        other_uuid = "99999999-8888-7777-6666-555555555555"
+        db_path = agy_dir / "conversation_summaries.db"
+        with closing(sqlite3.connect(db_path)) as conn:
+            with conn:
+                conn.execute(
+                    "CREATE TABLE conversation_summaries ("
+                    "conversation_id TEXT PRIMARY KEY, workspace_uris TEXT NOT NULL)"
+                )
+                conn.execute(
+                    "INSERT INTO conversation_summaries VALUES (?, ?)",
+                    (conv_uuid, json.dumps([proj.resolve().as_uri()])),
+                )
+
+        self.assertEqual(resolve_conversation_workspace(conv_uuid, agy_dir=agy_dir), proj.resolve())
+        self.assertIsNone(resolve_conversation_workspace(other_uuid, agy_dir=agy_dir))
+        self.assertIsNone(resolve_conversation_workspace("not-a-uuid", agy_dir=agy_dir))
+
+        with patch.dict(os.environ, {"ANTIGRAVITY_DATA_DIR": str(agy_dir)}):
+            # Exact conversation UUID in nested _meta resolves ConvPaper automatically
+            res_state = dispatch(studio, "tools/call", {
+                "name": "latex_studio_app_get_state",
+                "arguments": {"isolated": True},
+                "_meta": {"antigravity": {"conversationId": conv_uuid}},
+            })
+            self.assertFalse(res_state.get("isError"), res_state)
+            st = res_state["structuredContent"]
+            self.assertEqual(st["workspace_dir"], str(proj.resolve()))
+            self.assertEqual(st["active_doc"]["tex_path"], str(main_tex.resolve()))
+
+            # Missing or unknown UUID must NEVER guess globally most-recent workspace
+            res_unbound = dispatch(studio, "tools/call", {
+                "name": "latex_studio_app_get_state",
+                "arguments": {"isolated": True},
+                "_meta": {"conversationId": other_uuid},
+            })
+            unbound_st = res_unbound["structuredContent"]
+            self.assertIsNone(unbound_st["workspace_dir"])
+            self.assertIsNone(unbound_st["active_doc"])
+
+            # latex_studio_app_project also accepts _meta cleanly
+            res_list = dispatch(studio, "tools/call", {
+                "name": "latex_studio_app_project",
+                "arguments": {"action": "list"},
+                "_meta": {"conversation_id": conv_uuid},
+            })
+            self.assertFalse(res_list.get("isError"), res_list)
+            self.assertIn("agy_projects", res_list["structuredContent"])
+
     def test_structural_fingerprints_and_real_workers(self):
         first, second = self.directory / "first.pdf", self.directory / "second.pdf"
         make_pdf(first)

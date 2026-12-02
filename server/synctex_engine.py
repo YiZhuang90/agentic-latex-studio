@@ -53,6 +53,8 @@ _TEX_SPECIAL_LETTERS = (
 )
 
 _SECTION_NUM_PREFIX_RE = re.compile(r"^\s*(?:appendix\s+[a-z]\.?|\d+(?:\.\d+)*\.?)\s+", re.I)
+_FLOAT_LABEL_COLON_RE = re.compile(r"^\s*(?:figure|fig\.?|table|tab\.?)\s+[A-Za-z0-9.]+\s*[:.]\s*", re.I)
+_FLOAT_LABEL_LOOSE_RE = re.compile(r"^\s*(?:figure|fig\.?|table|tab\.?)\s+[A-Za-z0-9.]+\s+", re.I)
 _TRAIL_AFFIL_RE = re.compile(r"(?<=[a-z\u00e0-\u024f])[0-9\u00b9\u00b2\u00b3\u2070-\u2079\u2020\u2021\u00a7]+(?=\s*[,;.]|\s*$|\s+and\b)")
 _PDF_HYPHEN_BREAK_RE = re.compile(r"([A-Za-z\u00C0-\u024F])-\s*[\r\n]+\s*([A-Za-z\u00C0-\u024F])")
 _CITE_CMD_RE = re.compile(r"^\\(cite[A-Za-z]*)\*?(?:\[[^\]]*\])*\{([^{}]+)\}$")
@@ -139,7 +141,7 @@ def _fold_tex_accents(text):
     return "".join(ch for ch in out if unicodedata.category(ch) != "Mn")
 
 
-def _query_variants(query):
+def _query_variants(query, *, in_float=False):
     if not query:
         return []
     base = query.replace("\u00ad", "").replace("\u00a0", " ").strip()
@@ -158,6 +160,13 @@ def _query_variants(query):
     else:
         add(base)
     for v in list(variants):
+        no_float = _FLOAT_LABEL_COLON_RE.sub("", v).strip()
+        if no_float and no_float != v:
+            add(no_float)
+        if in_float:
+            no_float_loose = _FLOAT_LABEL_LOOSE_RE.sub("", v).strip()
+            if no_float_loose and no_float_loose != v:
+                add(no_float_loose)
         no_sec = _SECTION_NUM_PREFIX_RE.sub("", v).strip()
         if no_sec and no_sec != v:
             add(no_sec)
@@ -487,6 +496,23 @@ def split_tex_sentence_spans(text):
             brace_depth += 1
         elif ch == "}" and brace_depth > 0:
             brace_depth -= 1
+            if brace_depth == 0 and not in_math and i + 1 < n and text[i + 1].isspace():
+                prev = i - 1
+                while prev > start and text[prev].isspace():
+                    prev -= 1
+                if prev >= start and text[prev] in ".!?":
+                    prefix = text[max(0, prev - 8):prev + 1]
+                    if not _ABBREV_RE.search(prefix):
+                        j = i + 1
+                        while j < n and text[j].isspace():
+                            j += 1
+                        if j < n and (text[j].isupper() or text[j] == "\\"):
+                            seg = text[start:i + 1].strip()
+                            if seg:
+                                sentences.append((i + 1 - len(seg), i + 1, seg))
+                            start = j
+                            i = j
+                            continue
         elif ch == "$":
             if i + 1 < n and text[i + 1] == "$":
                 i += 2
@@ -547,6 +573,19 @@ _BRACED_EXPAND_CMD_RE = re.compile(
     r"part|chapter|section|subsection|subsubsection|paragraph|subparagraph|caption|footnote|backsection)\*?"
     r"(?:\[[^\]]*\])?\s*\{"
 )
+_MATH_ONLY_ENVS = {
+    "equation", "equation*", "align", "align*", "gather", "gather*",
+    "multline", "multline*", "flalign", "flalign*", "eqnarray", "eqnarray*",
+}
+_FLOAT_ENVS = {"figure", "figure*", "table", "table*", "tabular", "tabular*"}
+_INLINE_STYLE_CMDS = {
+    "emph", "textit", "textbf", "textrm", "textsc", "textsf", "texttt",
+    "text", "underline",
+}
+_FLOAT_SKIP_CMDS = {
+    "includegraphics", "renewcommand", "setlength", "hline",
+    "toprule", "midrule", "bottomrule", "cline", "multicolumn", "multirow",
+}
 _NON_PROSE_META_CMDS = {
     "aff", "corresp", "email", "label", "ref", "eqref", "pageref",
     "and", "thanks", "orcid", "fnref", "fntext", "maketitle",
@@ -600,6 +639,37 @@ def _brace_delta(line):
 
 def _has_non_prose_env(text):
     return any(m.group(1) not in _PROSE_ENVS for m in _ENV_BEGIN_RE.finditer(text))
+
+
+def _has_math_only_env(text):
+    return any(m.group(1) in _MATH_ONLY_ENVS for m in _ENV_BEGIN_RE.finditer(text))
+
+
+def _is_float_block(text):
+    return "\\includegraphics" in text or any(m.group(1) in _FLOAT_ENVS for m in _ENV_BEGIN_RE.finditer(text))
+
+
+def _is_brace_balanced(text):
+    depth = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "%":
+            nl = text.find("\n", i)
+            i = n if nl < 0 else nl + 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < 0:
+                return False
+        i += 1
+    return depth == 0
 
 
 def expand_tex_construct(lines, start, end):
@@ -701,8 +771,8 @@ def slice_focused_tex_span(full_text, line_offsets, start, end, selected_text, *
         not selected_text
         or not selected_text.strip()
         or len(raw_block) <= 220
-        or _has_non_prose_env(raw_block)
-        or "\\includegraphics" in raw_block
+        or _has_math_only_env(raw_block)
+        or _is_float_block(raw_block)
     ):
         return whole
 
@@ -718,7 +788,7 @@ def slice_focused_tex_span(full_text, line_offsets, start, end, selected_text, *
     if len(sentences) <= 1:
         return whole
 
-    variants = _query_variants(selected_text)
+    variants = _query_variants(selected_text, in_float="\\caption" in raw_block)
     q_word_lists = []
     for v in variants:
         w = plain_text(v, strip_numbers=True).split()
@@ -745,6 +815,26 @@ def slice_focused_tex_span(full_text, line_offsets, start, end, selected_text, *
             word_hits = sum(1 for w in s_words if w in q_set and len(w) >= 3)
             if len(q_words) == 1 and q_words[0] in s_words:
                 word_hits = max(word_hits, 2)
+            # Partial edge-word credit (e.g. "gth between the" inside "length between the")
+            q_joined = " ".join(q_words)
+            if len(q_words) >= 2 and len(q_joined) >= 6 and q_joined in s_plain:
+                bigram_hits += len(q_words)
+            elif len(q_words) >= 2:
+                first_q, last_q = q_words[0], q_words[-1]
+                if len(first_q) >= 2 and first_q not in s_words:
+                    for k, sw in enumerate(s_words):
+                        if sw.endswith(first_q):
+                            word_hits += 1
+                            if k + 1 < len(s_words) and s_words[k + 1] == q_words[1]:
+                                bigram_hits += 1
+                            break
+                if len(last_q) >= 2 and last_q not in s_words:
+                    for k, sw in enumerate(s_words):
+                        if sw.startswith(last_q):
+                            word_hits += 1
+                            if k > 0 and s_words[k - 1] == q_words[-2]:
+                                bigram_hits += 1
+                            break
             sent_score = max(sent_score, bigram_hits * 2.5 + word_hits * 0.6)
 
         if q_cite_words and _ANY_CITE_RE.search(sent):
@@ -962,8 +1052,92 @@ def _atom_plain(piece, kind, bib_map=None, macros=None):
     return plain_text(piece, strip_numbers=False)
 
 
+def _collect_flat_atoms(text, *, base=0, cell_counter=None, enclosing_inline=None, depth=0):
+    """Recursively collect offset-preserving atoms inside text-bearing commands, groups, and floats."""
+    if cell_counter is None:
+        cell_counter = [0]
+    if depth > 8:
+        return []
+    out = []
+    for s, e, k in _top_level_atoms(text):
+        if k in ("space", "comment"):
+            continue
+        abs_s, abs_e = base + s, base + e
+        piece = text[s:e]
+        if k == "punct":
+            if piece == "&":
+                cell_counter[0] += 1
+                continue
+            out.append((abs_s, abs_e, "punct", cell_counter[0], enclosing_inline))
+        elif k == "cmd":
+            if piece.startswith(r"\\"):
+                cell_counter[0] += 1
+                continue
+            if _CITE_CMD_RE.match(piece):
+                out.append((abs_s, abs_e, "cmd", cell_counter[0], enclosing_inline))
+                continue
+            m = _CMD_NAME_RE.match(piece)
+            cmd = m.group(1) if m else ""
+            if cmd in ("begin", "end"):
+                cell_counter[0] += 1
+                continue
+            if cmd in _NON_PROSE_META_CMDS or cmd in _FLOAT_SKIP_CMDS:
+                continue
+            parsed = _parse_unwrap_cmd(piece)
+            if parsed:
+                cmd_name, in_s, in_e = parsed
+                if cmd_name in _INLINE_STYLE_CMDS:
+                    inner_enclosing = enclosing_inline or (abs_s, abs_e)
+                    out.extend(_collect_flat_atoms(
+                        piece[in_s:in_e],
+                        base=abs_s + in_s,
+                        cell_counter=cell_counter,
+                        enclosing_inline=inner_enclosing,
+                        depth=depth + 1,
+                    ))
+                else:
+                    cell_counter[0] += 1
+                    out.extend(_collect_flat_atoms(
+                        piece[in_s:in_e],
+                        base=abs_s + in_s,
+                        cell_counter=cell_counter,
+                        enclosing_inline=None,
+                        depth=depth + 1,
+                    ))
+                    cell_counter[0] += 1
+                continue
+            out.append((abs_s, abs_e, "cmd", cell_counter[0], enclosing_inline))
+        elif k == "group" and len(piece) >= 2:
+            inner_enclosing = enclosing_inline or (abs_s, abs_e)
+            out.extend(_collect_flat_atoms(
+                piece[1:-1],
+                base=abs_s + 1,
+                cell_counter=cell_counter,
+                enclosing_inline=inner_enclosing,
+                depth=depth + 1,
+            ))
+        else:
+            out.append((abs_s, abs_e, k, cell_counter[0], enclosing_inline))
+    return out
+
+
+def _balance_span_with_inline(snippet, b_start, b_end, start_inline, end_inline):
+    if _is_brace_balanced(snippet[b_start:b_end]):
+        return b_start, b_end
+    cand_s, cand_e = b_start, b_end
+    if start_inline and start_inline[0] <= cand_s and start_inline[1] <= cand_e:
+        cand_s = start_inline[0]
+    if end_inline and end_inline[0] >= cand_s and end_inline[1] >= cand_e:
+        cand_e = end_inline[1]
+    if _is_brace_balanced(snippet[cand_s:cand_e]):
+        return cand_s, cand_e
+    if start_inline and end_inline and start_inline == end_inline and _is_brace_balanced(snippet[start_inline[0]:start_inline[1]]):
+        return start_inline
+    return None
+
+
 def _match_single_math(snippet, atoms, selected_text, macros=None):
-    math_atoms = [(s, e) for s, e, k in atoms if k == "math"]
+    math_atoms = [(a[0], a[1]) for a in atoms if a[2] == "math"]
     if not math_atoms:
         return None
     q_math = _math_plain(selected_text, macros)
@@ -994,7 +1168,8 @@ def _match_single_math(snippet, atoms, selected_text, macros=None):
 
 def _match_single_citation(snippet, atoms, selected_text, bib_map=None):
     cite_atoms = []
-    for s, e, k in atoms:
+    for a in atoms:
+        s, e, k = a[0], a[1], a[2]
         if k == "cmd":
             cm = _CITE_CMD_RE.match(snippet[s:e])
             if cm:
@@ -1026,7 +1201,7 @@ def _match_single_citation(snippet, atoms, selected_text, bib_map=None):
 
 
 def narrow_phrase_span(snippet, selected_text, *, bib_map=None, macros=None, _depth=0):
-    if not snippet or not selected_text or not selected_text.strip() or _has_non_prose_env(snippet) or _depth > 6:
+    if not snippet or not selected_text or not selected_text.strip() or _has_math_only_env(snippet) or _depth > 6:
         return 0, len(snippet)
 
     # 1. Unwrap outer prose environment (\begin{keywords}...\end{keywords}, \begin{abstract}...\end{abstract})
@@ -1041,7 +1216,7 @@ def narrow_phrase_span(snippet, selected_text, *, bib_map=None, macros=None, _de
     atoms = _top_level_atoms(snippet)
     non_ws = [(s, e, k) for s, e, k in atoms if k not in ("space", "comment")]
 
-    # 2. If the only substantive atom is a text-bearing command (ignoring trailing \label{...} / metadata),
+    # 2. If the only substantive top-level atom is a text-bearing command (ignoring trailing \label{...} / metadata),
     #    unwrap its argument and recurse so \title{...}, \author{...}, \section{...}\label{...}, \emph{...}
     #    never leak wrapper commands into phrase_tex!
     substantive = []
@@ -1068,39 +1243,95 @@ def narrow_phrase_span(snippet, selected_text, *, bib_map=None, macros=None, _de
             )
             return inner_s + sub_s, inner_s + sub_e
 
+    # Collect recursive offset-preserving flat atoms across \note{...}, \caption{...}, \emph{...}, floats, and tables
+    flat_atoms = _collect_flat_atoms(snippet)
+    if not flat_atoms:
+        return 0, len(snippet)
+
     # 3. Direct single-math or single-citation atom match before general prose matching
     if _looks_like_math_query(selected_text):
-        math_hit = _match_single_math(snippet, atoms, selected_text, macros=macros)
+        math_hit = _match_single_math(snippet, flat_atoms, selected_text, macros=macros)
         if math_hit is not None:
             return math_hit
 
-    cite_hit = _match_single_citation(snippet, atoms, selected_text, bib_map=bib_map)
+    cite_hit = _match_single_citation(snippet, flat_atoms, selected_text, bib_map=bib_map)
     if cite_hit is not None:
         return cite_hit
 
-    valid_starts = {s for s, _, k in atoms if k not in ("space", "comment")}
-    valid_ends = {e for _, e, k in atoms if k not in ("space", "comment")}
+    start_map = {a[0]: a for a in flat_atoms}
+    end_map = {a[1]: a for a in flat_atoms}
+    word_atoms = [a for a in flat_atoms if a[2] == "word"]
+    in_float = _is_float_block(snippet) or "\\caption" in snippet
 
-    # 4. Exact whitespace/tilde-tolerant match across query variants (handles PDF hyphenation & section/affil stripping)
-    variants = _query_variants(selected_text)
+    # 4. Exact whitespace/tilde-tolerant match across query variants (including float label & partial edge-word snap)
+    variants = _query_variants(selected_text, in_float=in_float)
     for variant in variants:
         parts = variant.split()
         if not parts:
             continue
         pattern = re.compile(r"(?:\s+|~)+".join(re.escape(p) for p in parts))
-        exact = [m for m in pattern.finditer(snippet) if m.start() in valid_starts and m.end() in valid_ends]
+        exact = []
+        for m in pattern.finditer(snippet):
+            a_s = start_map.get(m.start())
+            a_e = end_map.get(m.end())
+            if a_s is not None and a_e is not None and a_s[3] == a_e[3]:
+                bal = _balance_span_with_inline(snippet, m.start(), m.end(), a_s[4], a_e[4])
+                if bal is not None:
+                    exact.append(bal)
         if len(exact) == 1:
-            return exact[0].start(), exact[0].end()
+            return exact[0]
+
+    # 4b. Partial edge-word exact match (e.g. "gth between the" -> "length between the" inside \note{...})
+    for variant in variants:
+        parts = variant.split()
+        if not parts:
+            continue
+        if len(parts) == 1 and len(parts[0]) < 4:
+            continue
+        if len(parts) >= 2 and (len(parts[0]) < 2 or len(parts[-1]) < 2):
+            continue
+        pattern = re.compile(r"(?:\s+|~)+".join(re.escape(p) for p in parts))
+        snapped = []
+        for m in pattern.finditer(snippet):
+            a_s = start_map.get(m.start())
+            snap_s = m.start()
+            if a_s is None:
+                # Check if m.start() sits inside a word atom (suffix match of that word)
+                for wa in word_atoms:
+                    if wa[0] < m.start() < wa[1]:
+                        a_s = wa
+                        snap_s = wa[0]
+                        break
+            a_e = end_map.get(m.end())
+            snap_e = m.end()
+            if a_e is None:
+                # Check if m.end() sits inside a word atom (prefix match of that word)
+                for wa in word_atoms:
+                    if wa[0] < m.end() < wa[1]:
+                        a_e = wa
+                        snap_e = wa[1]
+                        break
+            if a_s is not None and a_e is not None and a_s[3] == a_e[3]:
+                bal = _balance_span_with_inline(snippet, snap_s, snap_e, a_s[4], a_e[4])
+                if bal is not None and bal not in snapped:
+                    snapped.append(bal)
+        if len(snapped) == 1:
+            return snapped[0]
 
     # 5. Also try single math atom even when query lacked obvious Unicode symbols (e.g. "20d" or "Re = 2040")
-    math_hit = _match_single_math(snippet, atoms, selected_text, macros=macros)
+    math_hit = _match_single_math(snippet, flat_atoms, selected_text, macros=macros)
     if math_hit is not None:
         return math_hit
 
-    # 6. Atom-sequence fuzzy matcher
-    content = [(s, e, k, _atom_plain(snippet[s:e], k, bib_map=bib_map, macros=macros))
-               for s, e, k in atoms if k not in ("space", "comment")]
+    # 6. Flat atom-sequence fuzzy matcher (respects cell barriers & brace balance, supports partial edge words)
+    content = [
+        (s, e, k, _atom_plain(snippet[s:e], k, bib_map=bib_map, macros=macros), cid, inl)
+        for s, e, k, cid, inl in flat_atoms
+    ]
     if len(content) <= 1:
+        if len(content) == 1 and _is_brace_balanced(snippet[content[0][0]:content[0][1]]):
+            if _lexical_overlap_score(selected_text, snippet[content[0][0]:content[0][1]], bib_map=bib_map, macros=macros) >= 0.80:
+                return content[0][0], content[0][1]
         return 0, len(snippet)
 
     wanted_forms = []
@@ -1115,43 +1346,66 @@ def narrow_phrase_span(snippet, selected_text, *, bib_map=None, macros=None, _de
         return 0, len(snippet)
 
     candidates = []
-    q_word_counts = [len(w.split()) for w in wanted_forms]
+    wf_splits = [w.split() for w in wanted_forms]
+    q_word_counts = [len(ws) for ws in wf_splits]
     min_q_words = min(q_word_counts)
     max_q_words = max(q_word_counts)
     min_wf_len = min(len(w) for w in wanted_forms)
     max_wf_len = max(len(w) for w in wanted_forms)
-    wanted_vocab = {tok for w in wanted_forms for tok in w.split()}
+    wanted_vocab = {tok for ws in wf_splits for tok in ws}
+    wanted_firsts = {ws[0] for ws in wf_splits if ws and len(ws[0]) >= 2}
+    wanted_lasts = {ws[-1] for ws in wf_splits if ws and len(ws[-1]) >= 2}
     max_span_atoms = min(len(content), max(16, max_q_words * 2 + 8))
     min_acc_words = max(1, min_q_words - max(3, min_q_words // 3))
     max_acc_words = max_q_words + max(6, max_q_words // 2)
+
     for i in range(len(content)):
         if not content[i][3]:
             continue
+        start_cell = content[i][4]
         acc = []
         acc_words = 0
         acc_len = 0
         has_vocab_hit = False
         for j in range(i, min(len(content), i + max_span_atoms)):
+            if content[j][4] != start_cell:
+                break
             tok_str = content[j][3]
             if tok_str:
                 acc.append(tok_str)
                 tok_parts = tok_str.split()
                 acc_words += len(tok_parts)
                 acc_len += len(tok_str) + (1 if len(acc) > 1 else 0)
-                if not has_vocab_hit and wanted_vocab.intersection(tok_parts):
-                    has_vocab_hit = True
-                if acc_words > max_acc_words or acc_len > max(40, int(max_wf_len * 1.65)):
+                if not has_vocab_hit:
+                    if wanted_vocab.intersection(tok_parts):
+                        has_vocab_hit = True
+                    elif j == i and any(tok_parts[0].endswith(f) for f in wanted_firsts):
+                        has_vocab_hit = True
+                if acc_words > max_acc_words or acc_len > max(40, int(max_wf_len * 1.75)):
                     break
                 if not has_vocab_hit or acc_words < min_acc_words or acc_len < int(min_wf_len * 0.55):
                     continue
                 joined = " ".join(acc)
-                ratio = max(
-                    SequenceMatcher(None, wf, joined, autojunk=False).ratio()
-                    for wf in wanted_forms
-                    if int(len(wf) * 0.55) <= len(joined) <= max(20, int(len(wf) * 1.65))
-                ) if any(int(len(wf) * 0.55) <= len(joined) <= max(20, int(len(wf) * 1.65)) for wf in wanted_forms) else 0.0
+                ratio = 0.0
+                for wf, ws in zip(wanted_forms, wf_splits):
+                    cmp_joined = joined
+                    if len(ws) >= 2:
+                        j_words = cmp_joined.split()
+                        if j_words and len(ws[0]) >= 2 and j_words[0] != ws[0] and j_words[0].endswith(ws[0]):
+                            j_words[0] = ws[0]
+                        if j_words and len(ws[-1]) >= 2 and j_words[-1] != ws[-1] and j_words[-1].startswith(ws[-1]):
+                            j_words[-1] = ws[-1]
+                        cmp_joined = " ".join(j_words)
+                    if int(len(wf) * 0.55) <= len(cmp_joined) <= max(20, int(len(wf) * 1.65)):
+                        r = SequenceMatcher(None, wf, cmp_joined, autojunk=False).ratio()
+                        if r > ratio:
+                            ratio = r
                 if ratio >= 0.82:
-                    candidates.append((round(ratio, 3), -(j - i), content[i][0], content[j][1]))
+                    bal = _balance_span_with_inline(
+                        snippet, content[i][0], content[j][1], content[i][5], content[j][5]
+                    )
+                    if bal is not None:
+                        candidates.append((round(ratio, 3), -(j - i), bal[0], bal[1]))
     if not candidates:
         return 0, len(snippet)
     candidates.sort(reverse=True)
@@ -1250,7 +1504,7 @@ def _lexical_overlap_score(selected_text, phrase_tex, *, bib_map=None, macros=No
         for q in q_forms:
             if not t_words:
                 continue
-            if " " + q + " " in " " + t_plain + " ":
+            if " " + q + " " in " " + t_plain + " " or (len(q) >= 6 and q in t_plain):
                 return 1.0
             full_r = SequenceMatcher(None, q, t_plain, autojunk=False).ratio()
             best = max(best, full_r)
@@ -1298,6 +1552,8 @@ def _locate_text_single(lines, wanted, use_strip, hint=None, *, normalized=None)
                 candidate += " " + normalized[end]
             if " " + wanted + " " in " " + candidate + " ":
                 score = 1.0
+            elif width >= 2 and len(wanted) >= 6 and wanted in candidate:
+                score = 0.98
             elif width > 1 and len(vocabulary.intersection(candidate.split())) >= min_vocab_hits:
                 tokens = candidate.split()
                 scored_wins = [

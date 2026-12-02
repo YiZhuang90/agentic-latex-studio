@@ -237,8 +237,8 @@ export function PdfPageSurface({
   }
 
   function start(event: PointerEvent<HTMLElement>) {
+    if (!event.currentTarget.contains(event.target as Node) || (event.target as HTMLElement).closest("[data-pdf-control]")) return;
     if (event.button !== 0 || !interactive) return;
-    if ((event.target as HTMLElement).closest("[data-pdf-control]")) return;
     if (event.ctrlKey) return;
 
     const point = coordinates(event.clientX, event.clientY, event.currentTarget);
@@ -270,6 +270,7 @@ export function PdfPageSurface({
   }
 
   function move(event: PointerEvent<HTMLElement>) {
+    if (!event.currentTarget.contains(event.target as Node) || (event.target as HTMLElement).closest("[data-pdf-control]")) return;
     const point = coordinates(event.clientX, event.clientY, event.currentTarget);
     if (drag.current?.id === event.pointerId) {
       setBox(rectBetween(...drag.current.start, ...point));
@@ -302,7 +303,8 @@ export function PdfPageSurface({
   }
 
   function finish(event: PointerEvent<HTMLElement>) {
-    if (event.button !== 0 || !interactive || (event.target as HTMLElement).closest("[data-pdf-control]")) return;
+    if (!event.currentTarget.contains(event.target as Node) || (event.target as HTMLElement).closest("[data-pdf-control]")) return;
+    if (event.button !== 0 || !interactive) return;
     const point = coordinates(event.clientX, event.clientY, event.currentTarget);
 
     if (drag.current?.id === event.pointerId) {
@@ -340,8 +342,8 @@ export function PdfPageSurface({
   }
 
   function doubleClick(event: MouseEvent<HTMLElement>) {
+    if (!event.currentTarget.contains(event.target as Node) || (event.target as HTMLElement).closest("[data-pdf-control]")) return;
     if (!interactive || boxMode || event.ctrlKey || event.altKey) return;
-    if ((event.target as HTMLElement).closest("[data-pdf-control]")) return;
     const point = coordinates(event.clientX, event.clientY, event.currentTarget);
     const hit = hitTestPageLines(lines, point[0], point[1], 8);
     if (!hit) return;

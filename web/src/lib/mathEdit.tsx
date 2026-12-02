@@ -655,7 +655,7 @@ function renderNodes(nodes: MathNode[], ctx: RenderCtx, keyPrefix: string, small
             <span
               aria-hidden
               className={cn(
-                "col-start-1 row-start-1 invisible whitespace-pre px-1 font-serif",
+                "col-start-1 row-start-1 invisible whitespace-pre px-0.5 font-serif",
                 small ? "text-[11px] leading-tight" : "text-[15px] leading-snug",
                 italic ? "italic" : "not-italic"
               )}
@@ -666,11 +666,11 @@ function renderNodes(nodes: MathNode[], ctx: RenderCtx, keyPrefix: string, small
               id={slotIndex === 0 ? "direct-edit-input" : undefined}
               ref={el => { if (slotIndex >= 0) ctx.slotRefs.current[slotIndex] = el; }}
               type="text"
+              size={1}
               aria-label={`公式项 ${slotIndex + 1}`}
               value={val}
               disabled={ctx.disabled}
               onChange={event => ctx.onChangeLeaf(node.id, event.target.value)}
-              onFocus={event => event.currentTarget.select()}
               onKeyDown={(event: KeyboardEvent<HTMLInputElement>) => {
                 if (event.key === "Enter" && !event.nativeEvent.isComposing) {
                   event.preventDefault();
@@ -702,8 +702,8 @@ function renderNodes(nodes: MathNode[], ctx: RenderCtx, keyPrefix: string, small
                 }
               }}
               className={cn(
-                "col-start-1 row-start-1 w-full min-w-[1.2ch] rounded border border-border/75 bg-card px-1 text-center font-serif text-foreground transition-colors hover:border-primary/60 focus:border-primary focus:bg-card focus:ring-1 focus:ring-primary/35 focus:outline-none disabled:opacity-50",
-                small ? "h-5 text-[11px] leading-none" : "h-6 text-[15px] leading-none",
+                "col-start-1 row-start-1 w-full min-w-0 rounded-xs border-0 border-b border-dashed border-primary/45 bg-transparent px-0.5 text-center font-serif text-foreground transition-colors hover:border-primary focus:border-solid focus:border-primary focus:bg-primary/10 focus:outline-none disabled:opacity-50",
+                small ? "h-4 text-[11px] leading-none" : "h-5 text-[15px] leading-none",
                 italic ? "italic" : "not-italic"
               )}
             />
@@ -755,7 +755,7 @@ function renderNodes(nodes: MathNode[], ctx: RenderCtx, keyPrefix: string, small
         return <span key={key} className="inline-block w-1" />;
       case "script":
         return (
-          <span key={key} className="inline-flex items-baseline">
+          <span key={key} className="inline-flex items-baseline whitespace-nowrap">
             {renderNodes([node.base], ctx, `${key}-b`, small)}
             {node.sub && node.sup ? (
               <span className="ml-[1px] inline-flex flex-col items-start justify-center leading-none">
@@ -763,11 +763,11 @@ function renderNodes(nodes: MathNode[], ctx: RenderCtx, keyPrefix: string, small
                 <sub className="mt-0.5 text-[0.75em] leading-none">{renderNodes(node.sub, ctx, `${key}-sub`, true)}</sub>
               </span>
             ) : node.sup ? (
-              <sup className="-top-2 relative ml-[1px] inline-flex items-baseline text-[0.78em] leading-none">
+              <sup className="relative -top-1.5 ml-[1px] inline-flex items-baseline text-[0.75em] leading-none">
                 {renderNodes(node.sup, ctx, `${key}-sup`, true)}
               </sup>
             ) : node.sub ? (
-              <sub className="-bottom-1 relative ml-[1px] inline-flex items-baseline text-[0.78em] leading-none">
+              <sub className="relative -bottom-1 ml-[1px] inline-flex items-baseline text-[0.75em] leading-none">
                 {renderNodes(node.sub, ctx, `${key}-sub`, true)}
               </sub>
             ) : null}
@@ -935,136 +935,129 @@ export function VisualMathEditor({
   const openBadge = delim[0].trim();
   const closeBadge = delim[1].trim();
 
-  return (
-    <div className="space-y-2">
+  return mode === "visual" ? (
+    <div className="flex items-center gap-1.5">
+      <div className="flex min-h-8 min-w-0 flex-1 flex-wrap items-center justify-center gap-y-1 rounded-md border border-border/75 bg-muted/35 px-2.5 py-1 font-serif text-[15px]">
+        {renderNodes(astNodes, {
+          interactive: true,
+          values: leafValues,
+          leafOrder,
+          slotRefs,
+          disabled,
+          onChangeLeaf: (id, next) => {
+            setVisualDirty(true);
+            setLeafValues(prev => ({ ...prev, [id]: next }));
+          },
+          onSubmit: submit,
+          onRequestTexMode: switchToTex,
+        }, "v")}
+      </div>
+      <Button
+        type="button"
+        size="sm"
+        variant="ghost"
+        title="切换至 TeX 源码编辑"
+        className="h-7 shrink-0 px-1.5 font-mono text-[11px] text-muted-foreground hover:text-foreground"
+        disabled={disabled}
+        onClick={switchToTex}
+      >
+        TeX
+      </Button>
+      <Button
+        size="sm"
+        className="h-7 shrink-0 px-2.5 text-xs"
+        disabled={disabled || !currentInner.trim()}
+        onClick={submit}
+      >
+        确认
+      </Button>
+    </div>
+  ) : (
+    <div className="w-[min(23rem,calc(100vw-2.5rem))] space-y-2">
       <div className="flex items-center justify-between gap-2">
         <span className="text-[11px] font-medium text-muted-foreground">
-          {mode === "visual" ? "公式直改（回车确认 · ←/→ 切项）" : "公式 TeX 直改（实时渲染预览）"}
+          公式 TeX 直改（实时渲染预览）
         </span>
-        <div className="flex items-center gap-1">
-          {mode === "visual" ? (
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              className="h-5 px-1.5 font-mono text-[11px] text-muted-foreground hover:text-foreground"
-              disabled={disabled}
-              onClick={switchToTex}
-            >
-              TeX
-            </Button>
-          ) : (
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              className="h-5 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
-              disabled={disabled || !canSwitchVisual}
-              title={canSwitchVisual ? "切换回可视化直改" : "当前含复杂宏或结构，请在 TeX 模式编辑"}
-              onClick={switchToVisual}
-            >
-              可视化
-            </Button>
-          )}
-        </div>
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          className="h-5 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+          disabled={disabled || !canSwitchVisual}
+          title={canSwitchVisual ? "切换回可视化直改" : "当前含复杂宏或结构，请在 TeX 模式编辑"}
+          onClick={switchToVisual}
+        >
+          可视化
+        </Button>
       </div>
-
-      {mode === "visual" ? (
-        <div className="flex items-center gap-2">
-          <div className="flex min-h-10 min-w-0 flex-1 flex-wrap items-center justify-center gap-y-1.5 rounded-md border border-border bg-muted/40 px-2.5 py-2 font-serif text-[15px]">
-            {renderNodes(astNodes, {
-              interactive: true,
-              values: leafValues,
-              leafOrder,
+      <form
+        className="space-y-2"
+        onSubmit={event => {
+          event.preventDefault();
+          submit();
+        }}
+      >
+        <div
+          aria-label="公式实时渲染预览"
+          className="flex min-h-10 flex-wrap items-center justify-center rounded-md border border-border/80 bg-muted/45 px-2.5 py-2 font-serif text-base text-foreground"
+        >
+          {texInner.trim()
+            ? renderNodes(livePreviewParsed.nodes, {
+              interactive: false,
+              values: {},
+              leafOrder: [],
               slotRefs,
-              disabled,
-              onChangeLeaf: (id, next) => {
-                setVisualDirty(true);
-                setLeafValues(prev => ({ ...prev, [id]: next }));
-              },
-              onSubmit: submit,
-              onRequestTexMode: switchToTex,
-            }, "v")}
-          </div>
+              disabled: true,
+              onChangeLeaf: () => {},
+              onSubmit: () => {},
+            }, "p")
+            : <span className="font-sans text-xs text-muted-foreground">输入 LaTeX 公式内容…</span>}
+        </div>
+        <div className="flex items-center gap-1.5">
+          {openBadge.length <= 2 && (
+            <span className="shrink-0 select-none font-mono text-xs text-muted-foreground" aria-hidden>
+              {openBadge}
+            </span>
+          )}
+          <Input
+            id="direct-edit-input"
+            ref={texInputRef}
+            aria-label="公式 LaTeX 内容"
+            value={texInner}
+            disabled={disabled}
+            onChange={event => setTexInner(event.target.value)}
+            className="h-7 min-w-0 flex-1 font-mono text-xs"
+          />
+          {closeBadge.length <= 2 && (
+            <span className="shrink-0 select-none font-mono text-xs text-muted-foreground" aria-hidden>
+              {closeBadge}
+            </span>
+          )}
           <Button
             size="sm"
-            className="h-8 shrink-0 px-2.5 text-xs"
-            disabled={disabled || !currentInner.trim()}
-            onClick={submit}
+            type="submit"
+            className="h-7 shrink-0 px-2.5 text-xs"
+            disabled={disabled || !texInner.trim()}
           >
             确认
           </Button>
         </div>
-      ) : (
-        <form
-          className="space-y-2"
-          onSubmit={event => {
-            event.preventDefault();
-            submit();
-          }}
-        >
-          <div
-            aria-label="公式实时渲染预览"
-            className="flex min-h-10 flex-wrap items-center justify-center rounded-md border border-border/80 bg-muted/45 px-2.5 py-2 font-serif text-base text-foreground"
-          >
-            {texInner.trim()
-              ? renderNodes(livePreviewParsed.nodes, {
-                interactive: false,
-                values: {},
-                leafOrder: [],
-                slotRefs,
-                disabled: true,
-                onChangeLeaf: () => {},
-                onSubmit: () => {},
-              }, "p")
-              : <span className="font-sans text-xs text-muted-foreground">输入 LaTeX 公式内容…</span>}
-          </div>
-          <div className="flex items-center gap-1.5">
-            {openBadge.length <= 2 && (
-              <span className="shrink-0 select-none font-mono text-xs text-muted-foreground" aria-hidden>
-                {openBadge}
-              </span>
-            )}
-            <Input
-              id="direct-edit-input"
-              ref={texInputRef}
-              aria-label="公式 LaTeX 内容"
-              value={texInner}
+        <div className="flex flex-wrap items-center gap-1">
+          {MATH_INSERT_CHIPS.map(chip => (
+            <button
+              key={chip.label}
+              type="button"
+              title={chip.title}
               disabled={disabled}
-              onChange={event => setTexInner(event.target.value)}
-              className="h-7 min-w-0 flex-1 font-mono text-xs"
-            />
-            {closeBadge.length <= 2 && (
-              <span className="shrink-0 select-none font-mono text-xs text-muted-foreground" aria-hidden>
-                {closeBadge}
-              </span>
-            )}
-            <Button
-              size="sm"
-              type="submit"
-              className="h-7 shrink-0 px-2.5 text-xs"
-              disabled={disabled || !texInner.trim()}
+              onMouseDown={event => event.preventDefault()}
+              onClick={() => insertChip(chip.snippet, chip.cursorBack)}
+              className="rounded border border-border bg-card px-1.5 py-0.5 font-serif text-xs text-foreground transition-colors hover:bg-muted disabled:opacity-45"
             >
-              确认
-            </Button>
-          </div>
-          <div className="flex flex-wrap items-center gap-1">
-            {MATH_INSERT_CHIPS.map(chip => (
-              <button
-                key={chip.label}
-                type="button"
-                title={chip.title}
-                disabled={disabled}
-                onMouseDown={event => event.preventDefault()}
-                onClick={() => insertChip(chip.snippet, chip.cursorBack)}
-                className="rounded border border-border bg-card px-1.5 py-0.5 font-serif text-xs text-foreground transition-colors hover:bg-muted disabled:opacity-45"
-              >
-                {chip.label}
-              </button>
-            ))}
-          </div>
-        </form>
-      )}
+              {chip.label}
+            </button>
+          ))}
+        </div>
+      </form>
     </div>
   );
 }
@@ -1169,7 +1162,9 @@ export function CitationEditor({
               onClick={() => setCiteCmd(parenCmd)}
               className={cn(
                 "rounded px-1.5 py-1 font-medium transition-colors",
-                isParen ? "bg-card text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"
+                isParen
+                  ? "bg-primary/18 text-primary ring-1 ring-primary/45 shadow-xs"
+                  : "text-muted-foreground hover:text-foreground"
               )}
             >
               括号引用 (Author, Year)
@@ -1180,7 +1175,9 @@ export function CitationEditor({
               onClick={() => setCiteCmd(textCmd)}
               className={cn(
                 "rounded px-1.5 py-1 font-medium transition-colors",
-                isTextual ? "bg-card text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"
+                isTextual
+                  ? "bg-primary/18 text-primary ring-1 ring-primary/45 shadow-xs"
+                  : "text-muted-foreground hover:text-foreground"
               )}
             >
               正文引用 Author (Year)

@@ -331,6 +331,27 @@ function Studio() {
       || (item.target_journal?.toLowerCase().includes(q) ?? false)
     );
   }, [agyProjects, projectFilter]);
+  const boundHubProjects = useMemo(
+    () => agyProjects.filter(item => item.has_manifest),
+    [agyProjects]
+  );
+
+  function mapProjectList(result: ProjectListResponse): AgyProjectItem[] {
+    if (Array.isArray(result.agy_projects)) return result.agy_projects;
+    if (Array.isArray(result.projects)) {
+      return result.projects.map(project => ({
+        project_dir: project.project_dir,
+        project_name: project.project_name,
+        source: "studio",
+        has_manifest: true,
+        main_tex: project.main_tex,
+        main_rel: project.main_rel,
+        target_journal: project.target_journal,
+        tex_count: 1,
+      }));
+    }
+    return [];
+  }
 
   function report(error: unknown, prefix: string) {
     setBubbleOpen(false);
@@ -582,6 +603,19 @@ function Studio() {
       setProjectPath(workspaceDir);
     }
   }, [dialog, workspaceDir]);
+
+  useEffect(() => {
+    if (!ready || doc?.build_id || workspaceDir || dialog) return;
+    let live = true;
+    const reqId = ++projectListSeq.current;
+    void scheduler.call<ProjectListResponse>(tool.project, { action: "list" }).then(result => {
+      if (!live || projectListSeq.current !== reqId) return;
+      setAgyProjects(mapProjectList(result));
+    }).catch(() => {
+      /* Unbound Hub remains usable even if listing fails. */
+    });
+    return () => { live = false; };
+  }, [ready, doc?.build_id, workspaceDir, dialog]);
 
   useEffect(() => {
     if (!feedback || feedback.error || feedback.warning || bubbleOpen) return;
@@ -887,8 +921,10 @@ function Studio() {
       if (forEdit) {
         requestAnimationFrame(() => {
           const el = document.getElementById("direct-edit-input") as HTMLInputElement | HTMLTextAreaElement | null;
-          el?.focus();
-          el?.select();
+          if (!el) return;
+          el.focus();
+          const len = el.value.length;
+          try { el.setSelectionRange(len, len); } catch { /* ignore */ }
         });
       }
       return anchor;
@@ -1450,6 +1486,60 @@ function Studio() {
                       <Button disabled={unavailable} onClick={showOpenProject}><FolderOpen className="size-4" />{workspaceDir ? "打开项目" : "选择已有项目…"}</Button>
                       <Button variant="outline" disabled={unavailable} onClick={() => showCreateProject()}><FolderPlus className="size-4" />新建项目</Button>
                     </div>
+                    {!workspaceDir && boundHubProjects.length > 0 && (
+                      <div className="space-y-1.5 border-t border-border pt-3">
+                        <p className="text-xs font-medium text-foreground">已绑定的项目（一键进入）</p>
+                        <div role="list" aria-label="已绑定的项目" className="max-h-52 divide-y divide-border/60 overflow-y-auto rounded-md border border-border bg-background/60">
+                          {boundHubProjects.map(project => (
+                            <div
+                              key={project.project_dir}
+                              role="listitem"
+                              onClick={event => {
+                                if (unavailable || (event.target as HTMLElement).closest("button")) return;
+                                openProject(project.project_dir);
+                              }}
+                              className={cn(
+                                "flex items-center justify-between gap-2.5 px-2.5 py-2 transition-colors hover:bg-muted/60",
+                                !unavailable && "cursor-pointer"
+                              )}
+                            >
+                              <button
+                                type="button"
+                                disabled={unavailable}
+                                onClick={() => openProject(project.project_dir)}
+                                className="min-w-0 flex-1 rounded-sm text-left focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-45"
+                              >
+                                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                                  <span className="max-w-full truncate text-sm font-medium text-foreground" title={project.project_name}>
+                                    {project.project_name}
+                                  </span>
+                                  <Badge variant="accent" className="max-w-36 shrink-0">
+                                    <span className="truncate" title={project.main_rel || "已绑定"}>{project.main_rel || "已绑定"}</span>
+                                  </Badge>
+                                  {project.target_journal && (
+                                    <Badge variant="default" className="max-w-24 shrink-0">
+                                      <span className="truncate" title={project.target_journal}>{project.target_journal}</span>
+                                    </Badge>
+                                  )}
+                                </div>
+                                <p className="mt-0.5 truncate text-xs text-muted-foreground" title={project.project_dir}>
+                                  {project.project_dir}
+                                </p>
+                              </button>
+                              <Button
+                                variant="default"
+                                size="sm"
+                                className="h-7 shrink-0 px-2.5 text-xs"
+                                disabled={unavailable}
+                                onClick={() => openProject(project.project_dir)}
+                              >
+                                进入
+                              </Button>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                     {!!matchingProjects.length && <div className="space-y-2 border-t border-border pt-3">
                       <p className="text-xs font-medium">当前工作区已关联项目</p>
                       <div className="max-h-56 divide-y divide-border overflow-auto">
@@ -1498,7 +1588,12 @@ function Studio() {
                   const canEdit = !!((anchor?.direct_editable ?? anchor?.editable) && targetSpan);
                   const isMathEdit = status === "ready" && canEdit && !!anchor?.is_math;
                   const isCitationEdit = status === "ready" && canEdit && !!anchor?.is_citation;
-                  const isCompactEdit = !draft.includes("\n") && originSnippet.length <= 56;
+                  const isCompactEdit = !draft.includes("\n") && draft.length <= 48;
+                  const isLargeEdit = !isCompactEdit && (draft.length > 160 || draft.split("\n").length > 5);
+                  const editLineCount = draft.split("\n").length;
+                  const editRows = isLargeEdit
+                    ? Math.min(16, Math.max(5, Math.ceil(draft.length / 64) + editLineCount - 1))
+                    : Math.min(8, Math.max(3, Math.ceil(draft.length / 52) + editLineCount - 1));
                   const updateDraft = (text: string) => setEditDraft({ id: currentAnchor.id, text });
                   const highlightRects = selection.rects?.length ? selection.rects : [selection.rect];
                   const [ax, ay, aw, ah] = selection.anchorRect ?? selection.rect;
@@ -1521,16 +1616,26 @@ function Studio() {
                       <PopoverContent align="start" collisionPadding={8} aria-label="PDF 选区"
                         onOpenAutoFocus={event => {
                           event.preventDefault();
-                          document.getElementById(editing ? "direct-edit-input" : "annotation")?.focus();
+                          const el = document.getElementById(editing ? "direct-edit-input" : "annotation") as HTMLInputElement | HTMLTextAreaElement | null;
+                          if (!el) return;
+                          el.focus();
+                          const len = el.value.length;
+                          try { el.setSelectionRange(len, len); } catch { /* ignore */ }
                         }}
                         className={cn(
                           "max-h-[var(--radix-popover-content-available-height)] overflow-auto",
                           editing
                             ? status === "resolving"
                               ? "w-auto min-w-36 p-1.5"
-                              : (isMathEdit || isCitationEdit)
-                                ? "w-[min(23rem,calc(100vw-1.5rem))] p-2.5"
-                                : cn("p-1.5", isCompactEdit ? "w-[min(19rem,calc(100vw-1.5rem))]" : "w-[min(21rem,calc(100vw-1.5rem))] p-2")
+                              : isMathEdit
+                                ? "w-auto max-w-[min(28rem,calc(100vw-1.5rem))] p-2"
+                                : isCitationEdit
+                                  ? "w-[min(23rem,calc(100vw-1.5rem))] p-2.5"
+                                  : isCompactEdit
+                                    ? "w-[min(23rem,calc(100vw-1.5rem))] p-1.5"
+                                    : isLargeEdit
+                                      ? "w-[min(42rem,calc(100vw-1.5rem))] p-2.5"
+                                      : "w-[min(32rem,calc(100vw-1.5rem))] p-2"
                             : "w-[min(21rem,calc(100vw-1.5rem))] space-y-2.5"
                         )}>
                         {editing ? (
@@ -1581,10 +1686,14 @@ function Studio() {
                               <Textarea
                                 id="direct-edit-input"
                                 aria-label="直接修改内容"
+                                rows={editRows}
                                 value={draft}
                                 disabled={status !== "ready" || working}
                                 onChange={event => updateDraft(event.target.value)}
-                                className="min-h-16 font-mono text-xs leading-relaxed"
+                                className={cn(
+                                  "[field-sizing:content] font-mono text-xs leading-relaxed",
+                                  isLargeEdit ? "min-h-24 max-h-[min(26rem,68vh)]" : "min-h-16 max-h-[min(22rem,60vh)]"
+                                )}
                                 onKeyDown={event => {
                                   if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && !event.nativeEvent.isComposing) {
                                     event.preventDefault();
@@ -1592,7 +1701,8 @@ function Studio() {
                                   }
                                 }}
                               />
-                              <div className="flex justify-end">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[11px] text-muted-foreground">Ctrl+Enter 保存</span>
                                 <Button size="sm" className="h-7 px-2.5 text-xs" disabled={status !== "ready" || working}
                                   onClick={() => saveDirectEdit(currentAnchor, draft)}>
                                   确认

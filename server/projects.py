@@ -36,6 +36,85 @@ _PRIORITY_TEX_SUBDIRS = {
     "sections", "chapters", "src",
 }
 _SOURCE_PRIORITY = {"agy": 3, "studio": 2, "local": 1}
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def resolve_conversation_workspace(conversation_id, *, agy_dir=None) -> Path | None:
+    """Resolve the unambiguous workspace directory for an exact Antigravity conversation UUID (read-only)."""
+    if not isinstance(conversation_id, str):
+        return None
+    conv_id = conversation_id.strip()
+    if not _UUID_RE.match(conv_id):
+        return None
+
+    if agy_dir is not None:
+        agy_base = Path(agy_dir).expanduser()
+        sandboxes = _sandbox_roots(agy_base)
+    else:
+        env_agy = os.environ.get("ANTIGRAVITY_DATA_DIR", "").strip()
+        agy_base = Path(env_agy).expanduser() if env_agy else (Path.home() / ".gemini" / "antigravity")
+        sandboxes = _sandbox_roots(agy_base) if env_agy else ()
+
+    def _valid_dirs_from_uris(uri_list):
+        valid = []
+        seen = set()
+        for item in uri_list:
+            if not isinstance(item, str) or _quick_uri_excluded(item, sandboxes):
+                continue
+            resolved = uri_or_path_to_dir(item)
+            if resolved is None or _is_excluded_project_dir(resolved, sandboxes):
+                continue
+            key = os.path.normcase(_normalize_dir_str(resolved))
+            if key not in seen:
+                seen.add(key)
+                valid.append(resolved)
+        return valid
+
+    db_path = agy_base / "conversation_summaries.db"
+    db_checked = False
+    try:
+        if db_path.is_file():
+            db_uri = f"{db_path.resolve().as_uri()}?mode=ro"
+            with closing(sqlite3.connect(db_uri, uri=True, timeout=0.05)) as conn:
+                cols = {
+                    row[1] for row in conn.execute("PRAGMA table_info(conversation_summaries)").fetchall()
+                    if len(row) > 1 and isinstance(row[1], str)
+                }
+                if "conversation_id" in cols and "workspace_uris" in cols:
+                    db_checked = True
+                    row = conn.execute(
+                        "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+                        (conv_id,),
+                    ).fetchone()
+                    if row and isinstance(row[0], str) and row[0].strip():
+                        try:
+                            parsed = json.loads(row[0])
+                        except ValueError:
+                            parsed = None
+                        uris = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, str) else [])
+                        valid = _valid_dirs_from_uris(uris)
+                        if len(valid) == 1:
+                            return valid[0]
+                        return None
+    except (sqlite3.Error, OSError, ValueError, RuntimeError):
+        db_checked = False
+
+    if not db_checked:
+        pb_path = agy_base / "agyhub_summaries_proto.pb"
+        try:
+            if pb_path.is_file():
+                raw_bytes = pb_path.read_bytes()
+                needle = conv_id.encode("ascii")
+                idx = raw_bytes.find(needle)
+                if idx >= 0:
+                    window = raw_bytes[max(0, idx - 256):min(len(raw_bytes), idx + 768)]
+                    matches = [m.decode("utf-8", errors="ignore") for m in re.findall(rb"file:///[^\x00-\x1f\x7f-\xff\"'\s<>]+", window)]
+                    valid = _valid_dirs_from_uris(matches)
+                    if len(valid) == 1:
+                        return valid[0]
+        except OSError:
+            pass
+    return None
 _LOCK = RLock()
 _EXISTS = "目标项目已存在 main.tex 或项目配置，请直接用「打开项目」加载"
 _CLASSES = {

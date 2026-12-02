@@ -24,7 +24,10 @@ from server.checkpoints import Checkpoints
 from server.compiler import Compiler, file_stamp, read
 from server.differ import read_revision, write_diff
 from server.layout_guard import alert_delta, analyze_layout
-from server.projects import ProjectRegistry, data_dir, find_project_root, read_manifest, uri_or_path_to_dir
+from server.projects import (
+    ProjectRegistry, data_dir, find_project_root, read_manifest,
+    resolve_conversation_workspace, uri_or_path_to_dir,
+)
 from server.renderer import Renderer
 from server.superpowers import TITLES, SuperpowerEngine, manuscript_sources
 from server.synctex_engine import decode_source, is_content_source
@@ -210,6 +213,38 @@ class Document:
     bibliography_logs: tuple = ("", "")
 
 
+def _extract_conversation_id(meta):
+    if not isinstance(meta, dict):
+        return None
+    scopes = [meta]
+    for nested_key in ("antigravity", "ui", "com.google.antigravity/ui", "com.google.antigravity"):
+        nested = meta.get(nested_key)
+        if isinstance(nested, dict):
+            scopes.append(nested)
+    for scope in scopes:
+        for key in ("conversationId", "conversation_id", "cascadeId", "cascade_id", "sessionId", "session_id"):
+            val = scope.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def _extract_meta_workspace_dir(meta):
+    if not isinstance(meta, dict):
+        return None
+    scopes = [meta]
+    for nested_key in ("antigravity", "ui", "com.google.antigravity/ui", "com.google.antigravity"):
+        nested = meta.get(nested_key)
+        if isinstance(nested, dict):
+            scopes.append(nested)
+    for scope in scopes:
+        for key in ("workspace_dir", "workspaceDir", "cwd"):
+            directory = _uri_or_path_to_dir(scope.get(key))
+            if directory is not None and not _is_excluded_workspace(directory):
+                return directory
+    return None
+
+
 class Studio:
     def __init__(self, directory, rpc_sender=None):
         self.directory = Path(directory)
@@ -312,11 +347,15 @@ class Studio:
 
     def resolve_session_workspace(self, meta=None):
         for candidate_meta in (meta, self.client_meta):
-            if isinstance(candidate_meta, dict):
-                for key in ("workspace_dir", "workspaceDir", "cwd"):
-                    directory = _uri_or_path_to_dir(candidate_meta.get(key))
-                    if directory is not None and not _is_excluded_workspace(directory):
-                        return str(directory)
+            directory = _extract_meta_workspace_dir(candidate_meta)
+            if directory is not None:
+                return str(directory)
+        for candidate_meta in (meta, self.client_meta):
+            conv_id = _extract_conversation_id(candidate_meta)
+            if conv_id:
+                resolved = resolve_conversation_workspace(conv_id)
+                if resolved is not None and not _is_excluded_workspace(resolved):
+                    return str(resolved)
         roots = self.query_client_roots()
         if len(roots) == 1:
             return str(roots[0])
@@ -988,7 +1027,7 @@ class Studio:
     }, ("action",), app=True)
     def app_project(self, action, project_dir=None, main_tex=None, parent_dir=None, project_name="",
                     template="article", paper_title="", target_journal=None, use_existing_dir=False,
-                    workspace_dir=None):
+                    workspace_dir=None, *, _meta=None):
         if action == "list":
             default_parent = Path("D:/Projects")
             return "LaTeX projects", {
@@ -998,9 +1037,13 @@ class Studio:
             }
         if action == "pick_folder":
             initial = _clean_path_arg(project_dir) or _clean_path_arg(parent_dir) or _clean_path_arg(workspace_dir)
+            if not initial and _meta is not None:
+                initial = self.resolve_session_workspace(_meta) or ""
             return "Project folder", self.projects.pick_folder(initial or None)
         if action == "create_project":
             cleaned_parent = _clean_path_arg(parent_dir) or _clean_path_arg(workspace_dir)
+            if not cleaned_parent and _meta is not None:
+                cleaned_parent = self.resolve_session_workspace(_meta) or ""
             if not cleaned_parent:
                 raise ValueError("请选择项目的存放目录")
             project, chosen = self.projects.create_project(
@@ -1010,7 +1053,7 @@ class Studio:
         elif action == "open_project":
             cleaned_dir = _clean_path_arg(project_dir)
             cleaned_main = _clean_path_arg(main_tex)
-            cleaned_ws = _clean_path_arg(workspace_dir)
+            cleaned_ws = _clean_path_arg(workspace_dir) or (self.resolve_session_workspace(_meta) or "" if _meta is not None else "")
             base_ws = Path(cleaned_ws).expanduser().resolve() if cleaned_ws else None
             if not cleaned_dir:
                 raise ValueError("请选择项目文件夹")
@@ -1310,7 +1353,7 @@ def dispatch(studio, method, params):
             args = params.get("arguments", {})
             validate(args, definition["inputSchema"])
             meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else None
-            if name in ("open_latex_studio", "latex_studio_app_get_state") and meta is not None:
+            if name in ("open_latex_studio", "latex_studio_app_get_state", "latex_studio_app_project") and meta is not None:
                 summary, payload = function(studio, **args, _meta=meta)
             else:
                 summary, payload = function(studio, **args)
