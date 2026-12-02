@@ -1703,6 +1703,226 @@ class PDFTests(TemporaryCase):
         self.assertEqual(res_trunc["structuredContent"]["published_count"], 1)
         self.assertEqual(res_trunc["structuredContent"]["uncached_count"], 0)
 
+    def test_exporter_sanitizers_and_flatten(self):
+        from server.exporter import (
+            flatten_tex_inputs, strip_lineno_options, strip_note_macros, strip_tex_comments,
+        )
+
+        raw = (
+            "\\documentclass[a4paper,lineno,11pt]{article}\n"
+            "\\usepackage{lineno}\n"
+            "\\newcommand{\\note}[1]{\\textcolor{red}{[#1]}}\n"
+            "\\newcommand{\\foo}[1]{% keep macro brace continuation\n"
+            "  \\textbf{#1}}\n"
+            "\\begin{document}\n"
+            "\\linenumbers\n"
+            "% Full comment line to strip\n"
+            "Drag increases by 20\\% here. \\note{Check $\\delta = 10^{-4}$ and \\emph{nested {braces}}!} Tail. % inline todo\n"
+            "\\end{document}\n"
+        )
+        no_notes = strip_note_macros(raw)
+        self.assertIn(r"\newcommand{\note}[1]", no_notes)
+        self.assertNotIn("nested {braces}", no_notes)
+        self.assertIn("Drag increases by 20\\% here. Tail.", no_notes)
+
+        no_lineno = strip_lineno_options(no_notes)
+        self.assertIn(r"\documentclass[a4paper,11pt]{article}", no_lineno)
+        self.assertNotIn(r"\usepackage{lineno}", no_lineno)
+        self.assertNotIn(r"\linenumbers", no_lineno)
+        self.assertEqual(strip_lineno_options("\\documentclass[lineno]{jfm}\n"), "\\documentclass{jfm}\n")
+
+        no_comments = strip_tex_comments(no_lineno)
+        self.assertNotIn("Full comment line", no_comments)
+        self.assertNotIn("inline todo", no_comments)
+        self.assertIn(r"20\%", no_comments)
+        self.assertIn(r"\newcommand{\foo}[1]{%", no_comments)
+
+        # flatten_tex_inputs (including cycle protection)
+        ws = self.directory / "flat_ws"
+        ws.mkdir()
+        (ws / "sec1.tex").write_text("Intro text.\\input{sec2}\n", encoding="utf-8")
+        (ws / "sec2.tex").write_text("Deep text.\\input{sec1}\n", encoding="utf-8")
+        main = ws / "main.tex"
+        main.write_text("\\begin{document}\n\\input{sec1}\n\\end{document}\n", encoding="utf-8")
+        flattened = flatten_tex_inputs(main, ws)
+        self.assertIn("Intro text.", flattened)
+        self.assertIn("Deep text.", flattened)
+        self.assertNotIn(r"\input{sec1}", flattened)
+
+    def test_exporter_arxiv_source_pdf_and_diff_pdf(self):
+        import zipfile
+        from server.exporter import normal_build_dir_for
+        from server.mcp_server import dispatch
+
+        ws = self.directory / "exp_proj"
+        ws.mkdir()
+        (ws / ".git").mkdir()
+        (ws / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (ws / "figures").mkdir()
+        (ws / "figures" / "fig_used.png").write_bytes(b"\x89PNG\r\n\x1a\nUSED")
+        (ws / "figures" / "unused_draft.png").write_bytes(b"\x89PNG\r\n\x1a\nDRAFT")
+        (ws / "custom.cls").write_text("\\LoadClass{article}\n", encoding="utf-8")
+        (ws / "custom.bst").write_text("% bst\n", encoding="utf-8")
+        (ws / "refs.bib").write_text("@article{k1, title={T}, author={A}, year={2025}}\n", encoding="utf-8")
+        (ws / "sec_body.tex").write_text(
+            "% subfile comment\nBody 15\\% text \\note{remove nested {note}} with \\includegraphics{figures/fig_used}.\n",
+            encoding="utf-8",
+        )
+        (ws / "main.aux").write_text("aux noise\n", encoding="utf-8")
+        (ws / "main.pdf").write_bytes(b"%PDF-compiled-main")
+        main = ws / "main.tex"
+        orig_main_text = (
+            "\\documentclass[lineno]{article}\n"
+            "\\newcommand{\\note}[1]{[#1]}\n"
+            "\\begin{document}\n"
+            "% main secret comment\n"
+            "Hello \\note{author todo $x^{2}$}.\n"
+            "\\input{sec_body}\n"
+            "\\bibliographystyle{custom}\n"
+            "\\bibliography{refs}\n"
+            "\\end{document}\n"
+        )
+        main.write_text(orig_main_text, encoding="utf-8")
+
+        studio = Studio(self.directory / "exp_data")
+        self.addCleanup(studio.close)
+        studio.projects.write_manifest(ws, main, project_name="MyPaper")
+        studio.select(main, "normal")
+
+        # Seed a compiled studio.bbl + studio.fls in normal build dir
+        bdir = normal_build_dir_for(studio.compiler.root, main)
+        bdir.mkdir(parents=True, exist_ok=True)
+        (bdir / "studio.bbl").write_text("\\begin{thebibliography}{1}\\bibitem{k1}Ref\\end{thebibliography}\n", encoding="utf-8")
+        (bdir / "studio.fls").write_text(
+            f"INPUT {ws / 'custom.cls'}\nINPUT {ws / 'figures' / 'fig_used.png'}\n",
+            encoding="utf-8",
+        )
+
+        # 1. arXiv ZIP export
+        arxiv_out = self.directory / "out_arxiv.zip"
+        res_arxiv = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_export",
+            "arguments": {
+                "action": "export",
+                "tex_path": str(main),
+                "mode": "arxiv_zip",
+                "output_path": str(arxiv_out),
+                "strip_notes": True,
+                "strip_comments": True,
+                "strip_lineno": True,
+                "flatten_inputs": False,
+            },
+        })
+        self.assertFalse(res_arxiv.get("isError"), res_arxiv)
+        ax = res_arxiv["structuredContent"]
+        self.assertTrue(ax["has_bbl"])
+        self.assertEqual(ax["figure_count"], 1)
+        self.assertEqual(ax["warnings"], [])
+        self.assertIn("main.bbl", ax["included_files"])
+        self.assertIn("figures/fig_used.png", ax["included_files"])
+        self.assertIn("custom.cls", ax["included_files"])
+        self.assertIn("custom.bst", ax["included_files"])
+        self.assertNotIn("figures/unused_draft.png", ax["included_files"])
+        self.assertNotIn("main.aux", ax["included_files"])
+        self.assertNotIn("main.pdf", ax["included_files"])
+        self.assertNotIn(".latex-studio.json", ax["included_files"])
+        self.assertFalse(any(f.startswith(".git") for f in ax["included_files"]))
+        with zipfile.ZipFile(arxiv_out, "r") as zf:
+            z_main = zf.read("main.tex").decode("utf-8")
+            z_sub = zf.read("sec_body.tex").decode("utf-8")
+        self.assertNotIn("main secret comment", z_main)
+        self.assertNotIn("author todo", z_main)
+        self.assertIn(r"\documentclass{article}", z_main)
+        self.assertNotIn("subfile comment", z_sub)
+        self.assertNotIn("remove nested", z_sub)
+        self.assertIn(r"15\%", z_sub)
+        # Original source file on disk MUST be 100% untouched!
+        self.assertEqual(main.read_text(encoding="utf-8"), orig_main_text)
+
+        # 2. Flattened arXiv ZIP export
+        flat_out = self.directory / "out_arxiv_flat.zip"
+        res_flat = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_export",
+            "arguments": {
+                "action": "export", "tex_path": str(main), "mode": "arxiv_zip",
+                "output_path": str(flat_out), "flatten_inputs": True, "strip_notes": True,
+            },
+        })
+        self.assertFalse(res_flat.get("isError"), res_flat)
+        with zipfile.ZipFile(flat_out, "r") as zf:
+            self.assertNotIn("sec_body.tex", zf.namelist())
+            self.assertIn("Body 15\\% text", zf.read("main.tex").decode("utf-8"))
+
+        # 3. Overleaf / Source ZIP export
+        src_out = self.directory / "out_source.zip"
+        res_src = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_export",
+            "arguments": {"action": "export", "tex_path": str(main), "mode": "source_zip", "output_path": str(src_out)},
+        })
+        self.assertFalse(res_src.get("isError"), res_src)
+        sd = res_src["structuredContent"]
+        self.assertIn("refs.bib", sd["included_files"])
+        self.assertIn("main.tex", sd["included_files"])
+        self.assertIn("sec_body.tex", sd["included_files"])
+        self.assertIn("figures/fig_used.png", sd["included_files"])
+        self.assertNotIn("main.pdf", sd["included_files"])
+        self.assertNotIn("main.aux", sd["included_files"])
+        self.assertNotIn(".latex-studio.json", sd["included_files"])
+
+        # 4. diff_pdf errors cleanly when no diff snapshot exists, succeeds when present
+        res_nodiff = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_export",
+            "arguments": {"action": "export", "tex_path": str(main), "mode": "diff_pdf"},
+        })
+        self.assertTrue(res_nodiff.get("isError"))
+
+        fake_norm = SimpleNamespace(pdf=b"%PDF-1.4 NORMAL")
+        fake_diff = SimpleNamespace(pdf=b"%PDF-1.4 DIFF")
+        pdf_out = self.directory / "out_clean.pdf"
+        diff_out = self.directory / "out_diff.pdf"
+        with patch.object(studio, "snapshot_for", side_effect=lambda p, m: fake_norm if m == "normal" else fake_diff):
+            res_pdf = dispatch(studio, "tools/call", {
+                "name": "latex_studio_app_export",
+                "arguments": {"action": "export", "tex_path": str(main), "mode": "pdf", "output_path": str(pdf_out)},
+            })
+            res_diff = dispatch(studio, "tools/call", {
+                "name": "latex_studio_app_export",
+                "arguments": {"action": "export", "tex_path": str(main), "mode": "diff_pdf", "output_path": str(diff_out)},
+            })
+        self.assertFalse(res_pdf.get("isError"), res_pdf)
+        self.assertFalse(res_diff.get("isError"), res_diff)
+        self.assertEqual(pdf_out.read_bytes(), b"%PDF-1.4 NORMAL")
+        self.assertEqual(diff_out.read_bytes(), b"%PDF-1.4 DIFF")
+
+        # 5. Live sanitized PDF recompile (strip_notes=True, strip_lineno=True) on minimal valid TeX
+        min_ws = self.directory / "exp_min_pdf"
+        min_ws.mkdir()
+        min_tex = min_ws / "doc.tex"
+        min_tex.write_text(
+            "\\documentclass{article}\n"
+            "\\newcommand{\\note}[1]{[#1]}\n"
+            "\\begin{document}\n"
+            "Clean body text \\note{secret review note}.\n"
+            "\\end{document}\n",
+            encoding="utf-8",
+        )
+        studio.select(min_tex, "normal")
+        san_pdf = self.directory / "out_sanitized.pdf"
+        res_san = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_export",
+            "arguments": {
+                "action": "export", "tex_path": str(min_tex), "mode": "pdf",
+                "output_path": str(san_pdf), "strip_notes": True, "strip_lineno": True,
+            },
+        })
+        self.assertFalse(res_san.get("isError"), res_san)
+        self.assertTrue(san_pdf.is_file())
+        with fitz.open(san_pdf) as doc_pdf:
+            extracted = "".join(page.get_text() for page in doc_pdf)
+        self.assertIn("Clean body text", extracted)
+        self.assertNotIn("secret review note", extracted)
+        self.assertIn("secret review note", min_tex.read_text(encoding="utf-8"))
+
     def test_fix_diagnostics_batch_descending_spans_preamble_and_agent_prompt(self):
         from server.mcp_server import dispatch
 
@@ -2488,13 +2708,14 @@ class IntegrationTests(TemporaryCase):
                 self.assertLess(len(resource["text"].encode("utf-8")), 1_048_576)
                 self.assertNotRegex(resource["text"], r"https?://[A-Za-z0-9]")
                 definitions = {tool["name"]: tool for tool in replies[4]["result"]["tools"]}
-                self.assertEqual(len(definitions), 19)
+                self.assertEqual(len(definitions), 20)
                 self.assertEqual(definitions["latex_studio_app_project"]["_meta"]["ui"]["visibility"], ["app"])
                 self.assertEqual(definitions["latex_studio_app_direct_edit"]["_meta"]["ui"]["visibility"], ["app"])
                 self.assertEqual(definitions["latex_studio_app_checkpoints"]["_meta"]["ui"]["visibility"], ["app"])
                 self.assertEqual(definitions["latex_studio_app_prepare_superpower"]["_meta"]["ui"]["visibility"], ["app"])
                 self.assertEqual(definitions["latex_studio_app_proofread"]["_meta"]["ui"]["visibility"], ["app"])
                 self.assertEqual(definitions["latex_studio_app_fix_diagnostics"]["_meta"]["ui"]["visibility"], ["app"])
+                self.assertEqual(definitions["latex_studio_app_export"]["_meta"]["ui"]["visibility"], ["app"])
                 self.assertIn("model", definitions["latex_get_audit_packet"]["_meta"]["ui"]["visibility"])
                 self.assertIn("model", definitions["latex_get_proofread_chunks"]["_meta"]["ui"]["visibility"])
                 self.assertIn("model", definitions["latex_publish_proofread"]["_meta"]["ui"]["visibility"])

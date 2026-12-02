@@ -23,6 +23,10 @@ from server.annotations import Annotations
 from server.checkpoints import Checkpoints
 from server.compiler import Compiler, file_stamp, read
 from server.differ import read_revision, write_diff
+from server.exporter import (
+    default_export_path, export_arxiv_zip, export_diff_pdf, export_pdf,
+    export_source_zip, normal_build_dir_for, pick_save_path, reveal_in_explorer,
+)
 from server.layout_guard import alert_delta, analyze_layout
 from server.projects import (
     ProjectRegistry, data_dir, detect_active_agy_workspace, find_project_root,
@@ -1652,6 +1656,91 @@ class Studio:
             "agent_prompt": agent_prompt,
             "build": build_outcome,
         }
+
+    @tool("latex_studio_app_export", "导出稿件", "导出成品 PDF、Diff 对比 PDF、arXiv/期刊提交包或 Overleaf 源码包。", {
+        "action": choice("export", "pick_save_path", "reveal"),
+        "tex_path": STRING,
+        "mode": choice("pdf", "diff_pdf", "arxiv_zip", "source_zip"),
+        "output_path": STRING,
+        "strip_notes": prop("boolean", default=False),
+        "strip_lineno": prop("boolean", default=False),
+        "strip_comments": prop("boolean", default=True),
+        "flatten_inputs": prop("boolean", default=False),
+        "target_path": STRING,
+    }, app=True)
+    def app_export(
+        self,
+        action="export",
+        tex_path=None,
+        mode="pdf",
+        output_path=None,
+        strip_notes=False,
+        strip_lineno=False,
+        strip_comments=True,
+        flatten_inputs=False,
+        target_path=None,
+    ):
+        if action == "reveal":
+            return "已定位导出文件", reveal_in_explorer(target_path or output_path or "")
+
+        path = self.current_path(tex_path)
+        project_root = (find_project_root(path) or path.parent).resolve()
+        manifest = read_manifest(project_root)
+        project_name = (manifest.get("project_name") if manifest else None) or project_root.name
+
+        if action == "pick_save_path":
+            default_p = default_export_path(project_root, project_name, mode)
+            init_dir = default_p.parent if default_p.parent.is_dir() else project_root
+            return "选择导出位置", pick_save_path(init_dir, default_p.name, default_p.suffix)
+
+        if mode == "pdf":
+            normal_bytes = None
+            if not strip_notes and not strip_lineno:
+                snapshot = self.snapshot_for(path, "normal")
+                if snapshot is None:
+                    self.build(path, wait=True, origin="app")
+                    snapshot = self.snapshot_for(path, "normal")
+                normal_bytes = snapshot.pdf if snapshot else None
+            result = export_pdf(
+                path, project_root, project_name,
+                output_path=output_path,
+                strip_notes=strip_notes,
+                strip_lineno=strip_lineno,
+                normal_pdf_bytes=normal_bytes,
+            )
+            return "PDF 导出完成", result
+
+        if mode == "diff_pdf":
+            snapshot = self.snapshot_for(path, "diff")
+            result = export_diff_pdf(
+                project_root, project_name,
+                output_path=output_path,
+                diff_pdf_bytes=snapshot.pdf if snapshot else None,
+            )
+            return "Diff PDF 导出完成", result
+
+        if mode == "arxiv_zip":
+            with self.lock:
+                record = self.documents.get(path)
+                deps = tuple(record.dependencies.get("normal", ())) if record else ()
+            build_dir = normal_build_dir_for(self.compiler.root, path)
+            result = export_arxiv_zip(
+                path, project_root, project_name,
+                output_path=output_path,
+                build_dir=build_dir,
+                record_dependencies=deps,
+                strip_notes=strip_notes,
+                strip_comments=strip_comments,
+                strip_lineno=strip_lineno,
+                flatten_inputs=flatten_inputs,
+            )
+            return "arXiv / 期刊包导出完成", result
+
+        result = export_source_zip(
+            path, project_root, project_name,
+            output_path=output_path,
+        )
+        return "源码包导出完成", result
 
 
 def validate(value, schema, field="arguments"):

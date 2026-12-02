@@ -290,4 +290,16 @@ export interface Selection {
   box: boolean;
   jump: boolean;
 }
+export type ExportMode = "pdf" | "diff_pdf" | "arxiv_zip" | "source_zip";
+export interface ExportResponse {
+  status: string;
+  mode: ExportMode;
+  output_path: string;
+  size_bytes: number;
+  file_count: number;
+  figure_count: number;
+  included_files: string[];
+  has_bbl: boolean;
+  warnings: string[];
+}
 

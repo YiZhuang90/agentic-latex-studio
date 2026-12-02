@@ -1,5 +1,5 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
-import { AlertCircle, Atom, BookOpen, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, FolderOpen, FolderPlus, Maximize, MessageSquarePlus, Minus, PencilLine, Plus, RefreshCw, Scan, Search, Sparkles, X } from "lucide-react";
+import { Activity, AlertCircle, Atom, BookOpen, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Download, FolderOpen, FolderPlus, History, Layers, ListTree, Maximize, MessageSquare, MessageSquarePlus, Minus, PencilLine, Plus, RefreshCw, Scan, Search, Sparkles, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { z } from "zod/v4";
@@ -18,7 +18,7 @@ import { Separator } from "./components/ui/separator";
 import { Tabs, TabsList, TabsTrigger } from "./components/ui/tabs";
 import { Textarea } from "./components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./components/ui/tooltip";
-import type { AgentFixItem, AgyProjectItem, Anchor, Annotation, CheckpointEntry, CheckpointListResponse, FixDiagnosticsResponse, Focus, LocalReplacementItem, ProjectListResponse, Projection, ProofreadCategory, ProofreadResponse, Rect, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, WarningItem, Word } from "./lib/contracts";
+import type { AgentFixItem, AgyProjectItem, Anchor, Annotation, CheckpointEntry, CheckpointListResponse, ExportMode, ExportResponse, FixDiagnosticsResponse, Focus, LocalReplacementItem, ProjectListResponse, Projection, ProofreadCategory, ProofreadResponse, Rect, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, WarningItem, Word } from "./lib/contracts";
 import { CitationEditor, VisualMathEditor } from "./lib/mathEdit";
 import { CrossRefEditor, MixedProseEditor } from "./lib/proseEdit";
 import { Scheduler } from "./lib/scheduler";
@@ -39,7 +39,19 @@ const tool = {
   project: "latex_studio_app_project",
   proofread: "latex_studio_app_proofread",
   fixDiagnostics: "latex_studio_app_fix_diagnostics",
+  export: "latex_studio_app_export",
 };
+const exportModes: readonly [ExportMode, string, string][] = [
+  ["pdf", "成品 PDF", "导出当前编译 PDF，可选剥离红字与行号"],
+  ["diff_pdf", "Diff 对比 PDF", "导出红删蓝增审稿对比版"],
+  ["arxiv_zip", "arXiv / 期刊包", "精准打包 .tex + .bbl + 图 + .cls"],
+  ["source_zip", "Overleaf 源码包", "完整 .tex + .bib + 图 可编辑包"],
+];
+function formatBytes(bytes: number): string {
+  if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(2)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
 const proofreadCategoryLabels: Record<ProofreadCategory, string> = {
   typo: "拼写",
   duplication: "重复词",
@@ -254,7 +266,18 @@ function Studio() {
   const [browsing, setBrowsing] = useState(false);
   const browseSeq = useRef(0);
   const [compileMenuOpen, setCompileMenuOpen] = useState(false);
-  const [dialog, setDialog] = useState<"open_project" | "create_project" | "path" | "diff">();
+  const [dialog, setDialog] = useState<"open_project" | "create_project" | "path" | "diff" | "export">();
+  const [exportMode, setExportMode] = useState<ExportMode>("pdf");
+  const [exportOutPath, setExportOutPath] = useState("");
+  const [exportPdfStripNotes, setExportPdfStripNotes] = useState(false);
+  const [exportArxivClean, setExportArxivClean] = useState(true);
+  const [exportStripLineno, setExportStripLineno] = useState(false);
+  const [exportFlatten, setExportFlatten] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [exportPicking, setExportPicking] = useState(false);
+  const [exportResult, setExportResult] = useState<ExportResponse>();
+  const [exportError, setExportError] = useState("");
+  const [dockOpen, setDockOpen] = useState(false);
   const [pathInput, setPathInput] = useState("");
   const [projectPath, setProjectPath] = useState("");
   const [mainChoices, setMainChoices] = useState<{ directory: string; files: string[] }>();
@@ -296,8 +319,6 @@ function Studio() {
   const [readonlyNoticesOpen, setReadonlyNoticesOpen] = useState(false);
   const [checkpointSavedFlash, setCheckpointSavedFlash] = useState(false);
   const checkpointFlashTimer = useRef<number | undefined>(undefined);
-  const drawerTabsRef = useRef<HTMLDivElement>(null);
-  const [drawerPill, setDrawerPill] = useState<{ left: number; width: number; ready: boolean }>({ left: 0, width: 0, ready: false });
   const proofreadSeq = useRef(0);
   const proofreadJobSeq = useRef(0);
   const [query, setQuery] = useState("");
@@ -1293,28 +1314,69 @@ function Studio() {
     + autoWarnings.length
     + agentWarnings.length
     + activeProofreadIssues.length;
+  const totalDockBadge = pending.length + actionableDiagCount;
 
-  useLayoutEffect(() => {
-    const container = drawerTabsRef.current;
-    if (!container || !drawer) {
-      setDrawerPill(prev => (prev.ready ? { ...prev, ready: false } : prev));
-      return;
+  function showExportDialog() {
+    setExportOutPath("");
+    setExportResult(undefined);
+    setExportError("");
+    setDialog("export");
+  }
+
+  async function pickExportPath() {
+    if (!doc || exportPicking) return;
+    setExportPicking(true);
+    setExportError("");
+    try {
+      const res = await scheduler.call<{ path?: string | null; output_path?: string | null; cancelled?: boolean }>(tool.export, {
+        action: "pick_save_path",
+        tex_path: doc.tex_path,
+        mode: exportMode,
+      });
+      const chosen = res.path ?? res.output_path;
+      if (chosen) setExportOutPath(chosen);
+    } catch (error) {
+      setExportError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setExportPicking(false);
     }
-    const measure = () => {
-      const activeEl = container.querySelector<HTMLElement>('[data-drawer-tab-active="true"]');
-      if (!activeEl) {
-        setDrawerPill(prev => (prev.ready ? { ...prev, ready: false } : prev));
-        return;
-      }
-      const left = activeEl.offsetLeft;
-      const width = activeEl.offsetWidth;
-      setDrawerPill(prev => (prev.left === left && prev.width === width && prev.ready ? prev : { left, width, ready: true }));
-    };
-    measure();
-    const ro = new ResizeObserver(measure);
-    ro.observe(container);
-    return () => ro.disconnect();
-  }, [drawer, tab, pending.length, actionableDiagCount]);
+  }
+
+  async function runExport() {
+    if (!doc || exporting) return;
+    setExporting(true);
+    setExportError("");
+    setExportResult(undefined);
+    try {
+      const stripNotes = exportMode === "pdf" ? exportPdfStripNotes : exportMode === "arxiv_zip" ? exportArxivClean : false;
+      const stripComments = exportMode === "arxiv_zip" ? exportArxivClean : false;
+      const stripLineno = (exportMode === "pdf" || exportMode === "arxiv_zip") ? exportStripLineno : false;
+      const flattenInputs = exportMode === "arxiv_zip" ? exportFlatten : false;
+      const cleanedOut = cleanPathInput(exportOutPath);
+      const res = await scheduler.call<ExportResponse>(tool.export, {
+        action: "export",
+        tex_path: doc.tex_path,
+        mode: exportMode,
+        ...(cleanedOut ? { output_path: cleanedOut } : {}),
+        strip_notes: stripNotes,
+        strip_lineno: stripLineno,
+        strip_comments: stripComments,
+        flatten_inputs: flattenInputs,
+      });
+      setExportResult(res);
+    } catch (error) {
+      setExportError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  function revealExportFile(targetPath: string) {
+    if (!doc || !targetPath) return;
+    void scheduler.call(tool.export, { action: "reveal", tex_path: doc.tex_path, target_path: targetPath }).catch(error => {
+      setExportError(error instanceof Error ? error.message : String(error));
+    });
+  }
 
   useEffect(() => () => window.clearTimeout(checkpointFlashTimer.current), []);
 
@@ -1574,54 +1636,72 @@ function Studio() {
             <TooltipContent side="bottom">查找（Ctrl+F）</TooltipContent>
           </Tooltip>
 
-          {/* Zone 4: Right Details Drawer (Sliding Active Pill) */}
-          <div
-            ref={drawerTabsRef}
-            className="relative ml-auto flex h-8 max-w-full flex-nowrap items-center gap-0.5 rounded-md border border-border bg-muted p-0.5"
+          {/* Zone 4: Export Action */}
+          <Button
+            variant="outline"
+            size="sm"
+            className="ml-auto h-8 gap-1.5 px-2.5 text-xs font-medium"
+            disabled={!doc || unavailable}
+            onClick={showExportDialog}
           >
-            {drawerPill.ready && (
-              <span
-                aria-hidden
-                style={{ width: drawerPill.width, transform: `translate3d(${drawerPill.left}px, 0, 0)` }}
-                className="pointer-events-none absolute top-0.5 bottom-0.5 left-0 rounded bg-card shadow-xs ring-1 ring-border transition-[transform,width] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
-              />
-            )}
-            {([
-              ["annotations", pending.length ? `批注 (${pending.length})` : "批注", false],
-              ["diagnostics", actionableDiagCount > 0 ? `诊断 (${actionableDiagCount})` : "诊断", (diagnostics?.error_count ?? 0) > 0],
-              ["outline", "大纲", false],
-              ["history", "版本", false],
-            ] as const).map(([key, label, hasErr]) => {
-              const active = drawer && tab === key;
-              return (
-                <Button
-                  key={key}
-                  size="sm"
-                  variant="ghost"
-                  data-drawer-tab-active={active ? "true" : undefined}
-                  aria-pressed={active}
-                  className={cn(
-                    "relative z-10 h-7 rounded px-2 text-xs tabular-nums transition-colors hover:bg-transparent",
-                    active
-                      ? hasErr
-                        ? "font-medium text-destructive"
-                        : "font-medium text-foreground"
-                      : hasErr
-                        ? "font-medium text-destructive/90 hover:text-destructive"
-                        : "text-muted-foreground hover:text-foreground"
-                  )}
-                  onClick={() => openDrawer(key)}
-                >
-                  {label}
-                </Button>
-              );
-            })}
-          </div>
+            <Download className="size-3.5" strokeWidth={1.75} />
+            <span>导出</span>
+          </Button>
         </div>
       </header>
 
       <div ref={bodyFrame} className="flex min-h-0 flex-1 flex-col min-[850px]:flex-row">
         <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+          {hasNotice && (
+            <div className="pointer-events-none absolute inset-x-4 top-4 z-20 flex justify-center">
+              <div className="pointer-events-auto">
+                <Popover open={bubbleOpen} onOpenChange={setBubbleOpen}>
+                  <PopoverTrigger asChild>
+                    <button
+                      type="button"
+                      aria-label={isErrorNotice ? "查看报错详情" : isWarningNotice ? "查看编译提示" : "查看通知详情"}
+                      className={cn(
+                        "inline-flex max-w-64 cursor-pointer items-center gap-1.5 rounded-full border bg-popover/96 px-3 py-1 text-xs font-medium shadow-lg ring-1 ring-black/15 backdrop-blur-md transition-colors hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring dark:ring-white/10",
+                        isErrorNotice
+                          ? "border-destructive/75 text-destructive"
+                          : isWarningNotice
+                            ? "border-warning/75 text-warning"
+                            : agentNote
+                              ? "border-input text-foreground"
+                              : "border-success/75 text-success"
+                      )}
+                    >
+                      {(isErrorNotice || isWarningNotice) ? <AlertCircle className="size-3.5 shrink-0" /> : agentNote ? <Sparkles className="size-3.5 shrink-0" /> : <CheckCircle2 className="size-3.5 shrink-0" />}
+                      <span className="truncate">{noticeSummary}</span>
+                    </button>
+                  </PopoverTrigger>
+                  <PopoverContent side="bottom" align="center" collisionPadding={10} className="w-72 space-y-2.5 p-3 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className={cn("font-semibold", isErrorNotice ? "text-destructive" : isWarningNotice ? "text-warning" : agentNote ? "text-primary" : "text-foreground")}>
+                        {isErrorNotice ? "操作 / 定位报错" : isWarningNotice ? "编译提示" : agentNote ? "Agent 定位说明" : "状态提示"}
+                      </span>
+                      <Button size="icon" variant="ghost" className="size-6" aria-label="清除通知" onClick={() => {
+                        setFeedback(undefined);
+                        setAgentNote("");
+                        setBubbleOpen(false);
+                      }}><X className="size-3.5" /></Button>
+                    </div>
+                    {feedback && <p className={cn("leading-relaxed break-words", feedback.error ? "text-destructive" : feedback.warning ? "text-warning" : "text-muted-foreground")}>{feedback.text}</p>}
+                    {agentNote && <p className="leading-relaxed break-words text-muted-foreground">{agentNote}</p>}
+                    {loadingSelection && <p className="text-muted-foreground">正在定位对应 LaTeX 源码…</p>}
+                    {(isErrorNotice || isWarningNotice) && (diagnostics?.error_count ?? 0) > 0 && (
+                      <div className="flex justify-end pt-0.5">
+                        <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => {
+                          setBubbleOpen(false);
+                          openDrawer("diagnostics");
+                        }}>查看编译诊断</Button>
+                      </div>
+                    )}
+                  </PopoverContent>
+                </Popover>
+              </div>
+            </div>
+          )}
           {searchOpen && <form role="search" className="ui-pop-in absolute top-2.5 right-3 z-20 flex flex-wrap items-center gap-1 rounded-lg border border-border bg-popover/96 p-1.5 shadow-md backdrop-blur-md" onSubmit={event => {
             event.preventDefault();
             stepMatch(1);
@@ -1989,7 +2069,7 @@ function Studio() {
             })}
           </div>}
           </main>
-          {(count > 0 || hasNotice || !!doc) && (
+          {(count > 0 || !!doc) && (
             <div className="pointer-events-none absolute inset-x-3 bottom-3 z-20 flex flex-col items-end gap-2 min-[640px]:grid min-[640px]:grid-cols-[1fr_auto_1fr] min-[640px]:items-center">
               {doc ? (
                 <div className="pointer-events-auto self-start justify-self-start min-[640px]:self-auto">
@@ -2114,54 +2194,81 @@ function Studio() {
                   {icon("放大", <Plus />, () => changeZoom(zoom + 0.25), !count || zoom >= 4, undefined, true)}
                 </div>
               ) : <div className="hidden min-[640px]:block" />}
-              {hasNotice && (
-                <div className="pointer-events-auto justify-self-end">
-                  <Popover open={bubbleOpen} onOpenChange={setBubbleOpen}>
-                    <PopoverTrigger asChild>
+              <div
+                className="group pointer-events-auto relative self-end justify-self-end min-[640px]:self-auto"
+                onMouseLeave={() => setDockOpen(false)}
+              >
+                <div
+                  className={cn(
+                    "absolute right-0 bottom-full flex flex-col items-end gap-1.5 pb-2 transition-all duration-150 ease-out",
+                    dockOpen
+                      ? "pointer-events-auto translate-y-0 opacity-100"
+                      : "pointer-events-none translate-y-1.5 opacity-0 group-hover:pointer-events-auto group-hover:translate-y-0 group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:translate-y-0 group-focus-within:opacity-100"
+                  )}
+                >
+                  {([
+                    ["annotations", "批注", MessageSquare, pending.length, false],
+                    ["diagnostics", "诊断", Activity, actionableDiagCount, (diagnostics?.error_count ?? 0) > 0],
+                    ["outline", "大纲", ListTree, 0, false],
+                    ["history", "版本", History, 0, false],
+                  ] as const).map(([key, label, Icon, badgeCount, hasErr]) => {
+                    const active = drawer && tab === key;
+                    return (
                       <button
+                        key={key}
                         type="button"
-                        aria-label={isErrorNotice ? "查看报错详情" : isWarningNotice ? "查看编译提示" : "查看通知详情"}
+                        aria-pressed={active}
+                        onClick={() => {
+                          setTab(key);
+                          setDrawer(true);
+                          setDockOpen(false);
+                        }}
                         className={cn(
-                          "inline-flex max-w-64 cursor-pointer items-center gap-1.5 rounded-full border bg-popover/96 px-3 py-1 text-xs font-medium shadow-lg ring-1 ring-black/15 backdrop-blur-md transition-colors hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring dark:ring-white/10",
-                          isErrorNotice
-                            ? "border-destructive/75 text-destructive"
-                            : isWarningNotice
-                              ? "border-warning/75 text-warning"
-                              : agentNote
-                                ? "border-input text-foreground"
-                                : "border-success/75 text-success"
+                          "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border bg-popover/95 px-3 text-xs font-medium whitespace-nowrap shadow-md backdrop-blur-md transition-all duration-150 hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring",
+                          active
+                            ? "border-brand/50 text-brand ring-1 ring-brand/25"
+                            : hasErr
+                              ? "border-destructive/50 text-destructive"
+                              : "border-border text-foreground"
                         )}
                       >
-                        {(isErrorNotice || isWarningNotice) ? <AlertCircle className="size-3.5 shrink-0" /> : agentNote ? <Sparkles className="size-3.5 shrink-0" /> : <CheckCircle2 className="size-3.5 shrink-0" />}
-                        <span className="truncate">{noticeSummary}</span>
+                        <Icon className="size-3.5 shrink-0" strokeWidth={1.75} />
+                        <span>{label}</span>
+                        {badgeCount > 0 && (
+                          <span className={cn(
+                            "rounded-full px-1.5 py-0.25 text-[10px] font-semibold tabular-nums",
+                            hasErr ? "bg-destructive/15 text-destructive" : "bg-muted text-muted-foreground"
+                          )}>
+                            {badgeCount}
+                          </span>
+                        )}
                       </button>
-                    </PopoverTrigger>
-                    <PopoverContent side="top" align="end" collisionPadding={10} className="w-72 space-y-2.5 p-3 text-xs">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className={cn("font-semibold", isErrorNotice ? "text-destructive" : isWarningNotice ? "text-warning" : agentNote ? "text-primary" : "text-foreground")}>
-                          {isErrorNotice ? "操作 / 定位报错" : isWarningNotice ? "编译提示" : agentNote ? "Agent 定位说明" : "状态提示"}
-                        </span>
-                        <Button size="icon" variant="ghost" className="size-6" aria-label="清除通知" onClick={() => {
-                          setFeedback(undefined);
-                          setAgentNote("");
-                          setBubbleOpen(false);
-                        }}><X className="size-3.5" /></Button>
-                      </div>
-                      {feedback && <p className={cn("leading-relaxed break-words", feedback.error ? "text-destructive" : feedback.warning ? "text-warning" : "text-muted-foreground")}>{feedback.text}</p>}
-                      {agentNote && <p className="leading-relaxed break-words text-muted-foreground">{agentNote}</p>}
-                      {loadingSelection && <p className="text-muted-foreground">正在定位对应 LaTeX 源码…</p>}
-                      {(isErrorNotice || isWarningNotice) && (diagnostics?.error_count ?? 0) > 0 && (
-                        <div className="flex justify-end pt-0.5">
-                          <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => {
-                            setBubbleOpen(false);
-                            openDrawer("diagnostics");
-                          }}>查看编译诊断</Button>
-                        </div>
-                      )}
-                    </PopoverContent>
-                  </Popover>
+                    );
+                  })}
                 </div>
-              )}
+                <button
+                  type="button"
+                  aria-label="文档面板（批注、诊断、大纲、版本）"
+                  aria-expanded={dockOpen}
+                  onClick={() => setDockOpen(v => !v)}
+                  className={cn(
+                    "relative inline-flex size-9 cursor-pointer items-center justify-center rounded-full border border-border bg-card/95 text-foreground shadow-lg backdrop-blur-md transition-all duration-150 hover:scale-105 hover:bg-accent active:scale-95 focus-visible:outline-2 focus-visible:outline-ring",
+                    (dockOpen || drawer) && "border-brand/50 ring-1 ring-brand/25"
+                  )}
+                >
+                  <Layers className="size-4" strokeWidth={1.75} />
+                  {totalDockBadge > 0 && (
+                    <span className={cn(
+                      "absolute -top-1 -right-1 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-semibold tabular-nums shadow-xs",
+                      (diagnostics?.error_count ?? 0) > 0
+                        ? "bg-destructive text-white"
+                        : "bg-brand text-brand-foreground"
+                    )}>
+                      {totalDockBadge > 99 ? "99+" : totalDockBadge}
+                    </span>
+                  )}
+                </button>
+              </div>
             </div>
           )}
         </div>
@@ -2180,6 +2287,41 @@ function Studio() {
             style={isSideLayout ? { width: effectiveDrawerWidth } : { height: effectiveDrawerHeight }}
             className="flex shrink-0 flex-col overflow-hidden bg-card"
           >
+            <div className="flex h-9 shrink-0 items-center justify-between gap-1 border-b border-border bg-card px-2">
+              <div className="flex min-w-0 items-center gap-0.5">
+                {([
+                  ["annotations", pending.length ? `批注 ${pending.length}` : "批注", false],
+                  ["diagnostics", actionableDiagCount > 0 ? `诊断 ${actionableDiagCount}` : "诊断", (diagnostics?.error_count ?? 0) > 0],
+                  ["outline", "大纲", false],
+                  ["history", "版本", false],
+                ] as const).map(([key, label, hasErr]) => {
+                  const active = tab === key;
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setTab(key)}
+                      className={cn(
+                        "inline-flex h-7 cursor-pointer items-center rounded-md px-2 text-xs font-medium tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-ring",
+                        active
+                          ? hasErr
+                            ? "bg-destructive-soft text-destructive"
+                            : "bg-muted text-foreground"
+                          : hasErr
+                            ? "text-destructive/90 hover:bg-muted/60 hover:text-destructive"
+                            : "text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+                      )}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+              <Button size="icon" variant="ghost" className="size-7 shrink-0 text-muted-foreground hover:text-foreground" aria-label="关闭详情栏" onClick={() => setDrawer(false)}>
+                <X className="size-3.5" />
+              </Button>
+            </div>
             {tab === "annotations" && <div className="min-h-0 flex-1 space-y-2 overflow-auto p-3">
               {capabilities.message && !!pending.length && <Button size="sm" className="w-full" disabled={working} onClick={() => send(
                 "请处理以下 LaTeX 待办批注。\n\n" + pending.map((entry, i) =>
@@ -2527,19 +2669,23 @@ function Studio() {
       </Dialog>
 
       <Dialog open={!!dialog} onOpenChange={open => {
-        if (!open && !operation.current) {
+        if (!open && !operation.current && !exporting) {
           browseSeq.current++;
           projectListSeq.current++;
           setBrowsing(false);
           setLoadingProjects(false);
           setFeedback(undefined);
+          setExportError("");
           setDialog(undefined);
         }
       }}>
         <DialogContent
-          className={cn(dialog === "open_project" && "w-[min(32rem,calc(100%-2rem))] max-h-[calc(100vh-2rem)] overflow-y-auto gap-3")}
+          className={cn(
+            dialog === "open_project" && "w-[min(32rem,calc(100%-2rem))] max-h-[calc(100vh-2rem)] overflow-y-auto gap-3",
+            dialog === "export" && "w-[min(460px,calc(100%-2rem))] max-h-[calc(100vh-2rem)] overflow-y-auto gap-3"
+          )}
           onOpenAutoFocus={event => {
-            if (dialog === "open_project" || dialog === "create_project") return;
+            if (dialog === "open_project" || dialog === "create_project" || dialog === "export") return;
             event.preventDefault();
             document.getElementById(dialog === "diff" ? "comparison" : "tex-path")?.focus();
           }}
@@ -2790,6 +2936,143 @@ function Studio() {
                 placeholder="如 JFM、PRL、IEEE…" disabled={working} />
               {feedback?.error && <Alert variant="error">{feedback.text}</Alert>}
               <Button variant="brand" type="submit" disabled={working || !cleanPathInput(parentDir) || (!useExistingDir && !projectName.trim())}>创建项目并编译</Button>
+            </form>
+          </> : dialog === "export" ? <>
+            <div className="space-y-1">
+              <DialogTitle>导出论文</DialogTitle>
+              <DialogDescription>只读导出成品 PDF 或投稿压缩包，不会改动原始源码。</DialogDescription>
+            </div>
+            <form className="grid gap-3" onSubmit={event => {
+              event.preventDefault();
+              void runExport();
+            }}>
+              <div role="radiogroup" aria-label="导出模式" className="grid grid-cols-2 gap-2">
+                {exportModes.map(([modeKey, title, desc]) => {
+                  const selected = exportMode === modeKey;
+                  return (
+                    <button
+                      key={modeKey}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      disabled={exporting}
+                      onClick={() => {
+                        setExportMode(modeKey);
+                        setExportResult(undefined);
+                        setExportError("");
+                      }}
+                      className={cn(
+                        "flex cursor-pointer flex-col items-start gap-0.5 rounded-md border p-2.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-45",
+                        selected
+                          ? "border-brand bg-brand-soft/60 ring-1 ring-brand/30"
+                          : "border-border bg-card hover:bg-muted/60"
+                      )}
+                    >
+                      <span className={cn("text-xs font-medium", selected ? "text-brand" : "text-foreground")}>{title}</span>
+                      <span className="text-[11px] leading-snug text-muted-foreground">{desc}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {exportMode === "pdf" && (
+                <div className="space-y-1.5 rounded-md border border-border bg-muted/35 p-2.5">
+                  <Label className="flex cursor-pointer items-center gap-2 text-xs font-normal text-foreground">
+                    <input type="checkbox" className="size-3.5 accent-brand" checked={exportPdfStripNotes} disabled={exporting}
+                      onChange={e => setExportPdfStripNotes(e.target.checked)} />
+                    <span>剥离红字批注 (\note)</span>
+                  </Label>
+                  <Label className="flex cursor-pointer items-center gap-2 text-xs font-normal text-foreground">
+                    <input type="checkbox" className="size-3.5 accent-brand" checked={exportStripLineno} disabled={exporting}
+                      onChange={e => setExportStripLineno(e.target.checked)} />
+                    <span>隐藏行号 (lineno)</span>
+                  </Label>
+                </div>
+              )}
+
+              {exportMode === "arxiv_zip" && (
+                <div className="space-y-1.5 rounded-md border border-border bg-muted/35 p-2.5">
+                  <Label className="flex cursor-pointer items-center gap-2 text-xs font-normal text-foreground">
+                    <input type="checkbox" className="size-3.5 accent-brand" checked={exportArxivClean} disabled={exporting}
+                      onChange={e => setExportArxivClean(e.target.checked)} />
+                    <span>清理 % 注释与 \note 批注</span>
+                  </Label>
+                  <Label className="flex cursor-pointer items-center gap-2 text-xs font-normal text-foreground">
+                    <input type="checkbox" className="size-3.5 accent-brand" checked={exportStripLineno} disabled={exporting}
+                      onChange={e => setExportStripLineno(e.target.checked)} />
+                    <span>隐藏行号 (lineno)</span>
+                  </Label>
+                  <Label className="flex cursor-pointer items-center gap-2 text-xs font-normal text-foreground">
+                    <input type="checkbox" className="size-3.5 accent-brand" checked={exportFlatten} disabled={exporting}
+                      onChange={e => setExportFlatten(e.target.checked)} />
+                    <span>合并 \input 为单文件</span>
+                  </Label>
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <Label htmlFor="export-path" className="text-xs">保存路径（可选）</Label>
+                <div className="flex gap-2">
+                  <Input
+                    id="export-path"
+                    className="h-8 text-xs"
+                    placeholder="默认保存到项目 exports/ 目录"
+                    value={exportOutPath}
+                    disabled={exporting}
+                    onChange={e => { setExportOutPath(e.target.value); setExportError(""); }}
+                  />
+                  <Button type="button" variant="outline" size="sm" className="h-8 shrink-0" disabled={exporting || exportPicking || !doc} onClick={() => void pickExportPath()}>
+                    {exportPicking ? "选择中…" : "另存为…"}
+                  </Button>
+                </div>
+              </div>
+
+              {exportError && <Alert variant="error">{exportError}</Alert>}
+
+              <Button variant="brand" type="submit" className="w-full" disabled={exporting || !doc}>
+                {exporting && <RefreshCw className="size-3.5 animate-spin" />}
+                {exporting ? "正在导出…" : "立即导出"}
+              </Button>
+
+              {exportResult && (
+                <div className="space-y-2 rounded-md border border-brand/35 bg-brand-soft/45 p-3 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <CheckCircle2 className="size-4 shrink-0 text-brand" />
+                      <span className="truncate font-medium text-foreground" title={exportResult.output_path}>{filename(exportResult.output_path)}</span>
+                    </div>
+                    <span className="shrink-0 font-medium tabular-nums text-muted-foreground">{formatBytes(exportResult.size_bytes)}</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums text-muted-foreground">
+                    <span>共 {exportResult.file_count} 个文件</span>
+                    {exportResult.figure_count > 0 && <span>· 含 {exportResult.figure_count} 张图</span>}
+                    {exportResult.has_bbl && <Badge variant="brand" className="px-1.5 py-0 text-[10px]">已包含 .bbl</Badge>}
+                  </div>
+                  {exportResult.warnings.length > 0 && (
+                    <Alert variant="warning">
+                      <ul className="list-disc space-y-0.5 pl-4">
+                        {exportResult.warnings.map((w, i) => <li key={i}>{w}</li>)}
+                      </ul>
+                    </Alert>
+                  )}
+                  {exportResult.included_files.length > 0 && (
+                    <details className="text-[11px]">
+                      <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
+                        查看包含文件（{exportResult.included_files.length}）
+                      </summary>
+                      <ul className="mt-1.5 max-h-28 space-y-0.5 overflow-auto rounded bg-card/85 p-1.5 font-mono text-[11px] text-muted-foreground">
+                        {exportResult.included_files.map(item => <li key={item} className="truncate" title={item}>{item}</li>)}
+                      </ul>
+                    </details>
+                  )}
+                  <div className="flex justify-end pt-0.5">
+                    <Button type="button" variant="outline" size="sm" className="h-7 gap-1 text-xs" onClick={() => revealExportFile(exportResult.output_path)}>
+                      <FolderOpen className="size-3.5" />
+                      <span>打开所在文件夹</span>
+                    </Button>
+                  </div>
+                </div>
+              )}
             </form>
           </> : dialog === "diff" ? <>
             <DialogTitle>Diff 对比</DialogTitle>
