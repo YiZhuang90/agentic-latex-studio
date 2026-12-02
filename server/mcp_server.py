@@ -762,6 +762,7 @@ class Studio:
                          recent_tex_files=[name[:700] for name in recent_files[:15]],
                          workspace_dir=bound_workspace,
                          active_doc=document, diagnostics=diag, focus_target=focus,
+                         compiling=busy, busy=busy,
                          show_remarks=show_remarks_flag, remarks_count=remarks_count_val)
             if len(json.dumps(state, ensure_ascii=False).encode("utf-8")) >= 59_000:
                 state.update(available_tex_files=[], recent_tex_files=[], diagnostics=None, projects=[])
@@ -771,6 +772,7 @@ class Studio:
         entries = self.annotations.apply("list", path) if path else []
         state.update(available_tex_files=files, recent_tex_files=recent_files, workspace_dir=bound_workspace,
                      active_doc=document, diagnostics=diag, layout_alerts=layout_alerts,
+                     compiling=busy, busy=busy,
                      show_remarks=show_remarks_flag, remarks_count=remarks_count_val,
                      rendered_remarks=rendered_remarks_val, rendered_figures=rendered_figures_val,
                      outline=snapshot.outline if snapshot else [], annotations=self.annotations.project(entries, snapshot),
@@ -966,7 +968,7 @@ class Studio:
             prep_fn = prepare_diff if diff else (prepare_notes if mode == "notes" else None)
             return self.compiler.compile(
                 path, request, publish, full_clean=full_clean,
-                use_fmt=(use_fmt and mode != "notes"),
+                use_fmt=(use_fmt and not diff),
                 diff=bool(diff), prepare=prep_fn, build_variant=mode,
             )
 
@@ -1904,7 +1906,7 @@ class Studio:
                     record.show_remarks = True
                     self.seq += 1
                 return "已显示文中备注", self.state(tex_path=path, override_path=True)
-            self.build(path, wait=True, use_fmt=False, show_remarks=True, activate=False, origin="app")
+            self.build(path, wait=False, use_fmt=True, show_remarks=True, activate=False, origin="app")
             return "已编译并显示文中备注", self.state(tex_path=path, override_path=True)
 
         if action == "update_remark":
@@ -1922,7 +1924,7 @@ class Studio:
                 if show_remarks is not None:
                     record.show_remarks = bool(show_remarks)
                 want_rem = record.show_remarks
-            self.build(path, wait=True, use_fmt=(not want_rem), show_remarks=want_rem, activate=False, origin="app")
+            self.build(path, wait=False, use_fmt=True, show_remarks=want_rem, activate=False, origin="app")
             return "备注已更新", self.state(tex_path=path, override_path=True)
 
         if action == "delete_remark":
@@ -1940,7 +1942,7 @@ class Studio:
                 if show_remarks is not None:
                     record.show_remarks = bool(show_remarks)
                 want_rem = record.show_remarks
-            self.build(path, wait=True, use_fmt=(not want_rem), show_remarks=want_rem, activate=False, origin="app")
+            self.build(path, wait=False, use_fmt=True, show_remarks=want_rem, activate=False, origin="app")
             return "备注已删除", self.state(tex_path=path, override_path=True)
 
         if action == "resolve_insert_anchor":
@@ -1983,7 +1985,7 @@ class Studio:
                 if show_remarks is not None:
                     record.show_remarks = bool(show_remarks)
                 want_rem = record.show_remarks
-            self.build(path, wait=True, use_fmt=(not want_rem), show_remarks=want_rem, activate=False, origin="app")
+            self.build(path, wait=False, use_fmt=True, show_remarks=want_rem, activate=False, origin="app")
             return "图像已更新", self.state(tex_path=path, override_path=True)
 
         if action == "insert_at_anchor":
@@ -2009,7 +2011,7 @@ class Studio:
                 elif show_remarks is False:
                     record.show_remarks = False
                 want_rem = record.show_remarks
-            self.build(path, wait=True, use_fmt=(not want_rem), show_remarks=want_rem, activate=False, origin="app")
+            self.build(path, wait=False, use_fmt=True, show_remarks=want_rem, activate=False, origin="app")
             return f"已插入{labels.get(insert_kind, '内容')}", self.state(tex_path=path, override_path=True)
 
         raise ValueError(f"未知操作：{action}")

@@ -54,6 +54,9 @@ function extractStudioState(res: unknown): StudioState | undefined {
   if (obj.state && typeof obj.state === "object") return obj.state as StudioState;
   return undefined;
 }
+function isCompilingState(s?: { build_in_progress?: boolean; compiling?: boolean; busy?: boolean } | null): boolean {
+  return Boolean(s?.build_in_progress || s?.compiling || s?.busy);
+}
 const exportModes = [
   ["pdf", "成品 PDF", "当前编译成品，可选隐藏批注与行号", FileText],
   ["diff_pdf", "Diff 对比 PDF", "红删蓝增审稿修订对比版", GitCompare],
@@ -325,6 +328,16 @@ function Studio() {
   const [importingFig, setImportingFig] = useState(false);
   const [selectedFigureId, setSelectedFigureId] = useState<string>();
   const [draggingFigure, setDraggingFigure] = useState(false);
+  const [pendingFigureResize, setPendingFigureResize] = useState<{
+    id: string;
+    file: string;
+    line: number;
+    page: number;
+    targetRatio: number;
+    fromBuildId: string | null;
+    fromPageFp: string;
+    replacing?: boolean;
+  }>();
   const [replaceFigOpen, setReplaceFigOpen] = useState(false);
   const [replaceFigures, setReplaceFigures] = useState<string[]>([]);
   const [loadingReplaceFigs, setLoadingReplaceFigs] = useState(false);
@@ -457,13 +470,18 @@ function Studio() {
     if (prev?.active_doc?.build_id !== next.active_doc?.build_id) {
       scheduler.setView(next.active_doc?.build_id ?? null, motion.current);
     }
-    if (prev?.build_in_progress && !next.build_in_progress && !operation.current) {
-      setBubbleOpen(false);
+    if (isCompilingState(prev) && !isCompilingState(next) && !operation.current) {
       if ((next.diagnostics?.error_count ?? 0) > 0) {
+        setBubbleOpen(false);
         const msg = next.diagnostics?.first_error?.message;
         setFeedback({ text: msg ? `自动编译报错：${msg}` : "自动编译存在错误，可打开诊断查看。", error: true });
-      } else if (next.active_doc && prev.active_doc?.build_id !== next.active_doc.build_id) {
-        setFeedback({ text: `已自动更新（${((next.active_doc.timing_ms ?? 0) / 1000).toFixed(1)}s）` });
+      } else if (next.active_doc && prev?.active_doc?.build_id !== next.active_doc.build_id) {
+        const prevFps = prev?.active_doc?.page_fps ?? [];
+        const nextFps = next.active_doc.page_fps ?? [];
+        const pagesChanged = prevFps.length !== nextFps.length || nextFps.some((fp, i) => fp !== prevFps[i]);
+        if (pagesChanged) {
+          setFeedback({ text: `已更新预览（${((next.active_doc.timing_ms ?? 0) / 1000).toFixed(1)}s）` });
+        }
       }
     }
     latest.current = next;
@@ -560,7 +578,7 @@ function Studio() {
       polling = true;
       try {
         const before = latest.current;
-        if (!before || before.build_in_progress) {
+        if (!before || isCompilingState(before)) {
           await refresh("poll");
           return;
         }
@@ -575,7 +593,7 @@ function Studio() {
         }, "poll");
         if (!live || latest.current !== before || !canPoll()) return;
         if (stamp.changed) await refresh("poll");
-        else if (stamp.stale_source !== before.stale_source || stamp.build_in_progress !== before.build_in_progress) {
+        else if (stamp.stale_source !== before.stale_source || isCompilingState(stamp) !== isCompilingState(before)) {
           publish({ ...before, ...stamp });
         }
       } catch (error) {
@@ -1237,7 +1255,7 @@ function Studio() {
     lookupSeq.current++;
     setGrounded(undefined);
     void run("直接修改失败", async () => {
-      await scheduler.call(tool.directEdit, {
+      const res = await scheduler.call<unknown>(tool.directEdit, {
         tex_path: current.document,
         target_file: anchor.file,
         source_sha256: anchor.source_sha256,
@@ -1246,7 +1264,9 @@ function Studio() {
         replacement,
       });
       selectedDoc.current = { ...selectedDoc.current, path: current.document, mode: "normal" };
-      await refresh();
+      const returnedState = extractStudioState(res);
+      if (returnedState) publish(returnedState);
+      else await refresh();
       setBubbleOpen(false);
       const error = latest.current?.diagnostics?.first_error?.message;
       if (error) {
@@ -1289,7 +1309,7 @@ function Studio() {
   }
 
   const unavailable = !ready || working;
-  const building = !!state?.build_in_progress;
+  const building = isCompilingState(state);
   const superpowersDisabled = unavailable || building || !doc;
   function superpowerTip(key: string, trigger: ReactNode) {
     return (
@@ -1446,17 +1466,70 @@ function Studio() {
     return () => window.removeEventListener("keydown", onKey);
   }, [selectedFigureId]);
 
+  useEffect(() => {
+    if (!ready || !building) return;
+    let active = true;
+    const timer = window.setInterval(() => {
+      if (!active || scheduler.controlBusy || operation.current) return;
+      void refresh("poll").catch(() => {});
+    }, 550);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [ready, building]);
+
   function updateFigure(fig: RenderedFigure, patch: { new_width_ratio?: number; new_path?: string }) {
     if (!doc) return;
     setReplaceFigOpen(false);
-    runActionState("更新图像失败", {
-      action: "update_figure",
+    const fromBuildId = doc.build_id;
+    const fromPageFp = doc.page_fps?.[fig.page - 1] ?? "";
+    const targetRatio = patch.new_width_ratio ?? fig.current_ratio;
+    setPendingFigureResize({
+      id: fig.id,
       file: fig.file,
       line: fig.line,
-      ...(patch.new_width_ratio !== undefined ? { new_width_ratio: patch.new_width_ratio } : {}),
-      ...(patch.new_path !== undefined ? { new_path: patch.new_path } : {}),
-      show_remarks: showRemarks,
-    }, patch.new_path ? "已替换图像并重编。" : `已调整图像宽度为 ${Math.round((patch.new_width_ratio ?? fig.current_ratio) * 100)}%。`);
+      page: fig.page,
+      targetRatio,
+      fromBuildId,
+      fromPageFp,
+      replacing: Boolean(patch.new_path),
+    });
+    void run("更新图像失败", async () => {
+      try {
+        const res = await scheduler.call<unknown>(tool.action, {
+          tex_path: doc.tex_path,
+          action: "update_figure",
+          file: fig.file,
+          line: fig.line,
+          ...(patch.new_width_ratio !== undefined ? { new_width_ratio: patch.new_width_ratio } : {}),
+          ...(patch.new_path !== undefined ? { new_path: patch.new_path } : {}),
+          show_remarks: showRemarks,
+        });
+        const nextState = extractStudioState(res);
+        if (nextState) {
+          publish(nextState);
+          const nextDoc = nextState.active_doc;
+          const nextFigs = nextState.rendered_figures ?? nextDoc?.rendered_figures ?? [];
+          const matched = nextFigs.find(f => f.id === fig.id) ?? nextFigs.find(f => f.file === fig.file && f.line === fig.line);
+          if (matched && matched.id !== fig.id) {
+            setSelectedFigureId(matched.id);
+            setPendingFigureResize(prev => prev && prev.id === fig.id ? { ...prev, id: matched.id, page: matched.page } : prev);
+          }
+          const nextFp = nextDoc?.page_fps?.[(matched?.page ?? fig.page) - 1] ?? "";
+          if (!nextDoc?.build_id || (nextDoc.build_id === fromBuildId && nextFp === fromPageFp)) {
+            setPendingFigureResize(undefined);
+          }
+        } else {
+          setPendingFigureResize(undefined);
+        }
+        setFeedback({
+          text: patch.new_path
+            ? "已替换图像并重编。"
+            : `已调整图像宽度为 ${Math.round(targetRatio * 100)}%。`,
+        });
+      } catch (err) {
+        setPendingFigureResize(undefined);
+        throw err;
+      }
+    });
   }
 
   function handleReplaceFigOpenChange(open: boolean) {
@@ -2205,6 +2278,16 @@ function Studio() {
                 activeRemarkId={pageActiveRemark?.id}
                 figures={pageFigures}
                 selectedFigureId={pageSelectedFig?.id}
+                pendingResize={pendingFigureResize && pendingFigureResize.page === target
+                  ? { id: pendingFigureResize.id, targetRatio: pendingFigureResize.targetRatio, replacing: pendingFigureResize.replacing }
+                  : undefined}
+                onRenderedBuild={(renderedPage, renderedBuildId, renderedFp) => {
+                  setPendingFigureResize(prev => {
+                    if (!prev || prev.page !== renderedPage) return prev;
+                    if (renderedBuildId !== prev.fromBuildId || renderedFp !== prev.fromPageFp) return undefined;
+                    return prev;
+                  });
+                }}
                 onSelectFigure={fig => {
                   setCtxMenu(undefined);
                   setInsertPopup(undefined);
@@ -2596,7 +2679,7 @@ function Studio() {
                     </PopoverContent>
                   </Popover>
                 )}
-                {pageSelectedFig && !draggingFigure && (() => {
+                {pageSelectedFig && !draggingFigure && pendingFigureResize?.id !== pageSelectedFig.id && (() => {
                   const [x0, , x1, y1] = pageSelectedFig.box_bp;
                   const cxPct = ((x0 + x1) / 2 / size[0]) * 100;
                   const topPct = Math.min(96, (y1 / size[1]) * 100);

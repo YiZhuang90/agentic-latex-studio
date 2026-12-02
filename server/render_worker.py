@@ -4,6 +4,7 @@ from collections import OrderedDict
 import contextlib
 import io
 import json
+from pathlib import Path
 import sys
 
 import pymupdf as fitz
@@ -54,7 +55,9 @@ def main():
             try:
                 request = json.loads(row)
                 key = request["build_id"]
-                if "pdf" in request:
+                if "pdf_path" in request:
+                    documents[key] = Path(request["pdf_path"]).read_bytes()
+                elif "pdf" in request:
                     documents[key] = base64.b64decode(request["pdf"])
                 documents.move_to_end(key)
                 while len(documents) > 4:

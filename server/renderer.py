@@ -154,7 +154,11 @@ class Worker:
         key = snapshot.build_id
         message = {"build_id": key, "page": page, "width": width, "clip": clip, "png": png}
         if key not in self.loaded:
-            message["pdf"] = base64.b64encode(snapshot.pdf).decode("ascii")
+            snap_path = Path(snapshot.path) if getattr(snapshot, "path", None) else None
+            if snap_path is not None and snap_path.is_file():
+                message["pdf_path"] = str(snap_path)
+            else:
+                message["pdf"] = base64.b64encode(snapshot.pdf).decode("ascii")
         try:
             self.process.stdin.write(json.dumps(message).encode() + b"\n")
             self.process.stdin.flush()

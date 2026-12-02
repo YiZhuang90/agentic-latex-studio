@@ -214,7 +214,7 @@ class Compiler:
         for name, value in (("synctex", 1), ("max-print-line", width)):
             if name in flags:
                 argv.append(f"{flags[name]}={value}")
-        fmt = self.format_file(executable, flags, directory, tex_path, request.cancel) if use_fmt and not diff else None
+        fmt = self.format_file(executable, flags, directory, source, cwd, request.cancel) if use_fmt and not diff else None
         pass_count = 0
         used_fmt = False
         bib_log = ""
@@ -335,40 +335,90 @@ class Compiler:
                 return output("error", diag)
             raise
 
-    def format_file(self, executable, flags, directory, tex_path, cancel):
+    def format_file(self, executable, flags, directory, tex_path, cwd=None, cancel=None):
         selector = flags.get("undump") or flags.get("fmt")
         ini = flags.get("initialize") or flags.get("ini")
         if not selector or not ini:
             return None
-        data = read(tex_path)
-        match = re.search(rb"(?m)^(?!\s*%)[^\r\n]*?\\begin\s*\{document\}", data)
-        if not match or not re.match(rb"\s*(?:\\endofdump\b|\\csname\s+endofdump\\endcsname)", data[match.end():]):
+        source = Path(tex_path).resolve()
+        work_cwd = Path(cwd).resolve() if cwd else source.parent
+        data = read(source)
+        match = re.search(rb"(?m)^(?![ \t]*%)([^\r\n]*?)(\\begin\s*\{document\})", data)
+        if not match:
             return None
-        package = kpsewhich("mylatexformat.ltx")
-        if not package:
+        preamble = data[:match.start(2)]
+        uncommented_head = b"\n".join(
+            ln for ln in preamble.splitlines() if ln.strip() and not ln.lstrip().startswith(b"%")
+        ).lstrip()
+        if not re.match(rb"\\(?:documentclass|RequirePackage|PassOptionsToPackage)\b", uncommented_head):
             return None
+
+        use_mylatex = bool(
+            re.match(rb"\s*(?:\\endofdump\b|\\csname\s+endofdump\\endcsname)", data[match.end(2):])
+            and kpsewhich("mylatexformat.ltx")
+        )
         # Include local preamble dependencies in the format cache key.
-        hashed = hashlib.sha256(data[:match.end()])
-        for path in sorted(tex_path.parent.iterdir()):
-            if path.is_file() and path != tex_path and path.suffix in (".tex", ".sty", ".cls", ".cfg", ".def"):
-                hashed.update(path.name.encode())
-                hashed.update(read(path))
+        hashed = hashlib.sha256(b"fmt_v2\x00" + preamble)
+        try:
+            for path in sorted(work_cwd.iterdir()):
+                if path.is_file() and path.resolve() != source and path.suffix in (".tex", ".sty", ".cls", ".cfg", ".def"):
+                    hashed.update(path.name.encode("utf-8", errors="replace"))
+                    hashed.update(read(path))
+        except OSError:
+            pass
         key = hashed.hexdigest()
-        fmt = directory / "studio-preamble.fmt"
+        fmt = (directory / "studio-preamble.fmt").resolve()
         stamp = directory / "fmt.sha256"
         if fmt.is_file() and read(stamp).decode(errors="replace") == key:
             return fmt
         retry_file_op(lambda: fmt.unlink(missing_ok=True))
         options = [flags["disable-installer"]] if "disable-installer" in flags else []
         try:
-            result = run_tool(
-                [executable, ini, *options, "-interaction=nonstopmode", "-no-shell-escape",
-                 "-jobname=studio-preamble", f"-output-directory={directory}", "&pdflatex", package, str(tex_path)],
-                cwd=tex_path.parent, cancel=cancel,
-            )
+            if use_mylatex:
+                package = kpsewhich("mylatexformat.ltx")
+                argv = [
+                    executable, ini, *options, "-interaction=nonstopmode", "-no-shell-escape",
+                    "-jobname=studio-preamble", f"-output-directory={directory}", "&pdflatex", package, str(source),
+                ]
+            else:
+                ini_hook = (
+                    b"\n\\makeatletter\n"
+                    b"\\let\\studio@orig@dc\\documentclass\n"
+                    b"\\let\\studio@orig@rp\\RequirePackage\n"
+                    b"\\let\\studio@orig@pop\\PassOptionsToPackage\n"
+                    b"\\def\\studio@doc{document}\n"
+                    b"\\long\\def\\studio@skip#1\\begin#2{%\n"
+                    b"  \\def\\studio@tmp{#2}%\n"
+                    b"  \\ifx\\studio@tmp\\studio@doc\n"
+                    b"    \\expandafter\\studio@finish\n"
+                    b"  \\else\n"
+                    b"    \\expandafter\\studio@skip\n"
+                    b"  \\fi\n"
+                    b"}\n"
+                    b"\\def\\studio@finish{%\n"
+                    b"  \\let\\documentclass\\studio@orig@dc\n"
+                    b"  \\let\\RequirePackage\\studio@orig@rp\n"
+                    b"  \\let\\PassOptionsToPackage\\studio@orig@pop\n"
+                    b"  \\begin{document}%\n"
+                    b"}\n"
+                    b"\\everyjob\\expandafter{\\the\\everyjob"
+                    b"\\let\\documentclass\\studio@skip"
+                    b"\\let\\RequirePackage\\studio@skip"
+                    b"\\let\\PassOptionsToPackage\\studio@skip}\n"
+                    b"\\makeatother\n"
+                    b"\\dump\n"
+                )
+                ini_path = (directory / "studio-preamble.ini").resolve()
+                retry_file_op(lambda: ini_path.write_bytes(preamble + ini_hook))
+                argv = [
+                    executable, ini, *options, "-interaction=nonstopmode", "-no-shell-escape",
+                    "-jobname=studio-preamble", f"-output-directory={directory}", "&pdflatex", str(ini_path),
+                ]
+            result = run_tool(argv, cwd=work_cwd, cancel=cancel, timeout=30)
         except (OSError, subprocess.TimeoutExpired):
             return None
         if result.returncode or not fmt.is_file():
+            retry_file_op(lambda: fmt.unlink(missing_ok=True))
             return None
         retry_file_op(lambda: stamp.write_text(key, encoding="ascii"))
         return fmt

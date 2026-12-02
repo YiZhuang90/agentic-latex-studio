@@ -254,6 +254,8 @@ export interface StateStamp {
   changed: boolean;
   stale_source: boolean;
   build_in_progress: boolean;
+  compiling?: boolean;
+  busy?: boolean;
 }
 export interface ProjectSummary {
   project_dir: string;

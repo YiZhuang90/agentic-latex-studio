@@ -35,12 +35,14 @@ interface Props {
   activeRemarkId?: string;
   figures?: RenderedFigure[];
   selectedFigureId?: string;
+  pendingResize?: { id: string; targetRatio: number; replacing?: boolean };
   pulse?: { rects: Rect[]; key: number };
   onSelect: (page: number, selection: Selection) => void;
   onRemarkClick?: (remark: RenderedRemark) => void;
   onSelectFigure?: (figure: RenderedFigure | undefined) => void;
   onResizeFigure?: (figure: RenderedFigure, newRatio: number) => void;
   onDraggingFigureChange?: (dragging: boolean) => void;
+  onRenderedBuild?: (page: number, buildId: string, pageFp: string) => void;
   onContextMenu?: (info: { page: number; x_bp: number; y_bp: number; clientX: number; clientY: number }) => void;
   children?: ReactNode;
 }
@@ -168,12 +170,14 @@ export function PdfPageSurface({
   activeRemarkId,
   figures,
   selectedFigureId,
+  pendingResize,
   pulse,
   onSelect,
   onRemarkClick,
   onSelectFigure,
   onResizeFigure,
   onDraggingFigureChange,
+  onRenderedBuild,
   onContextMenu,
   children,
 }: Props) {
@@ -245,7 +249,11 @@ export function PdfPageSurface({
     const delayMs = isCurrent ? 0 : pageDistance === 1 ? 25 : 60;
     const fetchRaster = () => {
       scheduler.bitmap(build, epoch, page, fingerprint, requested).then(next => {
-        if (live) { setBitmap({ image: next, key }); setFailed(false); }
+        if (live) {
+          setBitmap({ image: next, key });
+          setFailed(false);
+          onRenderedBuild?.(page, build, fingerprint);
+        }
       }).catch(error => { if (live && !(error instanceof StaleView)) setFailed(true); });
     };
     if (delayMs === 0) {
@@ -655,11 +663,13 @@ export function PdfPageSurface({
         const origW = Math.max(4, x1 - x0);
         const origH = Math.max(4, y1 - y0);
         const activeDrag = figDrag?.fig.id === selectedFig.id ? figDrag : null;
+        const activePending = !activeDrag && pendingResize?.id === selectedFig.id ? pendingResize : null;
+        const previewRatio = activeDrag?.ratio ?? activePending?.targetRatio;
         let frame: Rect = [x0, y0, origW, origH];
-        if (activeDrag) {
+        if (previewRatio !== undefined) {
           const tw = Math.max(80, selectedFig.textwidth_bp || size[0] * 0.72);
           const baseRatio = selectedFig.current_ratio || origW / tw;
-          const scale = activeDrag.ratio / Math.max(0.05, baseRatio);
+          const scale = previewRatio / Math.max(0.05, baseRatio);
           const liveW = origW * scale;
           const liveH = origH * scale;
           const cx = (x0 + x1) / 2;
@@ -676,10 +686,14 @@ export function PdfPageSurface({
         return (
           <div
             data-pdf-control=""
-            className="pointer-events-none absolute z-10 border-[1.5px] border-brand bg-brand/6"
+            className={`pointer-events-none absolute z-10 border-[1.5px] ${
+              activePending
+                ? "border-dashed border-brand/80 bg-brand/8 transition-[left,top,width,height] duration-150"
+                : "border-brand bg-brand/6"
+            }`}
             style={position(frame, size)}
           >
-            {handles.map(h => (
+            {!activePending && handles.map(h => (
               <button
                 key={h.id}
                 type="button"
@@ -701,6 +715,12 @@ export function PdfPageSurface({
             {activeDrag && (
               <div className="pointer-events-none absolute -top-7 left-1/2 -translate-x-1/2 rounded-md border border-brand/50 bg-popover/96 px-2 py-0.5 font-mono text-[11px] font-medium whitespace-nowrap tabular-nums text-brand shadow-md">
                 {activeDrag.ratio >= 0.995 ? `1.00${unit}` : `${activeDrag.ratio.toFixed(2)}${unit}`} ({Math.round(activeDrag.ratio * 100)}%)
+              </div>
+            )}
+            {activePending && (
+              <div className="pointer-events-none absolute -top-7 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-brand/45 bg-popover/96 px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap tabular-nums text-brand shadow-md">
+                <span className="size-1.5 animate-pulse rounded-full bg-brand" />
+                <span>{activePending.replacing ? "替换中…" : `调整中… ${Math.round(activePending.targetRatio * 100)}%`}</span>
               </div>
             )}
           </div>

@@ -2266,6 +2266,107 @@ class PDFTests(TemporaryCase):
         w2 = f2["box_bp"][2] - f2["box_bp"][0]
         self.assertLess(w2, w1 * 0.72)
 
+    def test_speedup_pack_pdf_path_worker_auto_fmt_and_interactive_wait_false(self):
+        from server.mcp_server import dispatch
+        from server.renderer import Worker
+
+        # 1. Zero-copy pdf_path loading in render_worker.py (no base64 PDF over stdin, no Windows file lock)
+        pdf_file = self.directory / "sample_path.pdf"
+        with fitz.open() as doc:
+            pg = doc.new_page(width=300, height=400)
+            pg.insert_text((50, 100), "Zero copy render check")
+            doc.save(pdf_file)
+        renderer = Renderer(self.directory / "ren_zero")
+        self.addCleanup(renderer.close)
+        snap = renderer.snapshot(pdf_file, self.directory / "missing.synctex.gz", self.directory / "dummy.tex")
+        sent_messages = []
+        orig_dumps = json.dumps
+
+        def spy_dumps(obj, *args, **kwargs):
+            if isinstance(obj, dict) and "build_id" in obj:
+                sent_messages.append(dict(obj))
+            return orig_dumps(obj, *args, **kwargs)
+
+        with patch("server.renderer.json.dumps", side_effect=spy_dumps):
+            out = renderer.render(snap, 1, 900)
+        self.assertTrue(out["data_uri"].startswith("data:image/webp;base64,"))
+        self.assertEqual(len(sent_messages), 1)
+        self.assertIn("pdf_path", sent_messages[0])
+        self.assertNotIn("pdf", sent_messages[0])
+        # Verify worker released file handle immediately (Windows delete succeeds without PermissionError)
+        snap.path.unlink()
+        self.assertFalse(snap.path.exists())
+
+        # 2. Auto-precompiled preamble .fmt cache (without \endofdump) + cache reuse + invalidation + fallback
+        ws = self.directory / "fmt_ws"
+        ws.mkdir()
+        tex = ws / "main.tex"
+        tex.write_text(
+            "\\documentclass{article}\n"
+            "\\usepackage{amsmath}\n"
+            "\\begin{document}\n"
+            "First body version $x^2 + y^2 = 1$.\n"
+            "\\end{document}\n",
+            encoding="utf-8",
+        )
+        studio = Studio(self.directory / "fmt_data")
+        self.addCleanup(studio.close)
+        studio.select(tex, "normal")
+
+        r1 = studio.build(tex, wait=True, use_fmt=True, origin="app")
+        self.assertEqual(r1["status"], "ok")
+        self.assertTrue(r1["used_fmt"])
+        bdir = studio.compiler.root / "normal" / hashlib.sha256(os.path.normcase(str(tex.resolve())).encode()).hexdigest()[:24]
+        fmt_file = bdir / "studio-preamble.fmt"
+        self.assertTrue(fmt_file.is_file())
+        fmt_mtime_1 = fmt_file.stat().st_mtime_ns
+
+        # Body-only edit reuses cached .fmt without re-dumping
+        tex.write_text(
+            "\\documentclass{article}\n"
+            "\\usepackage{amsmath}\n"
+            "\\begin{document}\n"
+            "Second body version $a^2 + b^2 = c^2$.\n"
+            "\\end{document}\n",
+            encoding="utf-8",
+        )
+        r2 = studio.build(tex, wait=True, use_fmt=True, origin="app")
+        self.assertEqual(r2["status"], "ok")
+        self.assertTrue(r2["used_fmt"])
+        self.assertEqual(fmt_file.stat().st_mtime_ns, fmt_mtime_1)
+
+        # Corrupting cached .fmt cleanly falls back to standard pdflatex with status="ok"
+        fmt_file.write_bytes(b"corrupt-fmt-bytes")
+        tex.write_text(
+            "\\documentclass{article}\n"
+            "\\usepackage{amsmath}\n"
+            "\\begin{document}\n"
+            "Third body version after corrupt fmt.\n"
+            "\\end{document}\n",
+            encoding="utf-8",
+        )
+        r3 = studio.build(tex, wait=True, use_fmt=True, origin="app")
+        self.assertEqual(r3["status"], "ok")
+        self.assertFalse(r3["used_fmt"])
+
+        # 3. Interactive edits call build(..., wait=False) and StudioState exposes compiling/busy
+        st = studio.state(tex_path=tex, override_path=True)
+        self.assertIn("compiling", st)
+        self.assertIn("busy", st)
+        self.assertEqual(st["compiling"], st["build_in_progress"])
+        with patch.object(studio, "build") as spy_build:
+            res_ins = dispatch(studio, "tools/call", {
+                "name": "latex_studio_app_action",
+                "arguments": {
+                    "action": "insert_at_anchor", "tex_path": str(tex),
+                    "file": str(tex), "line": 4,
+                    "insert_kind": "inline_math", "payload": {"latex": "z=0"},
+                },
+            })
+        self.assertFalse(res_ins.get("isError"), res_ins)
+        self.assertFalse(spy_build.call_args.kwargs["wait"])
+        self.assertTrue(spy_build.call_args.kwargs["use_fmt"])
+
     def test_fix_diagnostics_batch_descending_spans_preamble_and_agent_prompt(self):
         from server.mcp_server import dispatch
 
