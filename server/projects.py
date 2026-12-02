@@ -801,7 +801,7 @@ class ProjectRegistry:
         except (sqlite3.Error, OSError, ValueError, RuntimeError):
             pass
 
-        # 2. Registered LaTeX Studio projects (projects.json)
+        # 2. Registered Agentic LaTeX Studio projects (projects.json)
         for studio_dir in self._directories():
             try:
                 resolved_studio = studio_dir.resolve()

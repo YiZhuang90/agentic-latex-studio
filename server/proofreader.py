@@ -696,7 +696,7 @@ class Proofreader:
 
         bg_prompt = (
             "You are a strictly read-only academic LaTeX copy-editor performing a silent "
-            "background proofread for LaTeX Studio.\n"
+            "background proofread for Agentic LaTeX Studio.\n"
             "DO NOT edit any files, DO NOT call read_file or shell tools — ALL prose chunks "
             "to inspect are embedded below.\n\n"
             "### Execution Rules\n"

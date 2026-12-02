@@ -1,11 +1,11 @@
 {
   "name": "latex-studio",
-  "displayName": "LaTeX Studio",
+  "displayName": "Agentic LaTeX Studio",
   "description": "Fast agent-collaborative LaTeX compiler, live PDF sidecar viewer, bidirectional SyncTeX grounding, diagnostics, and revision diffing.",
   "version": "1.0.0",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Open the current LaTeX paper in LaTeX Studio and check compilation diagnostics.",
+    "Open the current LaTeX paper in Agentic LaTeX Studio and check compilation diagnostics.",
     "Compile the paper and jump to the section we just edited.",
     "Generate a visual LaTeX diff against an earlier revision."
   ]

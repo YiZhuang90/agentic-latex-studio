@@ -1,1 +1,1 @@
-"""LaTeX Studio backend."""
+"""Agentic LaTeX Studio backend."""

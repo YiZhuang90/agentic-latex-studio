@@ -26,7 +26,7 @@ import { anchorMarkdown, filename, formatOutline, projectLabel, searchPage } fro
 import { cn } from "./lib/utils";
 import "./index.css";
 
-const app = new App({ name: "LaTeX Studio", version: "1.0.0" }, {}, { autoResize: false });
+const app = new App({ name: "Agentic LaTeX Studio", version: "1.0.0" }, {}, { autoResize: false });
 const scheduler = new Scheduler(app);
 const tool = {
   state: "latex_studio_app_get_state",
@@ -1524,7 +1524,7 @@ function Studio() {
   }
 
 
-  return <TooltipProvider delayDuration={350}>
+  return <TooltipProvider delayDuration={150} skipDelayDuration={500} disableHoverableContent>
     <div className="flex h-full min-h-0 flex-col">
       <header className="shrink-0 border-b border-border bg-card px-3 py-1.5">
         <div className="flex flex-wrap items-center gap-1.5">
@@ -1723,11 +1723,11 @@ function Studio() {
                     <BookOpen aria-hidden className="size-5 text-foreground" strokeWidth={1.5} />
                   </div>
                   <span className="font-display text-lg font-semibold tracking-tight text-foreground">
-                    {building ? "正在编译项目 PDF…" : doc ? projectLabel(doc.tex_path) : "LaTeX Studio"}
+                    {building ? "正在编译项目 PDF…" : doc ? projectLabel(doc.tex_path) : "Agentic LaTeX Studio"}
                   </span>
                 </CardHeader>
                 <CardContent className="space-y-3 text-sm text-muted-foreground">
-                  {!ready ? <p className="text-center">{feedback?.error ? "无法连接宿主" : "正在连接 LaTeX Studio…"}</p>
+                  {!ready ? <p className="text-center">{feedback?.error ? "无法连接宿主" : "正在连接 Agentic LaTeX Studio…"}</p>
                     : building || doc?.build_id ? <p className="text-center">正在生成 PDF 预览，请稍候。</p>
                     : doc ? <>
                       <p className="break-all text-center text-xs" title={doc.tex_path}>
@@ -1766,7 +1766,7 @@ function Studio() {
                       </div>
                     </> : <>
                     {workspaceDir && !state?.has_project_file ? <div className="space-y-2 rounded-md border border-border bg-muted/50 p-3">
-                      <p>当前会话目录（{filename(workspaceDir)}）未关联 LaTeX Studio 项目</p>
+                      <p>当前会话目录（{filename(workspaceDir)}）未关联 Agentic LaTeX Studio 项目</p>
                       <Button size="sm" variant="outline" disabled={unavailable} onClick={() => showCreateProject(true)}>在此目录初始化新论文</Button>
                     </div> : !workspaceDir && (
                       <p className="text-center text-xs">尚未绑定当前会话的项目目录，可一键选择 Antigravity 已有项目或指定路径。</p>
@@ -1856,7 +1856,7 @@ function Studio() {
                   </>}
                 </CardContent>
               </Card>
-            </div> : <div className="mx-auto flex w-max min-w-full flex-col items-center gap-4 p-4 pb-16">
+            </div> : <div className="mx-auto flex w-max min-w-full flex-col items-center gap-4 p-4 pb-20">
             {(doc.page_sizes_bp ?? []).map((size, index) => {
               const target = index + 1;
               const pageDistance = Math.abs(target - page);
@@ -2070,7 +2070,7 @@ function Studio() {
           </div>}
           </main>
           {(count > 0 || !!doc) && (
-            <div className="pointer-events-none absolute inset-x-3 bottom-3 z-20 flex flex-col items-end gap-2 min-[640px]:grid min-[640px]:grid-cols-[1fr_auto_1fr] min-[640px]:items-center">
+            <div className="pointer-events-none absolute inset-x-5 bottom-5 z-20 flex flex-col items-end gap-2 min-[640px]:inset-x-6 min-[640px]:grid min-[640px]:grid-cols-[1fr_auto_1fr] min-[640px]:items-center">
               {doc ? (
                 <div className="pointer-events-auto self-start justify-self-start min-[640px]:self-auto">
                   <Popover open={superpowersOpen} onOpenChange={open => {

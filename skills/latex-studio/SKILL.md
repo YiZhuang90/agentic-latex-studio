@@ -5,10 +5,10 @@ description: >-
   SyncTeX source-PDF grounding, structured error/overfull diagnostics, visual
   region inspection, and token-aware LaTeX/Git revision diffs. Activate whenever
   working on .tex manuscripts, scientific papers, figures/equations layout, or
-  responding to user annotations sent from LaTeX Studio.
+  responding to user annotations sent from Agentic LaTeX Studio.
 ---
 
-# LaTeX Studio Collaboration Playbook
+# Agentic LaTeX Studio Collaboration Playbook
 
 Use the `latex-studio_latex_studio` MCP tools whenever compiling, previewing, debugging, or co-authoring LaTeX documents (`.tex`, `.bib`, `.cls`, `.sty`).
 
@@ -31,7 +31,7 @@ Use the `latex-studio_latex_studio` MCP tools whenever compiling, previewing, de
 
 ## 2. Responding to User Annotations from the PDF Sidecar
 
-When the user sends a message or context pill from LaTeX Studio, it contains:
+When the user sends a message or context pill from Agentic LaTeX Studio, it contains:
 - Grounded `.tex` file path and `line_start`–`line_end` range
 - `source_sha256` (verify whether the file changed since the user's snapshot)
 - Selected PDF text and matched `.tex` source snippet
@@ -50,4 +50,4 @@ Workflow:
 
 ### 拼写与语法轻检（Flash-Lite 原生子代理）
 
-收到 LaTeX Studio 诊断面板触发的拼写与语法轻检请求时，不要在主模型直接通读 `.tex` 文件：立即通过 `invoke_subagent(TypeName="latex-proofreader", Role="LaTeX Flash-Lite Proofreader", Model="flash_lite", Prompt=...)` 委派子代理调用 `latex_get_proofread_chunks` 读取未缓存段落，并将客观拼写、多词、语法或标点硬伤通过 `latex_publish_proofread` 写回诊断面板缓存（面板会自动实时刷新并支持一键秒修）。
+收到 Agentic LaTeX Studio 诊断面板触发的拼写与语法轻检请求时，不要在主模型直接通读 `.tex` 文件：立即通过 `invoke_subagent(TypeName="latex-proofreader", Role="LaTeX Flash-Lite Proofreader", Model="flash_lite", Prompt=...)` 委派子代理调用 `latex_get_proofread_chunks` 读取未缓存段落，并将客观拼写、多词、语法或标点硬伤通过 `latex_publish_proofread` 写回诊断面板缓存（面板会自动实时刷新并支持一键秒修）。

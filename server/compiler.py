@@ -217,7 +217,7 @@ class Compiler:
         used_fmt = False
         bib_log = ""
         conflict = any(tex_path.with_suffix(ext).exists() for ext in (".aux", ".fls", ".synctex.gz"))
-        workshop = "Build artifacts exist beside the source. LaTeX Studio uses an isolated build directory." if conflict else None
+        workshop = "Build artifacts exist beside the source. Agentic LaTeX Studio uses an isolated build directory." if conflict else None
 
         def diagnostics(fallback=""):
             return parse_log(

@@ -1,6 +1,6 @@
-# LaTeX Studio
+# Agentic LaTeX Studio
 
-LaTeX Studio exposes compilation, PDF inspection, SyncTeX navigation, annotations, and revision comparison through an MCP stdio server. The bundled sidecar HTML is a Step 2 placeholder.
+Agentic LaTeX Studio exposes compilation, PDF inspection, SyncTeX navigation, annotations, academic export, and revision comparison through an MCP stdio server.
 
 ## Run locally
 

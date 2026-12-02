@@ -1,4 +1,4 @@
-"""LaTeX Studio MCP server over newline-delimited JSON-RPC."""
+"""Agentic LaTeX Studio MCP server over newline-delimited JSON-RPC."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from dataclasses import dataclass, field
@@ -41,13 +41,13 @@ from server.win_proc import Cancelled, retry_file_op
 
 ROOT = Path(__file__).resolve().parent.parent
 URI = "ui://latex-studio/app.html"
-RESOURCE = {"uri": URI, "name": "LaTeX Studio", "mimeType": "text/html;profile=mcp-app",
+RESOURCE = {"uri": URI, "name": "Agentic LaTeX Studio", "mimeType": "text/html;profile=mcp-app",
             "_meta": {"ui": {"prefersBorder": False}}}
 OPEN_META = {
     "ui": {"resourceUri": URI, "visibility": ["model", "app"]},
     "com.google.antigravity/ui": {"entrypoints": [
-        {"type": "aux_pane", "title": "LaTeX Studio"},
-        {"type": "global", "title": "LaTeX Studio"},
+        {"type": "aux_pane", "title": "Agentic LaTeX Studio"},
+        {"type": "global", "title": "Agentic LaTeX Studio"},
     ]},
 }
 TOOLS = {}
@@ -921,7 +921,7 @@ class Studio:
             return self.build(path, wait=False, origin="agent", note=note)
         return None
 
-    @tool("open_latex_studio", "Open LaTeX Studio", "Open the PDF sidecar and optionally focus source or a page.", {
+    @tool("open_latex_studio", "Open Agentic LaTeX Studio", "Open the PDF sidecar and optionally focus source or a page.", {
         "tex_path": STRING, "workspace_dir": STRING, "page": INDEX, "search_text": STRING,
         "line": INDEX, "highlight_note": STRING, "compile_if_needed": prop("boolean", default=True),
     }, meta=OPEN_META)
@@ -961,7 +961,7 @@ class Studio:
             self.focus_at(path, page, line, search_text, highlight_note)
         state = self.state(compact=True, workspace_dir=effective_ws, tex_path=path, override_path=True,
                            isolated=True, _meta=_meta, _fallback_available=fallback_available)
-        return ("Opened LaTeX Studio" if path else "LaTeX Studio is ready to select a document"), state
+        return ("Opened Agentic LaTeX Studio" if path else "Agentic LaTeX Studio is ready to select a document"), state
 
     @tool("latex_compile", "Compile LaTeX", "Compile a document and publish its PDF and diagnostics.", {
         "tex_path": STRING, "full_clean": prop("boolean", default=False),
@@ -1444,7 +1444,7 @@ class Studio:
         return format_chunks_for_model(data), payload
 
     @tool("latex_publish_proofread", "Publish proofread findings",
-          "Validate and cache flash_lite subagent proofread issues (auto-marking checked chunks) so LaTeX Studio Diagnostics live-refreshes.", {
+          "Validate and cache flash_lite subagent proofread issues (auto-marking checked chunks) so Agentic LaTeX Studio Diagnostics live-refreshes.", {
               "tex_path": STRING,
               "issues": prop("array", items={
                   "type": "object",
@@ -1786,7 +1786,7 @@ def dispatch(studio, method, params):
         return {"protocolVersion": params.get("protocolVersion", "2025-03-26"),
                 "capabilities": {"tools": {"listChanged": False},
                                  "resources": {"subscribe": False, "listChanged": False}},
-                "serverInfo": {"name": "latex-studio", "version": "1.0.0"}}
+                "serverInfo": {"name": "latex-studio", "title": "Agentic LaTeX Studio", "version": "1.0.0"}}
     if method == "ping":
         return {}
     if method == "resources/list":
