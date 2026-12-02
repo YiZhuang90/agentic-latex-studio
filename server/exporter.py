@@ -801,10 +801,22 @@ def _write_zip_atomic(target: Path, entries: dict[str, bytes]):
 def pick_save_path(initial_dir: str | Path | None, default_name: str, ext: str) -> dict:
     clean_ext = ext if ext.startswith(".") else f".{ext}"
     label = "PDF 文件" if clean_ext == ".pdf" else "ZIP 压缩包"
-    script = """import sys, tkinter as tk
+    script = """import ctypes, sys
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except Exception:
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+import tkinter as tk
 from tkinter import filedialog
 root = tk.Tk()
 root.withdraw()
+try:
+    root.iconbitmap("")
+except Exception:
+    pass
 try:
     root.attributes("-topmost", True)
 except Exception:

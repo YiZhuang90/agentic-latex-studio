@@ -14,6 +14,19 @@ export interface RenderedRemark {
   union_box_bp: BBox;
   has_non_ascii_fallback?: boolean;
 }
+export interface RenderedFigure {
+  id: string;
+  file: string;
+  line: number;
+  path: string;
+  page: number;
+  box_bp: BBox;
+  textwidth_bp: number;
+  width_value: number | null;
+  width_unit: string | null;
+  current_ratio: number;
+  options_raw: string;
+}
 export type InsertKind = "cite" | "ref" | "inline_math" | "display_math" | "figure" | "remark";
 export interface InsertAnchor {
   file: string;
@@ -45,6 +58,7 @@ export interface DocumentState {
   show_remarks?: boolean;
   remarks_count?: number;
   rendered_remarks?: RenderedRemark[];
+  rendered_figures?: RenderedFigure[];
 }
 export interface SourceLocation {
   file: string | null;
@@ -281,6 +295,7 @@ export interface StudioState extends StateStamp {
   show_remarks?: boolean;
   remarks_count?: number;
   rendered_remarks?: RenderedRemark[];
+  rendered_figures?: RenderedFigure[];
 }
 export interface LayoutAlert {
   kind: string;

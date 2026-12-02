@@ -27,6 +27,7 @@ from server.exporter import (
     default_export_path, export_arxiv_zip, export_diff_pdf, export_pdf,
     export_source_zip, normal_build_dir_for, pick_save_path, reveal_in_explorer,
 )
+from server.figures import locate_rendered_figures, scan_includegraphics, update_figure_in_tex
 from server.layout_guard import alert_delta, analyze_layout
 from server.projects import (
     ProjectRegistry, data_dir, detect_active_agy_workspace, find_project_root,
@@ -35,8 +36,8 @@ from server.projects import (
 from server.proofreader import Proofreader, format_chunks_for_model
 from server.remarks import (
     delete_remark_in_tex, extract_human_remarks, import_figure_dialog,
-    insert_at_anchor_in_tex, instrument_tex_with_remarks, locate_rendered_remarks,
-    resolve_insert_anchor_info, update_remark_in_tex,
+    insert_at_anchor_in_tex, instrument_tex_with_remarks, list_project_figures,
+    locate_rendered_remarks, resolve_insert_anchor_info, update_remark_in_tex,
 )
 from server.renderer import Renderer
 from server.superpowers import TITLES, SuperpowerEngine, manuscript_sources
@@ -225,6 +226,7 @@ class Document:
     remarks_count: int = 0
     rendered_remarks: list = field(default_factory=list)
     notes_source_hash: str = ""
+    rendered_figures: dict = field(default_factory=dict)
 
 
 def _extract_conversation_id(meta):
@@ -601,6 +603,14 @@ class Studio:
         snapshot = self.snapshot_for(path, effective_mode)
         record.remarks_count = self._count_remarks(path)
         rendered = list(record.rendered_remarks) if (mode == "normal" and record.show_remarks) else []
+        if snapshot and effective_mode in ("normal", "notes") and effective_mode not in record.rendered_figures:
+            try:
+                proj_root = find_project_root(path) or path.parent
+                scanned = scan_includegraphics(path, proj_root)
+                record.rendered_figures[effective_mode] = locate_rendered_figures(snapshot.pdf, snapshot.index, scanned)
+            except Exception:
+                record.rendered_figures[effective_mode] = []
+        rendered_figs = list(record.rendered_figures.get(effective_mode, ())) if effective_mode in ("normal", "notes") else []
         return {
             "tex_path": str(path), "doc_mode": mode,
             "normal_build_id": record.snapshots.get("normal") if self.snapshot_for(path, "normal") else None,
@@ -612,6 +622,7 @@ class Studio:
             "show_remarks": bool(mode == "normal" and record.show_remarks),
             "remarks_count": record.remarks_count,
             "rendered_remarks": rendered,
+            "rendered_figures": rendered_figs,
             "page_sizes_bp": snapshot.page_sizes if snapshot else [], "page_fps": snapshot.page_fps if snapshot else [],
             **{key: record.info.get(effective_mode, record.info.get(mode, {})).get(key, default) for key, default in (
                 ("timing_ms", 0), ("pass_count", 0), ("used_fmt", False), ("workshop_conflict_warning", None)
@@ -713,6 +724,7 @@ class Studio:
             show_remarks_flag = bool(document["show_remarks"]) if document else False
             remarks_count_val = int(document["remarks_count"]) if document else 0
             rendered_remarks_val = list(document["rendered_remarks"]) if document else []
+            rendered_figures_val = list(document["rendered_figures"]) if document else []
             focus = (record.focus if record and record.focus else (self.focus if path and path == self.active else None))
             if scoped_files is not None:
                 files = scoped_files
@@ -740,7 +752,8 @@ class Studio:
                      projects=projects[:10] if compact else projects)
         if compact:
             if document:
-                document = {key: value for key, value in document.items() if key not in ("page_fps", "page_sizes_bp", "rendered_remarks")}
+                document = {key: value for key, value in document.items()
+                            if key not in ("page_fps", "page_sizes_bp", "rendered_remarks", "rendered_figures")}
             if diag:
                 diag = {"error_count": diag["error_count"], "warnings_count": diag["warnings_count"],
                         "first_error": {**diag["first_error"], "message": diag["first_error"]["message"][:600]}
@@ -759,7 +772,7 @@ class Studio:
         state.update(available_tex_files=files, recent_tex_files=recent_files, workspace_dir=bound_workspace,
                      active_doc=document, diagnostics=diag, layout_alerts=layout_alerts,
                      show_remarks=show_remarks_flag, remarks_count=remarks_count_val,
-                     rendered_remarks=rendered_remarks_val,
+                     rendered_remarks=rendered_remarks_val, rendered_figures=rendered_figures_val,
                      outline=snapshot.outline if snapshot else [], annotations=self.annotations.project(entries, snapshot),
                      focus_target=focus, text_layer=snapshot.text_layer() if snapshot and include_text_layer else None)
         return state
@@ -886,9 +899,19 @@ class Studio:
                     located_remarks = locate_rendered_remarks(
                         snapshot.pdf, notes_meta_holder["remarks"], synctex_index=snapshot.index
                     )
+                located_figures = None
+                if mode in ("normal", "notes") and snapshot:
+                    try:
+                        proj_root = find_project_root(path) or path.parent
+                        scanned_figs = scan_includegraphics(path, proj_root)
+                        located_figures = locate_rendered_figures(snapshot.pdf, snapshot.index, scanned_figs)
+                    except Exception:
+                        located_figures = []
                 with self.lock:
                     record = self.documents.setdefault(path, Document())
                     record.info[mode] = info
+                    if located_figures is not None:
+                        record.rendered_figures[mode] = located_figures
                     if mode == "normal":
                         record.bibliography_logs = bibliography_logs
                         record.remarks_count = self._count_remarks(path)
@@ -1816,16 +1839,19 @@ class Studio:
         )
         return "源码包导出完成", result
 
-    @tool("latex_studio_app_action", "画布交互与备注操作", "切换文中备注显示、更新或删除备注、解析右键插入锚点、导入图像及无源码插入。", {
+    @tool("latex_studio_app_action", "画布交互与备注操作", "切换文中备注显示、更新或删除备注、调整或替换图像、解析右键插入锚点、导入图像及无源码插入。", {
         "action": choice(
             "toggle_remarks", "update_remark", "delete_remark",
             "resolve_insert_anchor", "import_figure", "insert_at_anchor",
+            "update_figure", "list_figures",
         ),
         "tex_path": STRING,
         "show_remarks": prop("boolean"),
         "file": STRING,
         "line": prop("integer", minimum=1),
         "new_text": STRING,
+        "new_width_ratio": NUMBER,
+        "new_path": STRING,
         "build_id": STRING,
         "page": INDEX,
         "x_bp": NUMBER,
@@ -1844,6 +1870,8 @@ class Studio:
         file=None,
         line=None,
         new_text=None,
+        new_width_ratio=None,
+        new_path=None,
         build_id=None,
         page=None,
         x_bp=None,
@@ -1934,6 +1962,29 @@ class Studio:
 
         if action == "import_figure":
             return "导入图像", import_figure_dialog(project_root, path)
+
+        if action == "list_figures":
+            return "项目图像列表", {"available_figures": list_project_figures(project_root, path)}
+
+        if action == "update_figure":
+            if line is None:
+                raise ValueError("调整图像必须提供 line")
+            target = Path(file).resolve() if file else path
+            if not target.is_relative_to(project_root) or not target.is_file():
+                raise ValueError("只能修改项目内的 LaTeX 源码图像")
+            with self.build_submission:
+                self.checkpoints.record(path, (target,), origin="auto")
+                update_figure_in_tex(
+                    target, int(line), new_width_ratio=new_width_ratio, new_path=new_path
+                )
+                self.checkpoints.record(path, (target,), origin="app", label="调整图像尺寸或路径")
+            with self.lock:
+                record = self.documents.setdefault(path, Document())
+                if show_remarks is not None:
+                    record.show_remarks = bool(show_remarks)
+                want_rem = record.show_remarks
+            self.build(path, wait=True, use_fmt=(not want_rem), show_remarks=want_rem, activate=False, origin="app")
+            return "图像已更新", self.state(tex_path=path, override_path=True)
 
         if action == "insert_at_anchor":
             if not insert_kind or line is None or payload is None:

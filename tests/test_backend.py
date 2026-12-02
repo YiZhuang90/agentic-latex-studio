@@ -2166,6 +2166,106 @@ class PDFTests(TemporaryCase):
             self.assertTrue(studio.documents[tex].show_remarks)
             self.assertEqual(mocked_build.call_count, 6)
 
+    def test_figures_scan_update_and_action_roundtrip(self):
+        from server.figures import scan_includegraphics, update_figure_in_tex
+        from server.mcp_server import dispatch
+
+        ws = self.directory / "fig_ws"
+        ws.mkdir()
+        (ws / "figures").mkdir()
+        img1 = ws / "figures" / "fig_a.png"
+        img2 = ws / "figures" / "fig_b.png"
+        Image.new("RGB", (320, 160), (20, 120, 200)).save(img1)
+        Image.new("RGB", (240, 180), (200, 80, 40)).save(img2)
+
+        # 1. Parsing & update_figure_in_tex across all option variants
+        opts_tex = ws / "opts.tex"
+        opts_tex.write_text(
+            "\\documentclass{article}\n"
+            "\\usepackage{graphicx}\n"
+            "\\begin{document}\n"
+            "\\includegraphics[trim=1cm 2cm 3cm 4cm, clip, width=0.7\\textwidth, angle=90]{figures/fig_a.png}\n"
+            "\\includegraphics[scale=0.5]{figures/fig_a.png}\n"
+            "\\includegraphics{figures/fig_a.png}\n"
+            "\\begin{minipage}{0.48\\textwidth}\n"
+            "  \\includegraphics[width=0.9\\linewidth]{figures/fig_a.png}\n"
+            "\\end{minipage}\n"
+            "\\end{document}\n",
+            encoding="utf-8",
+        )
+        scanned = scan_includegraphics(opts_tex, ws)
+        self.assertEqual(len(scanned), 4)
+        self.assertEqual((scanned[0]["width_value"], scanned[0]["width_unit"]), (0.7, r"\textwidth"))
+        self.assertEqual((scanned[1]["width_value"], scanned[1]["width_unit"]), (0.5, "scale"))
+        self.assertEqual((scanned[2]["width_value"], scanned[2]["width_unit"]), (None, r"\textwidth"))
+        self.assertEqual((scanned[3]["width_value"], scanned[3]["width_unit"]), (0.9, r"\linewidth"))
+
+        update_figure_in_tex(opts_tex, 4, new_width_ratio=0.75)
+        self.assertIn(
+            r"\includegraphics[trim=1cm 2cm 3cm 4cm, clip, width=0.75\textwidth, angle=90]{figures/fig_a.png}",
+            opts_tex.read_text(encoding="utf-8"),
+        )
+        update_figure_in_tex(opts_tex, 5, new_width_ratio=1.2)  # clamped to 1.0 -> width=\textwidth
+        self.assertIn(r"\includegraphics[width=\textwidth]{figures/fig_a.png}", opts_tex.read_text(encoding="utf-8"))
+        update_figure_in_tex(opts_tex, 6, new_width_ratio=0.05, new_path="figures/fig_b.png")  # clamped to 0.15
+        self.assertIn(r"\includegraphics[width=0.15\textwidth]{figures/fig_b.png}", opts_tex.read_text(encoding="utf-8"))
+        update_figure_in_tex(opts_tex, 8, new_width_ratio=0.6)  # preserves \linewidth inside minipage
+        self.assertIn(r"\includegraphics[width=0.6\linewidth]{figures/fig_a.png}", opts_tex.read_text(encoding="utf-8"))
+
+        # 2. Live compile + rendered_figures bbox + list_figures + update_figure resize/replace roundtrip
+        tex = ws / "paper.tex"
+        tex.write_text(
+            "\\documentclass{article}\n"
+            "\\usepackage{graphicx}\n"
+            "\\begin{document}\n"
+            "This paragraph provides full-width body text across the column so textwidth estimation is accurate.\n\n"
+            "\\begin{figure}[htbp]\n"
+            "  \\centering\n"
+            "  \\includegraphics[width=0.8\\textwidth]{figures/fig_a.png}\n"
+            "  \\caption{Sample plot.}\n"
+            "\\end{figure}\n"
+            "\\end{document}\n",
+            encoding="utf-8",
+        )
+        studio = Studio(self.directory / "fig_data")
+        self.addCleanup(studio.close)
+        studio.select(tex, "normal")
+        studio.build(tex, wait=True, origin="app")
+
+        st1 = studio.state(tex_path=tex, override_path=True)
+        self.assertEqual(len(st1["rendered_figures"]), 1)
+        self.assertEqual(st1["rendered_figures"], st1["active_doc"]["rendered_figures"])
+        f1 = st1["rendered_figures"][0]
+        self.assertEqual(f1["line"], 8)
+        self.assertEqual(f1["page"], 1)
+        self.assertEqual(f1["current_ratio"], 0.8)
+        w1 = f1["box_bp"][2] - f1["box_bp"][0]
+        self.assertGreater(w1, 150.0)
+
+        res_list = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_action",
+            "arguments": {"action": "list_figures", "tex_path": str(tex)},
+        })
+        self.assertFalse(res_list.get("isError"), res_list)
+        self.assertEqual(res_list["structuredContent"]["available_figures"], ["figures/fig_a.png", "figures/fig_b.png"])
+
+        res_upd = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_action",
+            "arguments": {
+                "action": "update_figure", "tex_path": str(tex),
+                "file": str(tex), "line": 8,
+                "new_width_ratio": 0.5, "new_path": "figures/fig_b.png",
+            },
+        })
+        self.assertFalse(res_upd.get("isError"), res_upd)
+        st2 = res_upd["structuredContent"]
+        self.assertEqual(len(st2["rendered_figures"]), 1)
+        f2 = st2["rendered_figures"][0]
+        self.assertEqual(f2["path"], "figures/fig_b.png")
+        self.assertEqual(f2["current_ratio"], 0.5)
+        w2 = f2["box_bp"][2] - f2["box_bp"][0]
+        self.assertLess(w2, w1 * 0.72)
+
     def test_fix_diagnostics_batch_descending_spans_preamble_and_agent_prompt(self):
         from server.mcp_server import dispatch
 

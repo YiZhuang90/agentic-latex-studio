@@ -1,5 +1,5 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
-import { Activity, AlertCircle, Atom, BookOpen, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Download, FolderOpen, FolderPlus, History, Layers, ListTree, Maximize, MessageSquare, MessageSquarePlus, Minus, PencilLine, Plus, RefreshCw, Scan, Search, Sparkles, X } from "lucide-react";
+import { Activity, AlertCircle, Atom, BookOpen, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Download, FileText, FolderArchive, FolderOpen, FolderPlus, GitCompare, History, Layers, ListTree, Maximize, MessageSquare, MessageSquarePlus, Minus, Package, PencilLine, Plus, RefreshCw, Scan, Search, Sparkles, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { z } from "zod/v4";
@@ -15,10 +15,11 @@ import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "./compon
 import { ResizableHandle } from "./components/ui/resizable";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./components/ui/select";
 import { Separator } from "./components/ui/separator";
+import { Switch } from "./components/ui/switch";
 import { Tabs, TabsList, TabsTrigger } from "./components/ui/tabs";
 import { Textarea } from "./components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./components/ui/tooltip";
-import type { AgentFixItem, AgyProjectItem, Anchor, Annotation, CheckpointEntry, CheckpointListResponse, ExportMode, ExportResponse, FixDiagnosticsResponse, Focus, InsertAnchor, InsertKind, LocalReplacementItem, ProjectListResponse, Projection, ProofreadCategory, ProofreadResponse, Rect, RenderedRemark, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, WarningItem, Word } from "./lib/contracts";
+import type { AgentFixItem, AgyProjectItem, Anchor, Annotation, CheckpointEntry, CheckpointListResponse, ExportMode, ExportResponse, FixDiagnosticsResponse, Focus, InsertAnchor, InsertKind, LocalReplacementItem, ProjectListResponse, Projection, ProofreadCategory, ProofreadResponse, Rect, RenderedFigure, RenderedRemark, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, WarningItem, Word } from "./lib/contracts";
 import { CitationEditor, VisualMathEditor } from "./lib/mathEdit";
 import { CrossRefEditor, MixedProseEditor } from "./lib/proseEdit";
 import { Scheduler } from "./lib/scheduler";
@@ -53,12 +54,12 @@ function extractStudioState(res: unknown): StudioState | undefined {
   if (obj.state && typeof obj.state === "object") return obj.state as StudioState;
   return undefined;
 }
-const exportModes: readonly [ExportMode, string, string][] = [
-  ["pdf", "成品 PDF", "导出当前编译 PDF，可选剥离红字与行号"],
-  ["diff_pdf", "Diff 对比 PDF", "导出红删蓝增审稿对比版"],
-  ["arxiv_zip", "arXiv / 期刊包", "精准打包 .tex + .bbl + 图 + .cls"],
-  ["source_zip", "Overleaf 源码包", "完整 .tex + .bib + 图 可编辑包"],
-];
+const exportModes = [
+  ["pdf", "成品 PDF", "当前编译成品，可选隐藏批注与行号", FileText],
+  ["diff_pdf", "Diff 对比 PDF", "红删蓝增审稿修订对比版", GitCompare],
+  ["arxiv_zip", "arXiv / 期刊包", "精准打包正文、参考文献与插图", Package],
+  ["source_zip", "Overleaf 源码包", "完整可编辑源码与插图压缩包", FolderArchive],
+] as const;
 function formatBytes(bytes: number): string {
   if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(2)} MB`;
   if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -322,6 +323,11 @@ function Studio() {
   const [insertFigLabel, setInsertFigLabel] = useState("");
   const [insertRemarkText, setInsertRemarkText] = useState("");
   const [importingFig, setImportingFig] = useState(false);
+  const [selectedFigureId, setSelectedFigureId] = useState<string>();
+  const [draggingFigure, setDraggingFigure] = useState(false);
+  const [replaceFigOpen, setReplaceFigOpen] = useState(false);
+  const [replaceFigures, setReplaceFigures] = useState<string[]>([]);
+  const [loadingReplaceFigs, setLoadingReplaceFigs] = useState(false);
   const [pathInput, setPathInput] = useState("");
   const [projectPath, setProjectPath] = useState("");
   const [mainChoices, setMainChoices] = useState<{ directory: string; files: string[] }>();
@@ -1425,6 +1431,63 @@ function Studio() {
   const showRemarks = !!(state?.show_remarks ?? doc?.show_remarks);
   const remarksCount = state?.remarks_count ?? doc?.remarks_count ?? 0;
   const renderedRemarks = state?.rendered_remarks ?? doc?.rendered_remarks ?? [];
+  const renderedFigures = state?.rendered_figures ?? doc?.rendered_figures ?? [];
+  const selectedFigure = selectedFigureId ? renderedFigures.find(f => f.id === selectedFigureId) : undefined;
+
+  useEffect(() => {
+    if (!selectedFigureId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setSelectedFigureId(undefined);
+        setReplaceFigOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selectedFigureId]);
+
+  function updateFigure(fig: RenderedFigure, patch: { new_width_ratio?: number; new_path?: string }) {
+    if (!doc) return;
+    setReplaceFigOpen(false);
+    runActionState("更新图像失败", {
+      action: "update_figure",
+      file: fig.file,
+      line: fig.line,
+      ...(patch.new_width_ratio !== undefined ? { new_width_ratio: patch.new_width_ratio } : {}),
+      ...(patch.new_path !== undefined ? { new_path: patch.new_path } : {}),
+      show_remarks: showRemarks,
+    }, patch.new_path ? "已替换图像并重编。" : `已调整图像宽度为 ${Math.round((patch.new_width_ratio ?? fig.current_ratio) * 100)}%。`);
+  }
+
+  function handleReplaceFigOpenChange(open: boolean) {
+    setReplaceFigOpen(open);
+    if (!open || !doc) return;
+    setLoadingReplaceFigs(true);
+    void scheduler.call<{ available_figures?: string[] }>(tool.action, { action: "list_figures", tex_path: doc.tex_path })
+      .then(res => setReplaceFigures(res.available_figures ?? []))
+      .catch(() => {})
+      .finally(() => setLoadingReplaceFigs(false));
+  }
+
+  async function importAndReplaceFigure(fig: RenderedFigure) {
+    if (!doc || importingFig) return;
+    setImportingFig(true);
+    try {
+      const res = await scheduler.call<{ imported_path?: string; available_figures?: string[]; cancelled?: boolean; error?: string }>(tool.action, {
+        action: "import_figure",
+        tex_path: doc.tex_path,
+      });
+      if (res.error) throw new Error(res.error);
+      if (res.available_figures?.length) setReplaceFigures(res.available_figures);
+      if (!res.cancelled && res.imported_path) {
+        updateFigure(fig, { new_path: res.imported_path });
+      }
+    } catch (error) {
+      setFeedback({ text: `导入图像失败：${error instanceof Error ? error.message : String(error)}`, error: true });
+    } finally {
+      setImportingFig(false);
+    }
+  }
 
   useEffect(() => {
     if (!ctxMenu) return;
@@ -1482,6 +1545,8 @@ function Studio() {
     const reqId = ++ctxMenuSeq.current;
     setActiveRemark(undefined);
     setInsertPopup(undefined);
+    setSelectedFigureId(undefined);
+    setReplaceFigOpen(false);
     setCtxMenu({ ...info, selectedText, selectedAnchor, status: "resolving" });
     void scheduler.call<InsertAnchor>(tool.action, {
       action: "resolve_insert_anchor",
@@ -2127,6 +2192,8 @@ function Studio() {
               const currentAnchor = grounded?.page === target && grounded.document === doc.tex_path ? grounded : undefined;
               const pageRemarks = showRemarks ? renderedRemarks.filter(r => r.page === target) : [];
               const pageActiveRemark = activeRemark?.page === target ? activeRemark : undefined;
+              const pageFigures = renderedFigures.filter(f => f.page === target);
+              const pageSelectedFig = selectedFigure?.page === target ? selectedFigure : undefined;
               const pageInsert = insertPopup?.page === target ? insertPopup : undefined;
               return <PdfPageSurface key={`${doc.tex_path}:${target}`} build={doc.build_id!} page={target} fingerprint={doc.page_fps?.[index] ?? ""}
                 size={size} baseWidth={base} zoom={zoom} epoch={epoch} viewport={viewport} scheduler={scheduler}
@@ -2136,10 +2203,23 @@ function Studio() {
                 annotations={pending.flatMap(entry => entry.page === target && entry.build_id === doc.build_id ? entry.rects_bp ?? [] : [])}
                 remarks={pageRemarks}
                 activeRemarkId={pageActiveRemark?.id}
+                figures={pageFigures}
+                selectedFigureId={pageSelectedFig?.id}
+                onSelectFigure={fig => {
+                  setCtxMenu(undefined);
+                  setInsertPopup(undefined);
+                  setActiveRemark(undefined);
+                  if (fig) setGrounded(undefined);
+                  setReplaceFigOpen(false);
+                  setSelectedFigureId(fig?.id);
+                }}
+                onResizeFigure={(fig, nextRatio) => updateFigure(fig, { new_width_ratio: nextRatio })}
+                onDraggingFigureChange={setDraggingFigure}
                 onRemarkClick={remark => {
                   setCtxMenu(undefined);
                   setInsertPopup(undefined);
                   setGrounded(undefined);
+                  setSelectedFigureId(undefined);
                   setActiveRemark(remark);
                   setRemarkDraft(remark.text);
                 }}
@@ -2516,6 +2596,84 @@ function Studio() {
                     </PopoverContent>
                   </Popover>
                 )}
+                {pageSelectedFig && !draggingFigure && (() => {
+                  const [x0, , x1, y1] = pageSelectedFig.box_bp;
+                  const cxPct = ((x0 + x1) / 2 / size[0]) * 100;
+                  const topPct = Math.min(96, (y1 / size[1]) * 100);
+                  return (
+                    <div
+                      data-pdf-control=""
+                      onPointerDown={e => e.stopPropagation()}
+                      style={{ left: `${cxPct}%`, top: `calc(${topPct}% + 6px)` }}
+                      className="ui-pop-in absolute z-20 flex -translate-x-1/2 items-center gap-0.5 rounded-lg border border-border bg-popover/96 p-1 text-xs shadow-lg backdrop-blur-md"
+                    >
+                      {([0.5, 0.75, 1.0] as const).map(ratio => {
+                        const isCur = Math.abs(pageSelectedFig.current_ratio - ratio) < 0.02;
+                        return (
+                          <button
+                            key={ratio}
+                            type="button"
+                            disabled={working}
+                            onClick={() => updateFigure(pageSelectedFig, { new_width_ratio: ratio })}
+                            className={cn(
+                              "h-6 cursor-pointer rounded px-2 text-xs tabular-nums transition-colors disabled:pointer-events-none disabled:opacity-45",
+                              isCur ? "bg-brand-soft font-medium text-brand" : "text-muted-foreground hover:bg-accent hover:text-foreground"
+                            )}
+                          >
+                            {Math.round(ratio * 100)}%
+                          </button>
+                        );
+                      })}
+                      <Separator orientation="vertical" className="mx-0.5 h-4" />
+                      <Popover open={replaceFigOpen} onOpenChange={handleReplaceFigOpenChange}>
+                        <PopoverTrigger asChild>
+                          <button
+                            type="button"
+                            disabled={working}
+                            className="h-6 cursor-pointer rounded px-2 text-xs font-medium whitespace-nowrap text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-45"
+                          >
+                            替换图片
+                          </button>
+                        </PopoverTrigger>
+                        <PopoverContent side="bottom" align="center" collisionPadding={10} className="w-64 space-y-2 p-2.5 text-xs">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium text-foreground">替换图像</span>
+                            <Button type="button" size="sm" variant="outline" className="h-6 px-2 text-[11px]" disabled={working || importingFig}
+                              onClick={() => void importAndReplaceFigure(pageSelectedFig)}>
+                              {importingFig ? "导入中…" : "从电脑导入…"}
+                            </Button>
+                          </div>
+                          {loadingReplaceFigs ? (
+                            <p className="py-2 text-center text-[11px] text-muted-foreground">正在读取项目图像…</p>
+                          ) : replaceFigures.length === 0 ? (
+                            <p className="py-2 text-center text-[11px] text-muted-foreground">项目内暂无可选图像，请从电脑导入。</p>
+                          ) : (
+                            <div className="max-h-44 space-y-0.5 overflow-y-auto">
+                              {replaceFigures.map(figPath => {
+                                const isSame = figPath === pageSelectedFig.path;
+                                return (
+                                  <button
+                                    key={figPath}
+                                    type="button"
+                                    disabled={working || isSame}
+                                    onClick={() => updateFigure(pageSelectedFig, { new_path: figPath })}
+                                    className={cn(
+                                      "flex w-full cursor-pointer items-center justify-between gap-2 rounded px-2 py-1 text-left font-mono text-[11px] transition-colors",
+                                      isSame ? "bg-brand-soft text-brand" : "text-foreground hover:bg-accent"
+                                    )}
+                                  >
+                                    <span className="truncate" title={figPath}>{figPath}</span>
+                                    {isSame && <Check className="size-3 shrink-0" />}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </PopoverContent>
+                      </Popover>
+                    </div>
+                  );
+                })()}
               </PdfPageSurface>;
             })}
           </div>}
@@ -3398,7 +3556,7 @@ function Studio() {
               void runExport();
             }}>
               <div role="radiogroup" aria-label="导出模式" className="grid grid-cols-2 gap-2">
-                {exportModes.map(([modeKey, title, desc]) => {
+                {exportModes.map(([modeKey, title, desc, ModeIcon]) => {
                   const selected = exportMode === modeKey;
                   return (
                     <button
@@ -3413,13 +3571,17 @@ function Studio() {
                         setExportError("");
                       }}
                       className={cn(
-                        "flex cursor-pointer flex-col items-start gap-0.5 rounded-md border p-2.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-45",
+                        "relative flex cursor-pointer flex-col items-start gap-1 rounded-lg border p-3 text-left transition-colors focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-45",
                         selected
-                          ? "border-brand bg-brand-soft/60 ring-1 ring-brand/30"
-                          : "border-border bg-card hover:bg-muted/60"
+                          ? "border-brand/70 bg-brand-soft/35"
+                          : "border-border/80 bg-card hover:border-foreground/20 hover:bg-muted/30"
                       )}
                     >
-                      <span className={cn("text-xs font-medium", selected ? "text-brand" : "text-foreground")}>{title}</span>
+                      {selected && <Check className="absolute top-2.5 right-2.5 size-3.5 text-brand" strokeWidth={2.25} />}
+                      <div className="flex items-center gap-1.5">
+                        <ModeIcon className={cn("size-3.5 shrink-0", selected ? "text-brand" : "text-muted-foreground")} strokeWidth={1.75} />
+                        <span className="text-xs font-medium text-foreground">{title}</span>
+                      </div>
                       <span className="text-[11px] leading-snug text-muted-foreground">{desc}</span>
                     </button>
                   );
@@ -3427,55 +3589,66 @@ function Studio() {
               </div>
 
               {exportMode === "pdf" && (
-                <div className="space-y-1.5 rounded-md border border-border bg-muted/35 p-2.5">
-                  <Label className="flex cursor-pointer items-center gap-2 text-xs font-normal text-foreground">
-                    <input type="checkbox" className="size-3.5 accent-brand" checked={exportPdfStripNotes} disabled={exporting}
-                      onChange={e => setExportPdfStripNotes(e.target.checked)} />
-                    <span>剥离红字批注 (\note)</span>
-                  </Label>
-                  <Label className="flex cursor-pointer items-center gap-2 text-xs font-normal text-foreground">
-                    <input type="checkbox" className="size-3.5 accent-brand" checked={exportStripLineno} disabled={exporting}
-                      onChange={e => setExportStripLineno(e.target.checked)} />
-                    <span>隐藏行号 (lineno)</span>
-                  </Label>
+                <div className="divide-y divide-border/60 rounded-lg border border-border/80 bg-muted/25 px-3">
+                  <label className="flex cursor-pointer items-center justify-between gap-3 py-2">
+                    <div className="min-w-0">
+                      <span className="block text-xs font-medium text-foreground">隐藏草稿批注</span>
+                      <span className="block text-[11px] text-muted-foreground">导出时不输出文内红字草稿批注</span>
+                    </div>
+                    <Switch checked={exportPdfStripNotes} disabled={exporting} onCheckedChange={setExportPdfStripNotes} />
+                  </label>
+                  <label className="flex cursor-pointer items-center justify-between gap-3 py-2">
+                    <div className="min-w-0">
+                      <span className="block text-xs font-medium text-foreground">隐藏行号</span>
+                      <span className="block text-[11px] text-muted-foreground">移除投稿审稿用的页边行号</span>
+                    </div>
+                    <Switch checked={exportStripLineno} disabled={exporting} onCheckedChange={setExportStripLineno} />
+                  </label>
                 </div>
               )}
 
               {exportMode === "arxiv_zip" && (
-                <div className="space-y-1.5 rounded-md border border-border bg-muted/35 p-2.5">
-                  <Label className="flex cursor-pointer items-center gap-2 text-xs font-normal text-foreground">
-                    <input type="checkbox" className="size-3.5 accent-brand" checked={exportArxivClean} disabled={exporting}
-                      onChange={e => setExportArxivClean(e.target.checked)} />
-                    <span>清理 % 注释与 \note 批注</span>
-                  </Label>
-                  <Label className="flex cursor-pointer items-center gap-2 text-xs font-normal text-foreground">
-                    <input type="checkbox" className="size-3.5 accent-brand" checked={exportStripLineno} disabled={exporting}
-                      onChange={e => setExportStripLineno(e.target.checked)} />
-                    <span>隐藏行号 (lineno)</span>
-                  </Label>
-                  <Label className="flex cursor-pointer items-center gap-2 text-xs font-normal text-foreground">
-                    <input type="checkbox" className="size-3.5 accent-brand" checked={exportFlatten} disabled={exporting}
-                      onChange={e => setExportFlatten(e.target.checked)} />
-                    <span>合并 \input 为单文件</span>
-                  </Label>
+                <div className="divide-y divide-border/60 rounded-lg border border-border/80 bg-muted/25 px-3">
+                  <label className="flex cursor-pointer items-center justify-between gap-3 py-2">
+                    <div className="min-w-0">
+                      <span className="block text-xs font-medium text-foreground">清理内部备注与批注</span>
+                      <span className="block text-[11px] text-muted-foreground">自动剔除内部注释与红字批注，仅留洁净正文</span>
+                    </div>
+                    <Switch checked={exportArxivClean} disabled={exporting} onCheckedChange={setExportArxivClean} />
+                  </label>
+                  <label className="flex cursor-pointer items-center justify-between gap-3 py-2">
+                    <div className="min-w-0">
+                      <span className="block text-xs font-medium text-foreground">隐藏行号</span>
+                      <span className="block text-[11px] text-muted-foreground">移除投稿审稿用的页边行号</span>
+                    </div>
+                    <Switch checked={exportStripLineno} disabled={exporting} onCheckedChange={setExportStripLineno} />
+                  </label>
+                  <label className="flex cursor-pointer items-center justify-between gap-3 py-2">
+                    <div className="min-w-0">
+                      <span className="block text-xs font-medium text-foreground">合并分章为单文件</span>
+                      <span className="block text-[11px] text-muted-foreground">将引用的子文档内联到主文件中便于上传</span>
+                    </div>
+                    <Switch checked={exportFlatten} disabled={exporting} onCheckedChange={setExportFlatten} />
+                  </label>
                 </div>
               )}
 
-              <div className="space-y-1.5">
-                <Label htmlFor="export-path" className="text-xs">保存路径（可选）</Label>
-                <div className="flex gap-2">
-                  <Input
-                    id="export-path"
-                    className="h-8 text-xs"
-                    placeholder="默认保存到项目 exports/ 目录"
-                    value={exportOutPath}
-                    disabled={exporting}
-                    onChange={e => { setExportOutPath(e.target.value); setExportError(""); }}
-                  />
-                  <Button type="button" variant="outline" size="sm" className="h-8 shrink-0" disabled={exporting || exportPicking || !doc} onClick={() => void pickExportPath()}>
-                    {exportPicking ? "选择中…" : "另存为…"}
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-muted/25 px-3 py-2">
+                <span className="shrink-0 text-xs text-muted-foreground">保存位置</span>
+                <span
+                  className="min-w-0 flex-1 truncate text-right text-xs font-medium text-foreground"
+                  title={exportOutPath || "默认保存到项目 exports/ 目录"}
+                >
+                  {exportOutPath ? exportOutPath : "项目 exports/ 目录"}
+                </span>
+                {exportOutPath && (
+                  <Button type="button" variant="ghost" size="icon" className="size-6 shrink-0 text-muted-foreground hover:text-foreground" aria-label="恢复默认路径" disabled={exporting} onClick={() => setExportOutPath("")}>
+                    <X className="size-3" />
                   </Button>
-                </div>
+                )}
+                <Button type="button" variant="outline" size="sm" className="h-7 shrink-0 px-2.5 text-xs" disabled={exporting || exportPicking || !doc} onClick={() => void pickExportPath()}>
+                  {exportPicking ? "选择中…" : "更改…"}
+                </Button>
               </div>
 
               {exportError && <Alert variant="error">{exportError}</Alert>}

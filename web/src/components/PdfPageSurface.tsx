@@ -1,7 +1,7 @@
 // Stock shadcn/ui primitives cannot position a raster, fluid text ribbons, and
 // interactive overlays in the same two-dimensional PDF coordinate system.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
-import type { BBox, Rect, RenderedRemark, Selection, Size, Word } from "../lib/contracts";
+import type { BBox, Rect, RenderedFigure, RenderedRemark, Selection, Size, Word } from "../lib/contracts";
 import { rasterBucket, Scheduler, StaleView } from "../lib/scheduler";
 import {
   buildPageLines,
@@ -33,9 +33,14 @@ interface Props {
   annotations: Rect[];
   remarks?: RenderedRemark[];
   activeRemarkId?: string;
+  figures?: RenderedFigure[];
+  selectedFigureId?: string;
   pulse?: { rects: Rect[]; key: number };
   onSelect: (page: number, selection: Selection) => void;
   onRemarkClick?: (remark: RenderedRemark) => void;
+  onSelectFigure?: (figure: RenderedFigure | undefined) => void;
+  onResizeFigure?: (figure: RenderedFigure, newRatio: number) => void;
+  onDraggingFigureChange?: (dragging: boolean) => void;
   onContextMenu?: (info: { page: number; x_bp: number; y_bp: number; clientX: number; clientY: number }) => void;
   children?: ReactNode;
 }
@@ -161,13 +166,36 @@ export function PdfPageSurface({
   annotations,
   remarks,
   activeRemarkId,
+  figures,
+  selectedFigureId,
   pulse,
   onSelect,
   onRemarkClick,
+  onSelectFigure,
+  onResizeFigure,
+  onDraggingFigureChange,
   onContextMenu,
   children,
 }: Props) {
   const [hoveredRemarkId, setHoveredRemarkId] = useState<string | null>(null);
+  const figClickStart = useRef<[number, number] | null>(null);
+  const [figDrag, setFigDrag] = useState<{
+    fig: RenderedFigure;
+    handle: "nw" | "ne" | "sw" | "se";
+    ratio: number;
+    snapped: boolean;
+  } | null>(null);
+  const figDragRef = useRef<{
+    pointerId: number;
+    fig: RenderedFigure;
+    handle: "nw" | "ne" | "sw" | "se";
+    cx: number;
+    cy: number;
+    origW: number;
+    origH: number;
+    tw: number;
+    ratio: number;
+  } | null>(null);
   const surface = useRef<HTMLElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const tileCanvas = useRef<HTMLCanvasElement>(null);
@@ -302,6 +330,81 @@ export function PdfPageSurface({
     setLiveRibbons([]);
   }
 
+  function hitTestFigure(px: number, py: number): RenderedFigure | undefined {
+    if (!figures?.length) return undefined;
+    let best: RenderedFigure | undefined;
+    let bestArea = Infinity;
+    for (const fig of figures) {
+      const [x0, y0, x1, y1] = fig.box_bp;
+      if (px >= x0 && px <= x1 && py >= y0 && py <= y1) {
+        const area = (x1 - x0) * (y1 - y0);
+        if (area < bestArea) { best = fig; bestArea = area; }
+      }
+    }
+    return best;
+  }
+
+  function startFigDrag(event: PointerEvent<HTMLButtonElement>, fig: RenderedFigure, handle: "nw" | "ne" | "sw" | "se") {
+    if (event.button !== 0 || !interactive) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const [x0, y0, x1, y1] = fig.box_bp;
+    const origW = Math.max(4, x1 - x0);
+    const origH = Math.max(4, y1 - y0);
+    const tw = Math.max(80, fig.textwidth_bp || size[0] * 0.72);
+    const initRatio = Math.min(1, Math.max(0.15, fig.current_ratio || origW / tw));
+    figDragRef.current = {
+      pointerId: event.pointerId,
+      fig,
+      handle,
+      cx: (x0 + x1) / 2,
+      cy: (y0 + y1) / 2,
+      origW,
+      origH,
+      tw,
+      ratio: initRatio,
+    };
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setFigDrag({ fig, handle, ratio: initRatio, snapped: false });
+    onDraggingFigureChange?.(true);
+  }
+
+  function moveFigDrag(event: PointerEvent<HTMLButtonElement>) {
+    const cur = figDragRef.current;
+    if (!cur || cur.pointerId !== event.pointerId || !surface.current) return;
+    event.stopPropagation();
+    const [px, py] = coordinates(event.clientX, event.clientY, surface.current);
+    const sx = cur.handle.includes("e") ? 1 : -1;
+    const sy = cur.handle.includes("s") ? 1 : -1;
+    const dx = (px - cur.cx) * sx;
+    const dy = (py - cur.cy) * sy;
+    const hw = cur.origW / 2;
+    const hh = cur.origH / 2;
+    const t = Math.max(0.05, (dx * hw + dy * hh) / (hw * hw + hh * hh));
+    const baseRatio = cur.fig.current_ratio || cur.origW / cur.tw;
+    let ratio = Math.min(1, Math.max(0.15, t * baseRatio));
+    let snapped = false;
+    for (const snap of [0.5, 0.65, 0.75, 0.85, 1.0]) {
+      if (Math.abs(ratio - snap) <= 0.015) { ratio = snap; snapped = true; break; }
+    }
+    ratio = Math.round(ratio * 100) / 100;
+    cur.ratio = ratio;
+    setFigDrag(prev => (prev && prev.ratio === ratio && prev.snapped === snapped ? prev : { fig: cur.fig, handle: cur.handle, ratio, snapped }));
+  }
+
+  function endFigDrag(event: PointerEvent<HTMLButtonElement>) {
+    const cur = figDragRef.current;
+    if (!cur || cur.pointerId !== event.pointerId) return;
+    event.stopPropagation();
+    figDragRef.current = null;
+    setFigDrag(null);
+    onDraggingFigureChange?.(false);
+    const baseRatio = cur.fig.current_ratio || cur.origW / cur.tw;
+    if (Math.abs(cur.ratio - baseRatio) >= 0.01) {
+      onResizeFigure?.(cur.fig, cur.ratio);
+    }
+  }
+
   function start(event: PointerEvent<HTMLElement>) {
     if (!event.currentTarget.contains(event.target as Node) || (event.target as HTMLElement).closest("[data-pdf-control]")) return;
     if (event.button !== 0 || !interactive) return;
@@ -309,6 +412,7 @@ export function PdfPageSurface({
 
     const point = coordinates(event.clientX, event.clientY, event.currentTarget);
     if (boxMode || event.altKey) {
+      figClickStart.current = null;
       event.preventDefault();
       cancelTextDrag();
       drag.current = { id: event.pointerId, start: point };
@@ -317,6 +421,7 @@ export function PdfPageSurface({
       return;
     }
 
+    figClickStart.current = [event.clientX, event.clientY];
     const hit = hitTestPageLines(lines, point[0], point[1], 16);
     if (!hit) return;
     event.preventDefault();
@@ -395,15 +500,32 @@ export function PdfPageSurface({
       const moved = td.moved;
       const anchor = td.anchor;
       cancelTextDrag();
-      if (!moved) return;
-      const committed = buildSelectionRibbons(lines, anchor, finalHead.lineIdx, finalHead.snapX, false);
-      const selectedText = extractTextBetweenHits(lines, anchor, finalHead);
-      if (selectedText && committed.length) {
-        const rects = committed.map(r => r.rect);
-        const anchorRect = committed[committed.length - 1].rect;
-        onSelect(page, { rect: unionRects(rects), rects, anchorRect, text: selectedText, box: false, jump: false });
+      if (moved) {
+        figClickStart.current = null;
+        const committed = buildSelectionRibbons(lines, anchor, finalHead.lineIdx, finalHead.snapX, false);
+        const selectedText = extractTextBetweenHits(lines, anchor, finalHead);
+        if (selectedText && committed.length) {
+          const rects = committed.map(r => r.rect);
+          const anchorRect = committed[committed.length - 1].rect;
+          onSelect(page, { rect: unionRects(rects), rects, anchorRect, text: selectedText, box: false, jump: false });
+        }
+        return;
       }
-      return;
+    }
+
+    if (figClickStart.current && !event.ctrlKey) {
+      const [sx, sy] = figClickStart.current;
+      figClickStart.current = null;
+      if (Math.hypot(event.clientX - sx, event.clientY - sy) < 5) {
+        const hitFig = hitTestFigure(point[0], point[1]);
+        if (hitFig) {
+          onSelectFigure?.(hitFig);
+          return;
+        }
+        if (selectedFigureId) onSelectFigure?.(undefined);
+      }
+    } else {
+      figClickStart.current = null;
     }
 
     if (event.ctrlKey) {
@@ -526,6 +648,64 @@ export function PdfPageSurface({
         </svg>
       )}
       {pulse?.rects.map((rect, i) => <div key={`${pulse.key}:${i}`} className="pdf-pulse pointer-events-none absolute rounded-sm bg-brand/28 ring-2 ring-brand/70" style={position(rect, size)} />)}
+      {(() => {
+        const selectedFig = selectedFigureId ? figures?.find(f => f.id === selectedFigureId) : undefined;
+        if (!selectedFig) return null;
+        const [x0, y0, x1, y1] = selectedFig.box_bp;
+        const origW = Math.max(4, x1 - x0);
+        const origH = Math.max(4, y1 - y0);
+        const activeDrag = figDrag?.fig.id === selectedFig.id ? figDrag : null;
+        let frame: Rect = [x0, y0, origW, origH];
+        if (activeDrag) {
+          const tw = Math.max(80, selectedFig.textwidth_bp || size[0] * 0.72);
+          const baseRatio = selectedFig.current_ratio || origW / tw;
+          const scale = activeDrag.ratio / Math.max(0.05, baseRatio);
+          const liveW = origW * scale;
+          const liveH = origH * scale;
+          const cx = (x0 + x1) / 2;
+          const cy = (y0 + y1) / 2;
+          frame = [cx - liveW / 2, cy - liveH / 2, liveW, liveH];
+        }
+        const unit = selectedFig.width_unit && selectedFig.width_unit !== "scale" ? selectedFig.width_unit : "\\textwidth";
+        const handles: readonly { id: "nw" | "ne" | "sw" | "se"; cls: string }[] = [
+          { id: "nw", cls: "-top-1 -left-1 cursor-nwse-resize" },
+          { id: "ne", cls: "-top-1 -right-1 cursor-nesw-resize" },
+          { id: "sw", cls: "-bottom-1 -left-1 cursor-nesw-resize" },
+          { id: "se", cls: "-bottom-1 -right-1 cursor-nwse-resize" },
+        ];
+        return (
+          <div
+            data-pdf-control=""
+            className="pointer-events-none absolute z-10 border-[1.5px] border-brand bg-brand/6"
+            style={position(frame, size)}
+          >
+            {handles.map(h => (
+              <button
+                key={h.id}
+                type="button"
+                data-pdf-control=""
+                aria-label="拖拽调整图像宽度"
+                onPointerDown={e => startFigDrag(e, selectedFig, h.id)}
+                onPointerMove={moveFigDrag}
+                onPointerUp={endFigDrag}
+                onLostPointerCapture={() => {
+                  if (figDragRef.current) {
+                    figDragRef.current = null;
+                    setFigDrag(null);
+                    onDraggingFigureChange?.(false);
+                  }
+                }}
+                className={`pointer-events-auto absolute size-2 rounded-[2px] border-[1.5px] border-brand bg-card shadow-xs ${h.cls}`}
+              />
+            ))}
+            {activeDrag && (
+              <div className="pointer-events-none absolute -top-7 left-1/2 -translate-x-1/2 rounded-md border border-brand/50 bg-popover/96 px-2 py-0.5 font-mono text-[11px] font-medium whitespace-nowrap tabular-nums text-brand shadow-md">
+                {activeDrag.ratio >= 0.995 ? `1.00${unit}` : `${activeDrag.ratio.toFixed(2)}${unit}`} ({Math.round(activeDrag.ratio * 100)}%)
+              </div>
+            )}
+          </div>
+        );
+      })()}
       {liveRibbons.map((ribbon, i) => (
         <div
           key={`live-${i}`}

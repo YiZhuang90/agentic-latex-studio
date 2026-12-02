@@ -914,10 +914,22 @@ class ProjectRegistry:
 
     def pick_folder(self, initial_dir=None):
         script = """
-import sys, tkinter as tk
+import ctypes, sys
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except Exception:
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+import tkinter as tk
 from tkinter import filedialog
 root = tk.Tk()
 root.withdraw()
+try:
+    root.iconbitmap("")
+except Exception:
+    pass
 try:
     root.attributes("-topmost", True)
 except Exception:

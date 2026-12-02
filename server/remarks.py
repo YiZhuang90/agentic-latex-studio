@@ -529,10 +529,22 @@ def list_project_figures(project_root: Path, main_tex_path: Path | None = None) 
 def import_figure_dialog(project_root: Path, main_tex_path: Path | None = None) -> dict:
     """Open OS file picker for image/PDF and copy chosen file into <project_root>/figures/."""
     root = Path(project_root).resolve()
-    script = """import sys, tkinter as tk
+    script = """import ctypes, sys
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except Exception:
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+import tkinter as tk
 from tkinter import filedialog
 root = tk.Tk()
 root.withdraw()
+try:
+    root.iconbitmap("")
+except Exception:
+    pass
 try:
     root.attributes("-topmost", True)
 except Exception:

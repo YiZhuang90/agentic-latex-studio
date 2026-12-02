@@ -5,6 +5,15 @@ import { viteSingleFile } from "vite-plugin-singlefile";
 
 export default defineConfig({
   plugins: [
+    {
+      name: "prune-unused-zod-locales",
+      enforce: "pre",
+      load(id) {
+        if (/[/\\]zod[/\\]v4[/\\]locales[/\\]index\.js$/.test(id)) {
+          return 'export { default as en } from "./en.js";';
+        }
+      },
+    },
     react(), tailwindcss(), viteSingleFile(),
     {
       name: "standalone-app",
