@@ -53,12 +53,16 @@ export interface ProofreadIssue {
   message: string;
 }
 export interface ProofreadResponse {
-  status: "ok" | "local_only" | "error";
+  status: "ok" | "local_only" | "error" | "already_cached" | "prepared" | "running";
   model_used?: string;
   uncached_count?: number;
   cached_chunks: number;
   scanned_chunks?: number;
   issues: ProofreadIssue[];
+  job_id?: string;
+  bg_prompt?: string;
+  done?: boolean;
+  published_count?: number;
   error?: string;
 }
 export interface AgentFixItem {

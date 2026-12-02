@@ -336,6 +336,11 @@ function parseProseNodes(src: string): { nodes: ProseNode[]; supported: boolean;
   return { nodes, supported, hasChips };
 }
 
+const EMPTY_MACROS: Record<string, string> = Object.freeze({});
+const EMPTY_CITES: CiteOption[] = [];
+const EMPTY_LABELS: LabelOption[] = [];
+let chipIdSeq = 0;
+
 function createChipElement(
   doc: Document,
   node: Extract<ProseNode, { kind: "math" | "cite" | "ref" }>,
@@ -345,6 +350,7 @@ function createChipElement(
 ): HTMLSpanElement {
   const span = doc.createElement("span");
   span.contentEditable = "false";
+  span.dataset.chipId = `chip_${++chipIdSeq}`;
   span.dataset.atomKind = node.kind;
   span.dataset.tex = node.raw;
 
@@ -546,7 +552,7 @@ function stripInlineTexStyles(tex: string): string {
 
 interface ActiveChipState {
   kind: "math" | "cite" | "ref";
-  element: HTMLSpanElement;
+  chipId: string;
   tex: string;
 }
 
@@ -563,9 +569,9 @@ export function MixedProseEditor({
 }) {
   const originSnippet = anchor.phrase_tex ?? anchor.tex_snippet ?? "";
   const styleCtx = anchor.style_context;
-  const macros = anchor.math_macros ?? {};
-  const availableCites = anchor.available_cites ?? [];
-  const availableLabels = anchor.available_labels ?? [];
+  const macros = anchor.math_macros ?? EMPTY_MACROS;
+  const availableCites = anchor.available_cites ?? EMPTY_CITES;
+  const availableLabels = anchor.available_labels ?? EMPTY_LABELS;
   const citeMap = useMemo(() => new Map(availableCites.map(c => [c.key, c])), [availableCites]);
   const labelMap = useMemo(() => new Map(availableLabels.map(l => [l.key, l])), [availableLabels]);
 
@@ -588,11 +594,17 @@ export function MixedProseEditor({
   const [phraseStyle, setPhraseStyle] = useState<PhraseStyle>(initialStyle);
   const [activeChip, setActiveChip] = useState<ActiveChipState | null>(null);
   const [refChipSearch, setRefChipSearch] = useState("");
+  const [refChipCat, setRefChipCat] = useState<"all" | LabelCategory>("all");
   const [domVersion, setDomVersion] = useState(0);
 
   const editorRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const domSeedRef = useRef<string>(originSnippet);
+
+  function findChipEl(chipId: string | undefined): HTMLSpanElement | null {
+    if (!chipId || !editorRef.current) return null;
+    return editorRef.current.querySelector<HTMLSpanElement>(`[data-chip-id="${chipId}"]`);
+  }
 
   useLayoutEffect(() => {
     if (mode !== "visual") return;
@@ -603,25 +615,27 @@ export function MixedProseEditor({
     appendProseNodesToDom(el, parsed.nodes, macros, citeMap, labelMap);
     el.focus();
     placeCaretAtEnd(el);
-  }, [mode, domVersion, macros, citeMap, labelMap]);
+    // Intentionally depend ONLY on [mode, domVersion] so state updates never wipe live DOM chips.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, domVersion]);
 
   function syncFromDom(): string {
     const el = editorRef.current;
     if (!el) return texDraft;
     const serialized = serializeChildNodes(el);
+    domSeedRef.current = serialized;
     setTexDraft(serialized);
     return serialized;
   }
 
   function highlightChipElement(next: ActiveChipState | null) {
-    if (activeChip?.element) {
-      activeChip.element.classList.remove("ring-2", "ring-primary");
-    }
-    if (next?.element) {
-      next.element.classList.add("ring-2", "ring-primary");
-    }
+    const prevEl = findChipEl(activeChip?.chipId);
+    if (prevEl) prevEl.classList.remove("ring-2", "ring-primary");
+    const nextEl = findChipEl(next?.chipId);
+    if (nextEl) nextEl.classList.add("ring-2", "ring-primary");
     setActiveChip(next);
     setRefChipSearch("");
+    setRefChipCat("all");
   }
 
   function styleChangedFromInitial(next: PhraseStyle): boolean {
@@ -859,54 +873,76 @@ export function MixedProseEditor({
       root.appendChild(chip);
     }
     syncFromDom();
-    highlightChipElement({ kind: "math", element: chip, tex: "$x$" });
+    highlightChipElement({ kind: "math", chipId: chip.dataset.chipId ?? "", tex: "$x$" });
   }
 
   function updateActiveMathChip(nextTex: string) {
     if (!activeChip || activeChip.kind !== "math") return;
-    const open = activeChip.element.dataset.delimOpen || "$";
-    const close = activeChip.element.dataset.delimClose || "$";
+    const el = findChipEl(activeChip.chipId);
+    if (!el) return;
+    const open = el.dataset.delimOpen || "$";
+    const close = el.dataset.delimClose || "$";
     const inner = nextTex.startsWith(open) && nextTex.endsWith(close)
       ? nextTex.slice(open.length, nextTex.length - close.length)
       : nextTex.replace(/^\$+/, "").replace(/\$+$/, "");
-    activeChip.element.dataset.tex = nextTex;
-    activeChip.element.dataset.mathInner = inner;
-    activeChip.element.title = `${nextTex}（点击可视化编辑公式）`;
-    activeChip.element.innerHTML = renderMathPreviewHtml(inner, macros);
+    el.dataset.tex = nextTex;
+    el.dataset.mathInner = inner;
+    el.title = `${nextTex}（点击可视化编辑公式）`;
+    el.innerHTML = renderMathPreviewHtml(inner, macros);
     syncFromDom();
     highlightChipElement(null);
   }
 
   function updateActiveCiteChip(nextTex: string) {
     if (!activeChip || activeChip.kind !== "cite") return;
+    const el = findChipEl(activeChip.chipId);
+    if (!el) return;
     const m = nextTex.trim().match(/^\\([A-Za-z*]+)((?:\[[^\]]*\])*)\{([^{}]+)\}$/);
     const cmd = m?.[1] || "citep";
     const keys = m?.[3] ? m[3].split(",").map(s => s.trim()).filter(Boolean) : [];
-    activeChip.element.dataset.tex = nextTex;
-    activeChip.element.dataset.citeCmd = cmd;
-    activeChip.element.dataset.citeKeys = keys.join(",");
-    activeChip.element.title = `${nextTex}（点击编辑文献引用）`;
-    activeChip.element.textContent = keys.length ? formatCiteChipLabel(keys, cmd, citeMap) : nextTex;
+    el.dataset.tex = nextTex;
+    el.dataset.citeCmd = cmd;
+    el.dataset.citeKeys = keys.join(",");
+    el.title = `${nextTex}（点击编辑文献引用）`;
+    el.textContent = keys.length ? formatCiteChipLabel(keys, cmd, citeMap) : nextTex;
     syncFromDom();
     highlightChipElement(null);
   }
 
   function updateActiveRefChip(nextKey: string) {
     if (!activeChip || activeChip.kind !== "ref") return;
-    const cmd = activeChip.element.dataset.refCmd || "ref";
+    const el = findChipEl(activeChip.chipId);
+    if (!el) return;
+    const cmd = el.dataset.refCmd || "ref";
     const nextTex = `\\${cmd}{${nextKey}}`;
     const info = labelMap.get(nextKey);
-    activeChip.element.dataset.tex = nextTex;
-    activeChip.element.dataset.refKey = nextKey;
-    activeChip.element.title = `${nextTex}${info?.title ? ` — ${info.title}` : ""}（点击切换或跳转目标）`;
-    activeChip.element.textContent = formatRefChipLabel(cmd, nextKey, labelMap);
+    el.dataset.tex = nextTex;
+    el.dataset.refKey = nextKey;
+    el.title = `${nextTex}${info?.title ? ` — ${info.title}` : ""}（点击切换或跳转目标）`;
+    el.textContent = formatRefChipLabel(cmd, nextKey, labelMap);
+
+    // Smart prefix adaptation on immediately preceding text node (e.g. Table -> Figure)
+    const prevNode = el.previousSibling;
+    if (prevNode && prevNode.nodeType === Node.TEXT_NODE && info) {
+      const txt = prevNode.textContent ?? "";
+      if (info.category === "fig" && /(?:^|\b)(Table|table)([\u00A0 ])$/.test(txt)) {
+        prevNode.textContent = txt.replace(/(Table|table)([\u00A0 ])$/, (_, word: string, sp: string) =>
+          `${word[0] === "T" ? "Figure" : "figure"}${sp}`
+        );
+      } else if (info.category === "tab" && /(?:^|\b)(Figure|figure|Fig\.|fig\.)([\u00A0 ])$/.test(txt)) {
+        prevNode.textContent = txt.replace(/(Figure|figure|Fig\.|fig\.)([\u00A0 ])$/, (_, word: string, sp: string) =>
+          `${word[0] === "F" ? "Table" : "table"}${sp}`
+        );
+      }
+    }
+
     syncFromDom();
     highlightChipElement(null);
   }
 
   function removeActiveChip() {
     if (!activeChip) return;
-    activeChip.element.remove();
+    findChipEl(activeChip.chipId)?.remove();
     highlightChipElement(null);
     syncFromDom();
   }
@@ -927,13 +963,14 @@ export function MixedProseEditor({
 
   const filteredRefLabels = useMemo(() => {
     const q = refChipSearch.trim().toLowerCase();
-    if (!q) return availableLabels;
-    return availableLabels.filter(item =>
-      item.key.toLowerCase().includes(q)
-      || (item.number?.toLowerCase().includes(q) ?? false)
-      || (item.title?.toLowerCase().includes(q) ?? false)
-    );
-  }, [availableLabels, refChipSearch]);
+    return availableLabels.filter(item => {
+      if (refChipCat !== "all" && item.category !== refChipCat) return false;
+      if (!q) return true;
+      return item.key.toLowerCase().includes(q)
+        || (item.number?.toLowerCase().includes(q) ?? false)
+        || (item.title?.toLowerCase().includes(q) ?? false);
+    });
+  }, [availableLabels, refChipSearch, refChipCat]);
 
   return (
     <div className="space-y-2">
@@ -1102,7 +1139,7 @@ export function MixedProseEditor({
             if (chip && editorRef.current?.contains(chip)) {
               event.preventDefault();
               const kind = chip.dataset.atomKind as ActiveChipState["kind"];
-              highlightChipElement({ kind, element: chip, tex: chip.dataset.tex ?? "" });
+              highlightChipElement({ kind, chipId: chip.dataset.chipId ?? "", tex: chip.dataset.tex ?? "" });
             } else if (activeChip) {
               highlightChipElement(null);
             }
@@ -1145,7 +1182,9 @@ export function MixedProseEditor({
       )}
 
       {/* Embedded Inline Chip Sub-Editor */}
-      {mode === "visual" && activeChip && (
+      {mode === "visual" && activeChip && (() => {
+        const activeChipEl = findChipEl(activeChip.chipId);
+        return (
         <div className="space-y-1.5 rounded-md border border-primary/40 bg-muted/40 p-2">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-medium text-primary">
@@ -1153,7 +1192,7 @@ export function MixedProseEditor({
             </span>
             <div className="flex items-center gap-1">
               {activeChip.kind === "ref" && (() => {
-                const key = activeChip.element.dataset.refKey ?? "";
+                const key = activeChipEl?.dataset.refKey ?? "";
                 const targetPage = labelMap.get(key)?.target_page;
                 return targetPage ? (
                   <Button
@@ -1192,12 +1231,12 @@ export function MixedProseEditor({
 
           {activeChip.kind === "math" && (
             <VisualMathEditor
-              key={activeChip.tex}
+              key={`${activeChip.chipId}:${activeChip.tex}`}
               anchor={{
                 ...anchor,
                 phrase_tex: activeChip.tex,
-                math_delim: [activeChip.element.dataset.delimOpen || "$", activeChip.element.dataset.delimClose || "$"],
-                math_inner: activeChip.element.dataset.mathInner ?? activeChip.tex.replace(/^\$|\$$/g, ""),
+                math_delim: [activeChipEl?.dataset.delimOpen || "$", activeChipEl?.dataset.delimClose || "$"],
+                math_inner: activeChipEl?.dataset.mathInner ?? activeChip.tex.replace(/^\$|\$$/g, ""),
               }}
               disabled={disabled}
               onSave={updateActiveMathChip}
@@ -1206,12 +1245,12 @@ export function MixedProseEditor({
 
           {activeChip.kind === "cite" && (
             <CitationEditor
-              key={activeChip.tex}
+              key={`${activeChip.chipId}:${activeChip.tex}`}
               anchor={{
                 ...anchor,
                 phrase_tex: activeChip.tex,
-                cite_cmd: activeChip.element.dataset.citeCmd,
-                cite_keys: (activeChip.element.dataset.citeKeys ?? "").split(",").filter(Boolean),
+                cite_cmd: activeChipEl?.dataset.citeCmd,
+                cite_keys: (activeChipEl?.dataset.citeKeys ?? "").split(",").filter(Boolean),
               }}
               disabled={disabled}
               onSave={updateActiveCiteChip}
@@ -1220,15 +1259,34 @@ export function MixedProseEditor({
 
           {activeChip.kind === "ref" && (
             <div className="space-y-1.5">
-              <Input
-                value={refChipSearch}
-                onChange={e => setRefChipSearch(e.target.value)}
-                placeholder="筛选目标标签名、编号或标题…"
-                className="h-7 text-xs"
-              />
+              <div className="flex items-center gap-1.5">
+                <div className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-border/80 bg-muted/50 p-0.5">
+                  {CAT_FILTER_TABS.map(tab => (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      onClick={() => setRefChipCat(tab.key)}
+                      className={cn(
+                        "rounded px-1.5 py-0.5 text-[11px] transition-colors",
+                        refChipCat === tab.key
+                          ? "bg-primary/18 font-medium text-primary ring-1 ring-primary/40"
+                          : "text-muted-foreground hover:text-foreground"
+                      )}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+                <Input
+                  value={refChipSearch}
+                  onChange={e => setRefChipSearch(e.target.value)}
+                  placeholder="筛选标签名、编号或标题…"
+                  className="h-7 min-w-0 flex-1 text-xs"
+                />
+              </div>
               <div className="max-h-32 divide-y divide-border/60 overflow-y-auto rounded border border-border bg-card">
                 {filteredRefLabels.length > 0 ? filteredRefLabels.map(item => {
-                  const isSelected = activeChip.element.dataset.refKey === item.key;
+                  const isSelected = activeChipEl?.dataset.refKey === item.key;
                   return (
                     <button
                       key={item.key}
@@ -1258,7 +1316,8 @@ export function MixedProseEditor({
             </div>
           )}
         </div>
-      )}
+        );
+      })()}
 
       {/* Footer Action Bar */}
       <div className="flex items-center justify-between gap-2 pt-0.5">

@@ -292,8 +292,10 @@ function Studio() {
   const [ignoredLayoutAlerts, setIgnoredLayoutAlerts] = useState<Set<string>>(() => new Set());
   const [proofread, setProofread] = useState<{ path: string; data: ProofreadResponse }>();
   const [proofreadLoading, setProofreadLoading] = useState(false);
+  const [proofreadRunning, setProofreadRunning] = useState(false);
   const [ignoredProofreadIds, setIgnoredProofreadIds] = useState<Set<string>>(() => new Set());
   const proofreadSeq = useRef(0);
+  const proofreadJobSeq = useRef(0);
   const [query, setQuery] = useState("");
   const [match, setMatch] = useState(0);
   const [base, setBase] = useState(620);
@@ -526,10 +528,10 @@ function Studio() {
     return () => { active = false; };
   }, [drawer, tab, historyPath, state?.checkpoints_seq, state?.stale_source, working]);
 
-  function runProofread(texPath: string, force = false) {
+  function runProofread(texPath: string) {
     const reqId = ++proofreadSeq.current;
     setProofreadLoading(true);
-    void scheduler.call<ProofreadResponse>(tool.proofread, { tex_path: texPath, force })
+    void scheduler.call<ProofreadResponse>(tool.proofread, { action: "status", tex_path: texPath })
       .then(data => {
         if (proofreadSeq.current === reqId) setProofread({ path: texPath, data });
       })
@@ -541,9 +543,82 @@ function Studio() {
       });
   }
 
+  function startBackgroundProofread(texPath: string, force = false) {
+    if (proofreadRunning || building) return;
+    const jobRunId = ++proofreadJobSeq.current;
+    setProofreadRunning(true);
+    void (async () => {
+      try {
+        const prep = await scheduler.call<ProofreadResponse>(tool.proofread, {
+          action: "prepare",
+          tex_path: texPath,
+          force,
+        });
+        if (proofreadJobSeq.current !== jobRunId) return;
+        if (prep.status === "already_cached" || !prep.bg_prompt) {
+          setProofread({ path: texPath, data: prep });
+          setFeedback({ text: "全文已轻检缓存，无需重复扫描" });
+          return;
+        }
+        const msgRes = await app.sendMessage({
+          role: "user",
+          content: [{ type: "text", text: prep.bg_prompt }],
+          _meta: { "com.google.antigravity/message": { target: "new", model: "flash_lite" } },
+        } as Parameters<App["sendMessage"]>[0]);
+        if (proofreadJobSeq.current !== jobRunId) return;
+        if ("isError" in msgRes && msgRes.isError) {
+          throw new Error("后台轻检子代理启动被宿主拒绝");
+        }
+        const rawMeta = (msgRes as unknown as Record<string, unknown>)?._meta as Record<string, unknown> | undefined;
+        const agyMeta = rawMeta?.["com.google.antigravity/message"] as Record<string, unknown> | undefined;
+        const convId = typeof agyMeta?.conversationId === "string" ? agyMeta.conversationId : "";
+        if (!convId) {
+          throw new Error("未获取到后台轻检会话 ID");
+        }
+        for (let attempt = 0; attempt < 35; attempt++) {
+          await new Promise<void>(resolve => window.setTimeout(resolve, 1500));
+          if (proofreadJobSeq.current !== jobRunId) return;
+          const res = await scheduler.call<ProofreadResponse>(tool.proofread, {
+            action: "collect",
+            tex_path: texPath,
+            conversation_id: convId,
+            ...(prep.job_id ? { job_id: prep.job_id } : {}),
+          }, "poll");
+          if (proofreadJobSeq.current !== jobRunId) return;
+          if (res.done) {
+            setProofread({ path: texPath, data: res });
+            const found = res.published_count ?? res.issues.length;
+            setFeedback({
+              text: found > 0
+                ? `轻检完成：发现 ${found} 处可秒修项`
+                : "轻检完成：未发现拼写语法硬伤",
+            });
+            return;
+          }
+        }
+        setFeedback({ text: "后台轻检仍在运行中，稍后可点击刷新图标查看结果", warning: true });
+      } catch (error) {
+        if (proofreadJobSeq.current === jobRunId) {
+          report(error, "后台轻检失败");
+        }
+      } finally {
+        if (proofreadJobSeq.current === jobRunId) {
+          setProofreadRunning(false);
+        }
+      }
+    })();
+  }
+
+  useEffect(() => {
+    return () => {
+      proofreadJobSeq.current++;
+      setProofreadRunning(false);
+    };
+  }, [doc?.tex_path]);
+
   useEffect(() => {
     if (!drawer || tab !== "diagnostics" || !doc?.tex_path || state?.build_in_progress) return;
-    runProofread(doc.tex_path, false);
+    runProofread(doc.tex_path);
   }, [drawer, tab, doc?.tex_path, doc?.build_id, state?.state_seq, state?.build_in_progress]);
 
   function settleViewport() {
@@ -1808,7 +1883,7 @@ function Studio() {
                             ? status === "resolving"
                               ? "w-auto min-w-36 p-1.5"
                               : isMathEdit
-                                ? "w-auto max-w-[min(28rem,calc(100vw-1.5rem))] p-2"
+                                ? "w-[min(28rem,calc(100vw-1.5rem))] p-2"
                                 : isCitationEdit
                                   ? "w-[min(23rem,calc(100vw-1.5rem))] p-2.5"
                                   : isCrossRefEdit
@@ -2148,18 +2223,11 @@ function Studio() {
                   </div>
                 ))}
 
-                {/* Native flash_lite Subagent Typo & Grammar Scanner */}
+                {/* Silent Background flash_lite Subagent Typo & Grammar Scanner */}
                 {doc && (() => {
                   const uncachedCount = proofreadData?.uncached_count ?? 0;
                   const cachedChunks = proofreadData?.cached_chunks ?? 0;
                   const needsIncremental = uncachedCount > 0 || cachedChunks === 0;
-                  const launchFlashLiteProofread = (forceFull = false) => {
-                    const scope = forceFull ? "全量" : "增量";
-                    const forceNote = forceFull ? "（传入 force=true）" : "";
-                    send(
-                      `请调用 invoke_subagent（Model 设为 "flash_lite"，TypeName 用 "latex-proofreader" 或 "self"）对当前文档 ${doc.tex_path} 执行${scope}拼写与语法轻检：调用 latex_get_proofread_chunks${forceNote} 读取未缓存段落，找出客观拼写/多词/语法硬伤后调用 latex_publish_proofread 写回诊断面板。`
-                    );
-                  };
                   return (
                     <div className="space-y-1.5 border-t border-border/70 pt-2.5">
                       <div className="flex items-center justify-between gap-1.5">
@@ -2171,7 +2239,11 @@ function Studio() {
                             </Badge>
                           </div>
                           <p className="text-[11px] text-muted-foreground">
-                            {proofreadLoading && !proofreadData
+                            {proofreadRunning ? (
+                              <span className="inline-flex items-center gap-1 text-primary">
+                                <RefreshCw className="size-3 animate-spin" />正在后台调用 flash_lite 轻检并解析…
+                              </span>
+                            ) : proofreadLoading && !proofreadData
                               ? "正在读取缓存与本地规则…"
                               : uncachedCount > 0
                                 ? `${uncachedCount} 段新增/未检文本`
@@ -2185,11 +2257,11 @@ function Studio() {
                             size="sm"
                             variant={needsIncremental ? "default" : "outline"}
                             className="h-6 px-2 text-[11px]"
-                            disabled={!capabilities.message || working || building}
-                            title={capabilities.message ? "委派 Antigravity 原生 flash_lite 子代理执行轻检" : "当前宿主不支持委派子代理"}
-                            onClick={() => launchFlashLiteProofread(!needsIncremental)}
+                            disabled={!capabilities.message || proofreadRunning || building}
+                            title={capabilities.message ? "在后台静默调用 flash_lite 子代理轻检并自动解析（不占用当前对话）" : "当前宿主不支持启动后台轻检"}
+                            onClick={() => startBackgroundProofread(doc.tex_path, !needsIncremental)}
                           >
-                            {needsIncremental ? "启动 flash_lite 轻检" : "全量重检"}
+                            {proofreadRunning ? "轻检中…" : needsIncremental ? "轻检拼写语法" : "全量重检"}
                           </Button>
                           <Tooltip>
                             <TooltipTrigger asChild>
@@ -2198,8 +2270,8 @@ function Studio() {
                                 variant="ghost"
                                 aria-label="刷新轻检缓存结果"
                                 className="size-6 text-muted-foreground hover:text-foreground"
-                                disabled={proofreadLoading || building}
-                                onClick={() => runProofread(doc.tex_path, false)}
+                                disabled={proofreadLoading || proofreadRunning || building}
+                                onClick={() => runProofread(doc.tex_path)}
                               >
                                 <RefreshCw className={cn("size-3.5", proofreadLoading && "animate-spin text-primary")} />
                               </Button>

@@ -1475,12 +1475,26 @@ class Studio:
             result,
         )
 
-    @tool("latex_studio_app_proofread", "拼写与语法轻检", "读取已缓存的子代理轻检结果与即时本地规则检查（< 15 ms）。", {
+    @tool("latex_studio_app_proofread", "拼写与语法轻检", "读取缓存与本地规则检查、准备后台静默轻检任务、或从后台对话日志解析结构化结果。", {
         "tex_path": STRING,
+        "action": choice("status", "prepare", "collect"),
         "force": prop("boolean", default=False),
+        "conversation_id": STRING,
+        "job_id": STRING,
     }, app=True)
-    def app_proofread(self, tex_path=None, force=False):
+    def app_proofread(self, tex_path=None, action="status", force=False, conversation_id=None, job_id=None):
         path = self.current_path(tex_path)
+        if action == "prepare":
+            result = self.proofreader.prepare_background_job(path, force=force)
+            return "已准备后台拼写轻检任务", result
+        if action == "collect":
+            if not conversation_id:
+                raise ValueError("collect 操作必须提供 conversation_id")
+            result = self.proofreader.collect_background_result(path, conversation_id, job_id=job_id)
+            if result.get("done"):
+                with self.lock:
+                    self.seq += 1
+            return ("后台轻检已完成" if result.get("done") else "后台轻检进行中"), result
         result = self.proofreader.read_status(path, force=force)
         return "拼写与语法检查状态", result
 

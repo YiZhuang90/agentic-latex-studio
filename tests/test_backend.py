@@ -1500,6 +1500,173 @@ class PDFTests(TemporaryCase):
         self.assertIn("supercritical transition", main.read_bytes().decode("utf-8"))
         self.assertNotIn("supercritical one transition", main.read_bytes().decode("utf-8"))
 
+    def test_background_proofread_prepare_and_collect_transcript_and_truncated_full(self):
+        from server.mcp_server import dispatch
+
+        workspace = self.directory / "bg_proof_ws"
+        workspace.mkdir()
+        main = workspace / "main_v2.tex"
+        content = (
+            "\\documentclass{article}\r\n"
+            "\\title{Helical Pipe Flow Study}\r\n"
+            "\\begin{document}\r\n"
+            "\\begin{abstract}\r\n"
+            "A supercritical one transition emerges with a 20% increase in drag.\r\n"
+            "\\end{abstract}\r\n"
+            "We measure the velocity profile along the curved duct.\r\n"
+            "\\end{document}\r\n"
+        )
+        main.write_bytes(content.encode("utf-8"))
+
+        fake_agy = self.directory / "fake_agy"
+        studio = Studio(self.directory / "bg_proof_data")
+        self.addCleanup(studio.close)
+        studio.proofreader._agy_dir = fake_agy
+        studio.select(main, "normal")
+
+        # 1. action="prepare" embeds numbered chunks + job_id in bg_prompt
+        res_prep = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_proofread",
+            "arguments": {"tex_path": str(main), "action": "prepare"},
+        })
+        self.assertFalse(res_prep.get("isError"), res_prep)
+        prep = res_prep["structuredContent"]
+        self.assertEqual(prep["status"], "prepared")
+        self.assertTrue(prep["job_id"])
+        self.assertGreater(prep["uncached_count"], 0)
+        self.assertIn("supercritical one transition", prep["bg_prompt"])
+        self.assertIn(prep["job_id"], prep["bg_prompt"])
+        self.assertIn("latex_studio_proofread", prep["bg_prompt"])
+
+        # 2. Reject invalid / path-traversal conversation_id
+        bad_id = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_proofread",
+            "arguments": {"tex_path": str(main), "action": "collect", "conversation_id": "../bad-uuid"},
+        })
+        self.assertTrue(bad_id.get("isError"))
+
+        # 3. Missing transcript -> status="running", done=False
+        conv_uuid = "11111111-2222-3333-4444-555555555555"
+        res_wait = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_proofread",
+            "arguments": {
+                "tex_path": str(main), "action": "collect",
+                "conversation_id": conv_uuid, "job_id": prep["job_id"],
+            },
+        })
+        self.assertFalse(res_wait.get("isError"), res_wait)
+        self.assertEqual(res_wait["structuredContent"]["status"], "running")
+        self.assertFalse(res_wait["structuredContent"]["done"])
+
+        # 4. Transcript with tool_calls (still delegating to subagent) -> still running!
+        logs_dir = fake_agy / "brain" / conv_uuid / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True)
+        compact = logs_dir / "transcript.jsonl"
+        step_delegating = {
+            "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "model": "gemini-4-neon",
+            "content": '{"latex_studio_proofread": true, "issues": []}',
+            "tool_calls": [{"name": "invoke_subagent", "args": {"Model": "flash_lite"}}],
+        }
+        compact.write_text(json.dumps(step_delegating) + "\n", encoding="utf-8")
+        res_still = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_proofread",
+            "arguments": {
+                "tex_path": str(main), "action": "collect",
+                "conversation_id": conv_uuid, "job_id": prep["job_id"],
+            },
+        })
+        self.assertEqual(res_still["structuredContent"]["status"], "running")
+        self.assertFalse(res_still["structuredContent"]["done"])
+
+        # 5. Final PLANNER_RESPONSE (DONE, no tool_calls, fenced JSON incl. raw \% escape) -> parsed & cached!
+        seq_before = studio.seq
+        reply_content = (
+            "- [c1] 'supercritical one transition' has stray leftover word 'one'; '20% increase' misses backslash.\n\n"
+            "```json\n"
+            f'{{"latex_studio_proofread": true, "job_id": "{prep["job_id"]}", "issues": ['
+            '{"chunk_id": "c1", "category": "duplication", "original": "supercritical one transition", '
+            '"replacement": "supercritical transition", "message": "多余数词 one"}, '
+            '{"chunk_id": "c1", "category": "latex_punct", "original": "20% increase", '
+            '"replacement": "20\\% increase", "message": "未转义百分号"}]}\n'
+            "```\n"
+        )
+        step_final = {
+            "step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "model": "gemini-3.5-flash-lite", "content": reply_content,
+        }
+        compact.write_text(
+            json.dumps(step_delegating) + "\n" + json.dumps(step_final) + "\n",
+            encoding="utf-8",
+        )
+        res_done = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_proofread",
+            "arguments": {
+                "tex_path": str(main), "action": "collect",
+                "conversation_id": conv_uuid, "job_id": prep["job_id"],
+            },
+        })
+        self.assertFalse(res_done.get("isError"), res_done)
+        self.assertGreater(studio.seq, seq_before)
+        done = res_done["structuredContent"]
+        self.assertEqual(done["status"], "ok")
+        self.assertTrue(done["done"])
+        self.assertEqual(done["uncached_count"], 0)
+        self.assertGreaterEqual(done["published_count"], 2)
+        dup_it = next(i for i in done["issues"] if i["original"] == "supercritical one transition")
+        pct_it = next(i for i in done["issues"] if i["original"] == "20% increase")
+        self.assertEqual(pct_it["replacement"], r"20\% increase")
+        s, e = dup_it["span"]
+        self.assertEqual(main.read_bytes().decode("utf-8")[s:e], "supercritical one transition")
+        self.assertEqual(dup_it["source_sha256"], hashlib.sha256(main.read_bytes()).hexdigest())
+
+        # 6. Subsequent action="prepare" (force=False) returns already_cached without bg_prompt
+        res_cached_prep = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_proofread",
+            "arguments": {"tex_path": str(main), "action": "prepare"},
+        })
+        self.assertEqual(res_cached_prep["structuredContent"]["status"], "already_cached")
+        self.assertNotIn("bg_prompt", res_cached_prep["structuredContent"])
+
+        # 7. Truncated transcript.jsonl falls back cleanly to transcript_full.jsonl!
+        res_force = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_proofread",
+            "arguments": {"tex_path": str(main), "action": "prepare", "force": True},
+        })
+        force_job = res_force["structuredContent"]["job_id"]
+        conv_uuid2 = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        logs_dir2 = fake_agy / "brain" / conv_uuid2 / ".system_generated" / "logs"
+        logs_dir2.mkdir(parents=True)
+        full_reply = (
+            "Analysis complete.\n"
+            f'{{"latex_studio_proofread": true, "job_id": "{force_job}", "issues": ['
+            '{"category": "duplication", "original": "supercritical one transition", '
+            '"replacement": "supercritical transition", "message": "多余词 one"}]}'
+        )
+        trunc_row = {
+            "step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "model": "flash_lite", "content": "Analysis complete.\n<truncated 500 bytes>",
+            "truncated_fields": ["content"],
+        }
+        full_row = {
+            "step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "model": "flash_lite", "content": full_reply,
+        }
+        (logs_dir2 / "transcript.jsonl").write_text(json.dumps(trunc_row) + "\n", encoding="utf-8")
+        (logs_dir2 / "transcript_full.jsonl").write_text(json.dumps(full_row) + "\n", encoding="utf-8")
+
+        res_trunc = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_proofread",
+            "arguments": {
+                "tex_path": str(main), "action": "collect",
+                "conversation_id": conv_uuid2, "job_id": force_job,
+            },
+        })
+        self.assertFalse(res_trunc.get("isError"), res_trunc)
+        self.assertTrue(res_trunc["structuredContent"]["done"])
+        self.assertEqual(res_trunc["structuredContent"]["published_count"], 1)
+        self.assertEqual(res_trunc["structuredContent"]["uncached_count"], 0)
+
     def test_fix_diagnostics_batch_descending_spans_preamble_and_agent_prompt(self):
         from server.mcp_server import dispatch
 

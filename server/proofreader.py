@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import re
 from threading import RLock
+import time
+import uuid
 
 from .synctex_engine import (
     _is_brace_balanced,
@@ -18,7 +20,11 @@ from .win_proc import retry_file_op
 
 _CACHE_VERSION = 2
 _MAX_CACHE_ENTRIES = 800
+_MAX_PENDING_BATCHES = 64
 _VALID_CATEGORIES = ("typo", "duplication", "grammar", "latex_punct")
+_UUID_RE = re.compile(r"^[0-9a-fA-F-]{36}$")
+_FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S | re.I)
+_BAD_JSON_ESCAPE_RE = re.compile(r'\\(?!["\\/bfnrtu])')
 
 _SKIP_ENVS = {
     "equation", "equation*", "align", "align*", "gather", "gather*",
@@ -417,10 +423,12 @@ def _dedup_issues(issues: list[dict]) -> list[dict]:
 
 
 class Proofreader:
-    def __init__(self, data_dir):
+    def __init__(self, data_dir, agy_dir=None):
         self.cache_path = Path(data_dir) / "proofread_cache.json"
+        self._agy_dir = Path(agy_dir) if agy_dir else None
         self._lock = RLock()
         self._last_served_hashes: dict[str, list[str]] = {}
+        self._pending_batches: dict[str, dict] = {}
 
     def _load_cache(self) -> dict:
         try:
@@ -641,6 +649,286 @@ class Proofreader:
             "scanned_chunks": 0,
             "issues": data["issues"],
         }
+
+    def prepare_background_job(
+        self,
+        tex_path,
+        active_files=None,
+        *,
+        force: bool = False,
+        max_bytes: int = 35_000,
+    ) -> dict:
+        data = self.get_uncached_chunks(
+            tex_path, active_files=active_files, force=force, max_bytes=max_bytes
+        )
+        if data["uncached_count"] == 0 and not force:
+            return {
+                "status": "already_cached",
+                "model_used": data["model_used"],
+                "uncached_count": 0,
+                "cached_chunks": data["cached_chunks"],
+                "scanned_chunks": 0,
+                "issues": data["issues"],
+            }
+
+        packed = data["uncached_chunks"]
+        job_id = uuid.uuid4().hex[:12]
+        with self._lock:
+            self._pending_batches[job_id] = {
+                "tex_path": data["tex_path"],
+                "hashes": [c["chunk_hash"] for c in packed],
+                "created_at": time.monotonic(),
+            }
+            if len(self._pending_batches) > _MAX_PENDING_BATCHES:
+                oldest = sorted(
+                    self._pending_batches.items(), key=lambda kv: kv[1]["created_at"]
+                )
+                for old_key, _ in oldest[: len(self._pending_batches) - _MAX_PENDING_BATCHES]:
+                    self._pending_batches.pop(old_key, None)
+
+        chunk_blocks = []
+        for chunk in packed:
+            fname = Path(chunk["file"]).name
+            chunk_blocks.append(
+                f"[{chunk['chunk_id']} | {fname}:L{chunk['start_line']}]\n{chunk['text']}"
+            )
+        chunks_body = "\n\n".join(chunk_blocks)
+
+        bg_prompt = (
+            "You are a strictly read-only academic LaTeX copy-editor performing a silent "
+            "background proofread for LaTeX Studio.\n"
+            "DO NOT edit any files, DO NOT call read_file or shell tools — ALL prose chunks "
+            "to inspect are embedded below.\n\n"
+            "### Execution Rules\n"
+            "1. Model routing: If your own running model is a heavy model (NOT `flash_lite`) "
+            "AND you have `invoke_subagent`, call "
+            "`invoke_subagent(TypeName=\"research\", Role=\"Flash-Lite Copy Editor\", "
+            "Model=\"flash_lite\", Prompt=...)` passing the exact embedded chunks and rules below, "
+            "then emit the final fenced JSON block in your final reply. "
+            "If you ARE already running on `flash_lite` (or have no `invoke_subagent`), "
+            "inspect all chunks directly in ONE turn with ZERO tool calls.\n"
+            "2. **Mandatory Step-by-Step Analysis First**: Before outputting JSON, write 1 concise "
+            "line per suspicious chunk checking word-by-word part-of-speech and grammar. "
+            "Specifically watch for:\n"
+            "   - `duplication`: stray/leftover editing words between adjective and noun "
+            "(e.g. `supercritical one transition` -> `supercritical transition`, `the rapid one growth` -> `the rapid growth`) "
+            "or adjacent duplicate words (`the the` -> `the`).\n"
+            "   - `typo`: unmistakable English spelling errors (`trubulence` -> `turbulence`).\n"
+            "   - `grammar`: clear objective grammar errors (`an pipe` -> `a pipe`, `results shows` -> `results show`, `are was` -> `was`).\n"
+            "   - `latex_punct`: broken LaTeX syntax such as unescaped `%` before prose (`20% increase` -> `20\\% increase`) or accidental `..`.\n"
+            "   - Strictly IGNORE British/American spelling differences (`behaviour`, `colour`, `centre`, `stabilize`), "
+            "stylistic preferences, math `$...$`, LaTeX macros (`\\cite*`, `\\ref`, `\\eqref`, `\\label`), and `\\note{...}` comments.\n"
+            "3. End your final reply with a SINGLE fenced `json` code block in this EXACT schema "
+            "(use `\"issues\": []` if no objective defects exist; keep `original` exact verbatim "
+            "from the chunk with 1-3 surrounding words and balanced `{}` braces; `message` in Simplified Chinese <= 36 chars):\n"
+            "```json\n"
+            f'{{"latex_studio_proofread": true, "job_id": "{job_id}", "issues": '
+            '[{"chunk_id": "c1", "category": "duplication", "original": "supercritical one transition", '
+            '"replacement": "supercritical transition", "message": "多余数词 one"}]}\n'
+            "```\n\n"
+            f"### Manuscript Chunks ({len(packed)} of {data['uncached_count']} uncached)\n\n"
+            f"{chunks_body}\n"
+        )
+
+        return {
+            "status": "prepared",
+            "job_id": job_id,
+            "model_used": "flash_lite",
+            "uncached_count": data["uncached_count"],
+            "cached_chunks": data["cached_chunks"],
+            "scanned_chunks": len(packed),
+            "bg_prompt": bg_prompt,
+            "issues": data["issues"],
+        }
+
+    def collect_background_result(
+        self,
+        tex_path,
+        conversation_id: str,
+        job_id: str | None = None,
+        *,
+        active_files=None,
+        agy_dir=None,
+    ) -> dict:
+        if not isinstance(conversation_id, str) or not _UUID_RE.match(conversation_id) or ".." in conversation_id:
+            raise ValueError("Invalid conversation_id (expected 36-char UUID)")
+
+        base_agy = Path(agy_dir) if agy_dir else (self._agy_dir or (Path.home() / ".gemini" / "antigravity"))
+        logs_dir = base_agy / "brain" / conversation_id / ".system_generated" / "logs"
+        compact_path = logs_dir / "transcript.jsonl"
+        full_path = logs_dir / "transcript_full.jsonl"
+
+        payload, detected_model = _read_transcript_proofread_payload(
+            compact_path, full_path, expected_job_id=job_id
+        )
+        if payload is None:
+            st = self.read_status(tex_path, active_files=active_files)
+            return {
+                "status": "running",
+                "done": False,
+                "model_used": st["model_used"],
+                "uncached_count": st["uncached_count"],
+                "cached_chunks": st["cached_chunks"],
+                "scanned_chunks": 0,
+                "issues": st["issues"],
+            }
+
+        effective_job_id = job_id or (
+            payload.get("job_id") if isinstance(payload.get("job_id"), str) else None
+        )
+        batch = None
+        if effective_job_id:
+            with self._lock:
+                batch = self._pending_batches.pop(effective_job_id, None)
+        batch_hashes = batch["hashes"] if batch else None
+
+        res = self.publish_subagent_issues(
+            tex_path,
+            checked_chunk_hashes=batch_hashes,
+            raw_issues=payload.get("issues") or [],
+            active_files=active_files,
+            model_used=detected_model or "flash_lite",
+            mark_all_checked=(batch_hashes is None),
+        )
+        return {
+            "status": "ok",
+            "done": True,
+            "job_id": effective_job_id or "",
+            "model_used": res["model_used"],
+            "published_count": res["published_count"],
+            "checked_count": res["checked_count"],
+            "uncached_count": res["uncached_count"],
+            "cached_chunks": res["cached_chunks"],
+            "scanned_chunks": res["checked_count"],
+            "issues": res["issues"],
+        }
+
+
+def _try_parse_json_object(raw: str) -> dict | None:
+    for candidate in (raw, _BAD_JSON_ESCAPE_RE.sub(r"\\\\", raw)):
+        try:
+            obj = json.loads(candidate)
+        except ValueError:
+            continue
+        if (
+            isinstance(obj, dict)
+            and obj.get("latex_studio_proofread") is True
+            and isinstance(obj.get("issues"), list)
+        ):
+            return obj
+    return None
+
+
+def _extract_proofread_payload(text: str, expected_job_id: str | None = None) -> dict | None:
+    if not isinstance(text, str) or "latex_studio_proofread" not in text:
+        return None
+    candidates = []
+    # 1. Prefer fenced ```json ... ``` blocks (scan last-to-first)
+    for m in reversed(list(_FENCED_JSON_RE.finditer(text))):
+        parsed = _try_parse_json_object(m.group(1))
+        if parsed is not None:
+            candidates.append(parsed)
+
+    # 2. Fallback: balanced {...} objects containing "latex_studio_proofread"
+    if not candidates:
+        search_end = len(text)
+        while True:
+            marker = text.rfind("latex_studio_proofread", 0, search_end)
+            if marker < 0:
+                break
+            search_end = marker
+            brace_pos = text.rfind("{", 0, marker)
+            while brace_pos >= 0:
+                end_pos = _scan_balanced_group(text, brace_pos, "{", "}")
+                if end_pos > marker:
+                    parsed = _try_parse_json_object(text[brace_pos:end_pos])
+                    if parsed is not None:
+                        candidates.append(parsed)
+                        break
+                brace_pos = text.rfind("{", 0, brace_pos)
+
+    if not candidates:
+        return None
+    if expected_job_id:
+        for cand in candidates:
+            if cand.get("job_id") == expected_job_id:
+                return cand
+    return candidates[0]
+
+
+def _read_full_transcript_content(full_path: Path, line_idx: int, step_index) -> str | None:
+    if not full_path.is_file():
+        return None
+    try:
+        lines = full_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    if 0 <= line_idx < len(lines):
+        try:
+            row = json.loads(lines[line_idx])
+            if isinstance(row, dict) and (step_index is None or row.get("step_index") == step_index):
+                val = row.get("content")
+                if isinstance(val, str):
+                    return val
+        except ValueError:
+            pass
+    if step_index is not None:
+        for raw_line in reversed(lines):
+            if not raw_line.strip():
+                continue
+            try:
+                row = json.loads(raw_line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("step_index") == step_index:
+                val = row.get("content")
+                if isinstance(val, str):
+                    return val
+    return None
+
+
+def _read_transcript_proofread_payload(
+    compact_path: Path,
+    full_path: Path,
+    *,
+    expected_job_id: str | None = None,
+) -> tuple[dict | None, str]:
+    if not compact_path.is_file():
+        return None, ""
+    try:
+        raw_lines = compact_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None, ""
+
+    found_payload = None
+    found_model = ""
+    for line_idx, raw_line in enumerate(raw_lines):
+        if not raw_line.strip():
+            continue
+        try:
+            row = json.loads(raw_line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        if row.get("type") != "PLANNER_RESPONSE" or row.get("status") != "DONE":
+            continue
+        if row.get("tool_calls"):
+            continue
+        content = row.get("content") or ""
+        truncated = row.get("truncated_fields") or ()
+        if (isinstance(truncated, list) and "content" in truncated) or (
+            "latex_studio_proofread" not in content and full_path.is_file() and "<truncated " in content
+        ):
+            full_content = _read_full_transcript_content(full_path, line_idx, row.get("step_index"))
+            if full_content is not None:
+                content = full_content
+        payload = _extract_proofread_payload(content, expected_job_id=expected_job_id)
+        if payload is not None:
+            found_payload = payload
+            model_name = row.get("model")
+            found_model = model_name if isinstance(model_name, str) and model_name.strip() else "flash_lite"
+    return found_payload, found_model
 
 
 def format_chunks_for_model(data: dict) -> str:
