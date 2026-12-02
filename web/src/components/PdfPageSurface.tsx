@@ -26,6 +26,9 @@ interface Props {
   words: Word[];
   boxMode: boolean;
   interactive: boolean;
+  inWindow: boolean;
+  isCurrent: boolean;
+  pageDistance: number;
   matches: Rect[];
   annotations: Rect[];
   pulse?: { rects: Rect[]; key: number };
@@ -90,6 +93,9 @@ export function PdfPageSurface({
   words,
   boxMode,
   interactive,
+  inWindow,
+  isCurrent,
+  pageDistance,
   matches,
   annotations,
   pulse,
@@ -104,7 +110,6 @@ export function PdfPageSurface({
   const [box, setBox] = useState<Rect | null>(null);
   const [liveRibbons, setLiveRibbons] = useState<SelectionRibbon[]>([]);
   const [overText, setOverText] = useState(false);
-  const [near, setNear] = useState(false);
   const [visible, setVisible] = useState(false);
   const [bitmap, setBitmap] = useState<{ image: HTMLImageElement; key: string }>();
   const image = bitmap?.image;
@@ -112,39 +117,53 @@ export function PdfPageSurface({
   const [failed, setFailed] = useState(false);
   const width = baseWidth * zoom;
   const dpr = window.devicePixelRatio || 1;
+  const shouldRender = inWindow && baseWidth > 48;
 
   useEffect(() => {
+    if (!shouldRender) {
+      setVisible(false);
+      return;
+    }
     const node = surface.current;
     const frame = viewport.current;
     if (!node || !frame) return;
     const bounds = node.getBoundingClientRect();
     const root = frame.getBoundingClientRect();
     const horizontal = bounds.right > root.left && bounds.left < root.right;
-    setNear(horizontal && bounds.bottom > root.top - 600 && bounds.top < root.bottom + 600);
     setVisible(horizontal && bounds.bottom > root.top && bounds.top < root.bottom);
-    const observer = new IntersectionObserver(([entry]) => setNear(entry.isIntersecting),
-      { root: frame, rootMargin: "600px 0px" });
     const visibleObserver = new IntersectionObserver(([entry]) => setVisible(entry.isIntersecting),
       { root: frame });
-    observer.observe(node);
     visibleObserver.observe(node);
-    return () => { observer.disconnect(); visibleObserver.disconnect(); };
-  }, [viewport]);
+    return () => { visibleObserver.disconnect(); };
+  }, [viewport, shouldRender]);
 
   useEffect(() => {
-    if (!near) { setBitmap(undefined); return; }
+    if (!shouldRender) {
+      setBitmap(undefined);
+      setTile(undefined);
+      setFailed(false);
+      return;
+    }
     const requested = Math.max(1, Math.min(6000, Math.round(baseWidth * dpr * zoom)));
     const key = `${fingerprint}:${rasterBucket(requested)}`;
     if (bitmap?.key === key) return;
     let live = true;
-    scheduler.bitmap(build, epoch, page, fingerprint, requested).then(next => {
-      if (live) { setBitmap({ image: next, key }); setFailed(false); }
-    }).catch(error => { if (live && !(error instanceof StaleView)) setFailed(true); });
-    return () => { live = false; };
-  }, [build, epoch, page, fingerprint, near, baseWidth, dpr, zoom, scheduler, bitmap?.key]);
+    const delayMs = isCurrent ? 0 : pageDistance === 1 ? 25 : 60;
+    const fetchRaster = () => {
+      scheduler.bitmap(build, epoch, page, fingerprint, requested).then(next => {
+        if (live) { setBitmap({ image: next, key }); setFailed(false); }
+      }).catch(error => { if (live && !(error instanceof StaleView)) setFailed(true); });
+    };
+    if (delayMs === 0) {
+      fetchRaster();
+      return () => { live = false; };
+    }
+    const timer = window.setTimeout(fetchRaster, delayMs);
+    return () => { live = false; window.clearTimeout(timer); };
+  }, [build, epoch, page, fingerprint, shouldRender, isCurrent, pageDistance, baseWidth, dpr, zoom, scheduler, bitmap?.key]);
 
   useEffect(() => {
-    if (!visible || zoom < 2.2) { setTile(undefined); return; }
+    if (!shouldRender || !visible || zoom < 2.2) { setTile(undefined); return; }
     let live = true;
     const timer = window.setTimeout(() => {
       const bounds = surface.current?.getBoundingClientRect();
@@ -164,17 +183,17 @@ export function PdfPageSurface({
       }).catch(() => { /* The full raster stays visible if a tile is superseded or unavailable. */ });
     }, 70);
     return () => { live = false; window.clearTimeout(timer); };
-  }, [visible, zoom, epoch, build, size, page, viewport, fingerprint, baseWidth, dpr, scheduler]);
+  }, [shouldRender, visible, zoom, epoch, build, size, page, viewport, fingerprint, baseWidth, dpr, scheduler]);
 
   useEffect(() => () => {
     if (textDrag.current?.raf) cancelAnimationFrame(textDrag.current.raf);
   }, []);
 
-  const activeTile = tile?.build === build && tile.zoom === zoom ? tile : undefined;
-  useLayoutEffect(() => { paint(canvas.current, image); }, [near, image]);
+  const activeTile = shouldRender && tile?.build === build && tile.zoom === zoom ? tile : undefined;
+  useLayoutEffect(() => { paint(canvas.current, image); }, [shouldRender, image]);
   useLayoutEffect(() => { paint(tileCanvas.current, activeTile?.image); }, [activeTile]);
 
-  const lines = useMemo(() => (near ? buildPageLines(words, size[0]) : []), [near, words, size[0]]);
+  const lines = useMemo(() => (shouldRender ? buildPageLines(words, size[0]) : []), [shouldRender, words, size[0]]);
   const linesRef = useRef(lines);
   useLayoutEffect(() => { linesRef.current = lines; }, [lines]);
 
@@ -355,10 +374,10 @@ export function PdfPageSurface({
       onPointerLeave={() => { if (!textDrag.current && overText) setOverText(false); }}
       onLostPointerCapture={() => { drag.current = null; setBox(null); cancelTextDrag(); }}
     >
-      {near && <canvas ref={canvas} className="pointer-events-none absolute inset-0 size-full" aria-hidden />}
+      {shouldRender && <canvas ref={canvas} className="pointer-events-none absolute inset-0 size-full" aria-hidden />}
       {activeTile && <canvas ref={tileCanvas} className="pointer-events-none absolute" style={position(activeTile.clip, size)} aria-hidden />}
       {!image && <div className="pointer-events-none absolute inset-0 grid place-items-center text-muted-foreground">
-        {failed ? "页面加载失败" : near ? "正在加载页面…" : `第 ${page} 页`}
+        {failed ? "页面加载失败" : shouldRender ? "正在加载页面…" : `第 ${page} 页`}
       </div>}
       {matches.map((rect, i) => <div key={i} className="pointer-events-none absolute bg-primary/25" style={position(rect, size)} />)}
       {annotations.map((rect, i) => <div key={i} className="pointer-events-none absolute border-b-2 border-primary/60" style={position(rect, size)} />)}

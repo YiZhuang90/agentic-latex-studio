@@ -47,11 +47,26 @@ export interface Focus {
   rects_bp: Rect[];
   note: string;
 }
+export interface CiteOption {
+  key: string;
+  label: string;
+  title?: string;
+}
 export interface Anchor {
   editable?: boolean;
+  direct_editable?: boolean;
+  direct_edit_reason?: string;
   edit_span?: [number, number];
   phrase_span?: [number, number];
   phrase_tex?: string;
+  is_math?: boolean;
+  math_delim?: [string, string];
+  math_inner?: string;
+  math_macros?: Record<string, string>;
+  is_citation?: boolean;
+  cite_cmd?: string;
+  cite_keys?: string[];
+  available_cites?: CiteOption[];
   file: string;
   file_uri: string;
   line_start: number;

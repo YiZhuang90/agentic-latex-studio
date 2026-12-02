@@ -743,6 +743,203 @@ class PDFTests(TemporaryCase):
         self.assertEqual(versions[0]["label"], "直接修改源码")
         self.assertEqual(versions[0]["kind"], "manual")
 
+    def test_direct_edit_surgical_resolution_all_jfm_cases(self):
+        workspace = self.directory / "jfm_paper"
+        workspace.mkdir()
+        tex_path = workspace / "main_v2.tex"
+        tex_source = (
+            "% JFM fixture modeled on main_v2.tex\n"
+            "\\documentclass[lineno]{jfm}\n"
+            "\\usepackage{natbib}\n"
+            "\\newcommand{\\note}[1]{{\\color{red}[#1]}}\n"
+            "\\newcommand{\\Rec}{\\mbox{\\textit{Re}}_{\\mathrm{c}}}\n"
+            "\\newcommand{\\De}{\\mbox{\\textit{De}}}\n"
+            "\\newcommand{\\taud}{\\tau_{\\mathrm{d}}}\n"
+            "\n"
+            "\\title{Sensitivity of the pipe flow transition to weak curvature}\n"
+            "\n"
+            "\\author{Yi Zhuang\\aff{1},\n"
+            "  Vasudevan Mukund\\aff{1}\n"
+            "  \\and Bj\\\"orn Hof\\aff{1}\\corresp{\\email{bhof@ista.ac.at}}}\n"
+            "\n"
+            "\\affiliation{\\aff{1}Institute of Science and Technology Austria}\n"
+            "\n"
+            "% Padding lines so \\maketitle is >= 9 lines below \\title\n"
+            "% padding 2\n"
+            "% padding 3\n"
+            "\\begin{document}\n"
+            "\\maketitle\n"
+            "\n"
+            "\\begin{abstract}\n"
+            "Curvature delays transition. Here we measure puff decay and splitting lifetimes for six curvatures from $10^{-4}$, where the bend is hardly perceptible, to $2.5\\times10^{-3}$. Puffs persist at all curvatures, and lifetimes remain super-exponential.\n"
+            "\\end{abstract}\n"
+            "\n"
+            "\\begin{keywords}\n"
+            "transition to turbulence, pipe flow, intermittency\n"
+            "\\end{keywords}\n"
+            "\n"
+            "\\section{Introduction}\\label{sec:intro}\n"
+            "\n"
+            "The transition from laminar to turbulent flow in a straight pipe is the classic example of a subcritical transition governed by stochastic processes \\citep{avila2011}. Both processes are memoryless, and their characteristic times depend super-exponentially on the Reynolds number $\\Rey$, the decay time increasing and the splitting time decreasing \\citep{hof2008repeller,avila2011}. Sustained turbulence sets in at $\\Rey \\approx 2040$ and $\\delta = d/D \\gtrsim 0.028$. \\citet{hof2023directed} suggested curved pipes as a geometry.\n"
+            "\n"
+            "\\subsection{Facility}\\label{sec:facility}\n"
+            "\n"
+            "All measurements were made in a 7\\,m tube.\n"
+            "\\end{document}\n"
+        )
+        tex_path.write_text(tex_source, encoding="utf-8")
+        (workspace / "ref.bib").write_text(
+            "@article{avila2011,\n"
+            "  author = {Avila, K. and Moxey, D. and de Lozar, A. and Hof, B.},\n"
+            "  title = {The Onset of Turbulence in Pipe Flow},\n"
+            "  year = {2011}\n"
+            "}\n"
+            "@article{hof2008repeller,\n"
+            "  author = {Hof, Bj{\\\"o}rn and de Lozar, Alberto and Westerweel, Jerry},\n"
+            "  title = {Repeller or attractor?},\n"
+            "  year = {2008}\n"
+            "}\n"
+            "@article{hof2023directed,\n"
+            "  author = {Hof, Bj{\\\"o}rn},\n"
+            "  title = {Directed percolation and the transition to turbulence},\n"
+            "  year = {2023}\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        lines_list = tex_source.splitlines()
+        line_maketitle = next(i + 1 for i, ln in enumerate(lines_list) if ln == r"\maketitle")
+        line_title = next(i + 1 for i, ln in enumerate(lines_list) if ln.startswith(r"\title{"))
+        line_abstract_begin = next(i + 1 for i, ln in enumerate(lines_list) if ln == r"\begin{abstract}")
+        line_abstract_body = line_abstract_begin + 1
+        line_kw_begin = next(i + 1 for i, ln in enumerate(lines_list) if ln == r"\begin{keywords}")
+        line_kw_body = line_kw_begin + 1
+        line_intro_sec = next(i + 1 for i, ln in enumerate(lines_list) if ln.startswith(r"\section{Introduction}"))
+        line_intro_body = line_intro_sec + 2
+        line_fac_sub = next(i + 1 for i, ln in enumerate(lines_list) if ln.startswith(r"\subsection{Facility}"))
+        self.assertGreater(abs(line_title - line_maketitle), 8)
+
+        def sp(pt):
+            return round(pt * 65536 * 72.27 / 72)
+
+        sync_path = workspace / "studio.synctex.gz"
+        sync_rows = [
+            "SyncTeX Version:1",
+            "Input:1:./main_v2.tex",
+            "Magnification:1000", "Unit:1",
+            "X Offset:0", "Y Offset:0",
+            "Content:", "{1",
+            f"(1,{line_maketitle}:{sp(50)},{sp(80)}:{sp(400)},{sp(26)},{sp(4)}",
+            f"x1,{line_maketitle}:{sp(80)},{sp(75)}", ")",
+            f"(1,{line_maketitle}:{sp(50)},{sp(120)}:{sp(300)},{sp(12)},{sp(2)}",
+            f"x1,{line_maketitle}:{sp(80)},{sp(115)}", ")",
+            f"(1,{line_abstract_begin}:{sp(50)},{sp(160)}:{sp(80)},{sp(12)},{sp(2)}",
+            f"x1,{line_abstract_begin}:{sp(60)},{sp(155)}", ")",
+            f"(1,{line_abstract_body}:{sp(50)},{sp(210)}:{sp(400)},{sp(30)},{sp(4)}",
+            f"x1,{line_abstract_body}:{sp(80)},{sp(195)}", ")",
+            f"(1,{line_kw_begin}:{sp(50)},{sp(260)}:{sp(60)},{sp(12)},{sp(2)}",
+            f"x1,{line_kw_begin}:{sp(60)},{sp(255)}", ")",
+            f"(1,{line_kw_body}:{sp(120)},{sp(260)}:{sp(230)},{sp(12)},{sp(2)}",
+            f"x1,{line_kw_body}:{sp(150)},{sp(255)}", ")",
+            f"(1,{line_intro_sec}:{sp(50)},{sp(320)}:{sp(200)},{sp(14)},{sp(2)}",
+            f"x1,{line_intro_sec}:{sp(70)},{sp(315)}", ")",
+            f"(1,{line_intro_body}:{sp(50)},{sp(420)}:{sp(400)},{sp(60)},{sp(4)}",
+            f"x1,{line_intro_body}:{sp(80)},{sp(400)}", ")",
+            f"(1,{line_fac_sub}:{sp(50)},{sp(520)}:{sp(200)},{sp(12)},{sp(2)}",
+            f"x1,{line_fac_sub}:{sp(70)},{sp(515)}", ")",
+            "}1",
+        ]
+        with gzip.open(sync_path, "wt", encoding="utf-8") as stream:
+            stream.write("\n".join(sync_rows))
+
+        index = SyncIndex(tex_path, sync_path, source_root=workspace)
+
+        # Case A: 2-line Title with rect[3] > 22 and \maketitle > 8 lines away
+        title_res = index.inverse(1, 80, 75, [50, 54, 400, 30], "Sensitivity of the pipe flow transition to weak\ncurvature")
+        self.assertEqual(title_res["phrase_tex"], "Sensitivity of the pipe flow transition to weak curvature")
+        self.assertTrue(title_res["direct_editable"])
+        self.assertEqual(title_res["direct_edit_reason"], "")
+        self.assertFalse(title_res["is_math"])
+        self.assertFalse(title_res["is_citation"])
+
+        # Case B: Multi-line \author with \aff{1} and TeX umlaut Bj\"orn Hof
+        author_res = index.inverse(1, 80, 115, [50, 108, 100, 12], "Yi Zhuang")
+        self.assertEqual(author_res["phrase_tex"], "Yi Zhuang")
+        self.assertTrue(author_res["direct_editable"])
+        author_aff_res = index.inverse(1, 80, 115, [50, 108, 100, 12], "Yi Zhuang1")
+        self.assertEqual(author_aff_res["phrase_tex"], "Yi Zhuang")
+        umlaut_res = index.inverse(1, 80, 115, [50, 108, 100, 12], "Björn Hof")
+        self.assertEqual(umlaut_res["phrase_tex"], r'Bj\"orn Hof')
+        self.assertTrue(umlaut_res["direct_editable"])
+
+        # Case C: Formula $2.5\times10^{-3}$ beats $10^{-4}$ in same sentence + exposes math metadata & macros
+        for formula_query in ("2.5 × 10−3", "2.5 × 10⁻³", "2.5×10-3"):
+            with self.subTest(formula_query=formula_query):
+                f_res = index.inverse(1, 80, 195, [50, 185, 60, 12], formula_query)
+                self.assertEqual(f_res["phrase_tex"], r"$2.5\times10^{-3}$")
+                self.assertTrue(f_res["direct_editable"])
+                self.assertTrue(f_res["is_math"])
+                self.assertEqual(f_res["math_delim"], ["$", "$"])
+                self.assertEqual(f_res["math_inner"], r"2.5\times10^{-3}")
+                self.assertIn(r"\Rey", f_res["math_macros"])
+                self.assertIn(r"\Rec", f_res["math_macros"])
+                self.assertIn(r"\taud", f_res["math_macros"])
+                self.assertNotIn(r"\note", f_res["math_macros"])
+
+        # Macro-bearing math matching: \Rey \approx 2040 and \delta = d/D \gtrsim 0.028
+        re_res = index.inverse(1, 80, 400, [50, 390, 60, 12], "Re ≈ 2040")
+        self.assertEqual(re_res["phrase_tex"], r"$\Rey \approx 2040$")
+        self.assertTrue(re_res["is_math"])
+        delta_res = index.inverse(1, 80, 400, [50, 390, 90, 12], "δ = d/D ≳ 0.028")
+        self.assertEqual(delta_res["phrase_tex"], r"$\delta = d/D \gtrsim 0.028$")
+        self.assertTrue(delta_res["is_math"])
+
+        # Case D: Class-generated boilerplate label vs editable keywords content
+        kw_label = index.inverse(1, 60, 255, [50, 248, 60, 12], "Key words:")
+        self.assertFalse(kw_label["direct_editable"])
+        self.assertIn("模板自动生成", kw_label["direct_edit_reason"])
+        abs_label = index.inverse(1, 60, 155, [50, 148, 60, 12], "Abstract")
+        self.assertFalse(abs_label["direct_editable"])
+        kw_body = index.inverse(1, 150, 255, [120, 248, 200, 12], "transition to turbulence, pipe flow")
+        self.assertEqual(kw_body["phrase_tex"], "transition to turbulence, pipe flow")
+        self.assertTrue(kw_body["direct_editable"])
+
+        # Case E: Citations (Avila et al. 2011) and Hof (2023) narrow to exact \cite* command
+        cite_p = index.inverse(1, 80, 400, [50, 390, 90, 12], "(Avila et al. 2011)")
+        self.assertEqual(cite_p["phrase_tex"], r"\citep{avila2011}")
+        self.assertTrue(cite_p["direct_editable"])
+        self.assertTrue(cite_p["is_citation"])
+        self.assertEqual(cite_p["cite_cmd"], "citep")
+        self.assertEqual(cite_p["cite_keys"], ["avila2011"])
+        self.assertEqual(cite_p["available_cites"][0]["key"], "avila2011")
+        self.assertEqual(cite_p["available_cites"][0]["label"], "Avila et al. (2011)")
+
+        cite_t = index.inverse(1, 80, 400, [50, 390, 90, 12], "Hof (2023)")
+        self.assertEqual(cite_t["phrase_tex"], r"\citet{hof2023directed}")
+        self.assertTrue(cite_t["is_citation"])
+        self.assertEqual(cite_t["cite_cmd"], "citet")
+        self.assertEqual(cite_t["cite_keys"], ["hof2023directed"])
+
+        # Case F: Multi-line wrapped body selection with rect[3] = 28 & PDF line-break hyphenation
+        wrap_res = index.inverse(
+            1, 80, 400, [50, 390, 300, 28],
+            "characteristic times depend super-\nexponentially on the Reynolds number",
+        )
+        self.assertEqual(wrap_res["phrase_tex"], "characteristic times depend super-exponentially on the Reynolds number")
+        self.assertTrue(wrap_res["direct_editable"])
+        hyph_res = index.inverse(
+            1, 80, 400, [50, 390, 300, 28],
+            "transition from laminar to turbu-\nlent flow in a straight pipe",
+        )
+        self.assertEqual(hyph_res["phrase_tex"], "transition from laminar to turbulent flow in a straight pipe")
+
+        # Case G: Section & Subsection headings strip PDF numbers and preserve \section{...}\label{...}
+        sec_res = index.inverse(1, 70, 315, [50, 306, 120, 14], "1. Introduction")
+        self.assertEqual(sec_res["phrase_tex"], "Introduction")
+        self.assertTrue(sec_res["direct_editable"])
+        sub_res = index.inverse(1, 70, 515, [50, 508, 120, 12], "2.1. Facility")
+        self.assertEqual(sub_res["phrase_tex"], "Facility")
+        self.assertTrue(sub_res["direct_editable"])
+
     def test_structural_fingerprints_and_real_workers(self):
         first, second = self.directory / "first.pdf", self.directory / "second.pdf"
         make_pdf(first)

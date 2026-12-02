@@ -1,5 +1,5 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
-import { AlertCircle, Atom, BookOpen, CheckCircle2, ChevronLeft, ChevronRight, FolderOpen, FolderPlus, Info, Maximize, Minus, PanelRight, Plus, RefreshCw, Search, Sparkles, X } from "lucide-react";
+import { AlertCircle, Atom, BookOpen, CheckCircle2, ChevronLeft, ChevronRight, FolderOpen, FolderPlus, Info, Maximize, MessageSquarePlus, Minus, PanelRight, PencilLine, Plus, RefreshCw, Scan, Search, Sparkles, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { z } from "zod/v4";
@@ -19,6 +19,7 @@ import { Tabs, TabsList, TabsTrigger } from "./components/ui/tabs";
 import { Textarea } from "./components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./components/ui/tooltip";
 import type { AgyProjectItem, Anchor, Annotation, CheckpointEntry, CheckpointListResponse, Focus, ProjectListResponse, Projection, Rect, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, Word } from "./lib/contracts";
+import { CitationEditor, VisualMathEditor } from "./lib/mathEdit";
 import { Scheduler } from "./lib/scheduler";
 import { anchorMarkdown, filename, formatOutline, projectLabel, searchPage } from "./lib/selection";
 import { cn } from "./lib/utils";
@@ -995,7 +996,8 @@ function Studio() {
     const anchor = current.anchor;
     const targetSpan = anchor?.phrase_span ?? anchor?.edit_span;
     const originSnippet = anchor?.phrase_tex ?? anchor?.tex_snippet;
-    if (!anchor?.editable || !targetSpan || originSnippet === undefined || replacement === originSnippet) {
+    const directEditable = anchor?.direct_editable ?? anchor?.editable;
+    if (!anchor || !directEditable || !targetSpan || originSnippet === undefined || replacement === originSnippet) {
       lookupSeq.current++;
       setGrounded(undefined);
       return;
@@ -1138,21 +1140,61 @@ function Studio() {
     <div className="flex h-full min-h-0 flex-col">
       <header className="shrink-0 border-b border-border bg-card px-3 py-1.5">
         <div className="flex flex-wrap items-center gap-1.5">
-          <Select disabled={unavailable || building} value={doc?.tex_path ?? ""} onValueChange={value => {
-            if (value === manualOption) { setPathInput(doc?.tex_path ?? ""); setFeedback(undefined); setDialog("path"); }
-            else if (value === "__open_project__") showOpenProject();
-            else if (value === "__create_project__") showCreateProject();
-            else compile({ tex_path: value, doc_mode: "normal" });
-          }}>
-            <SelectTrigger aria-label="选择 LaTeX 文件" className="w-44 flex-1 sm:w-52 sm:flex-none"><SelectValue placeholder="选择项目 .tex 文件" /></SelectTrigger>
-            <SelectContent>
-              {[...new Set([...files, ...(doc ? [doc.tex_path] : [])])].map(file =>
-                <SelectItem key={file} value={file}><span title={file}>{projectLabel(file)}</span></SelectItem>)}
-              <SelectItem value="__open_project__">打开其他项目…</SelectItem>
-              <SelectItem value="__create_project__">新建论文项目…</SelectItem>
-              <SelectItem value={manualOption}>手动输入 .tex 路径…</SelectItem>
-            </SelectContent>
-          </Select>
+          {/* Zone 1: Document & Build */}
+          <div className="flex min-w-0 flex-1 items-center gap-1 sm:flex-none">
+            <Select disabled={unavailable || building} value={doc?.tex_path ?? ""} onValueChange={value => {
+              if (value === manualOption) { setPathInput(doc?.tex_path ?? ""); setFeedback(undefined); setDialog("path"); }
+              else if (value === "__open_project__") showOpenProject();
+              else if (value === "__create_project__") showCreateProject();
+              else compile({ tex_path: value, doc_mode: "normal" });
+            }}>
+              <SelectTrigger aria-label="选择 LaTeX 文件" className="w-40 min-w-0 flex-1 sm:w-48 sm:flex-none"><SelectValue placeholder="选择项目 .tex 文件" /></SelectTrigger>
+              <SelectContent>
+                {[...new Set([...files, ...(doc ? [doc.tex_path] : [])])].map(file =>
+                  <SelectItem key={file} value={file}><span title={file}>{projectLabel(file)}</span></SelectItem>)}
+                <SelectItem value="__open_project__">打开其他项目…</SelectItem>
+                <SelectItem value="__create_project__">新建论文项目…</SelectItem>
+                <SelectItem value={manualOption}>手动输入 .tex 路径…</SelectItem>
+              </SelectContent>
+            </Select>
+            <Popover open={compileMenuOpen} onOpenChange={setCompileMenuOpen}>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <PopoverTrigger asChild>
+                    <Button
+                      variant="outline"
+                      size="icon"
+                      className={cn(
+                        "size-8 shrink-0 border-border/80 bg-muted/40 text-muted-foreground hover:text-foreground",
+                        (building || compileMenuOpen) && "border-primary/50 bg-primary/15 text-primary"
+                      )}
+                      disabled={!doc || unavailable || building}
+                      aria-label={building ? "正在编译…" : "编译选项（保存源码自动增量编译）"}
+                    >
+                      <RefreshCw className={cn("size-3.5", building && "animate-spin text-primary")} />
+                    </Button>
+                  </PopoverTrigger>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">{building ? "正在后台编译…" : "编译选项（保存源码自动编译）"}</TooltipContent>
+              </Tooltip>
+              <PopoverContent align="start" className="w-56 space-y-1 p-1.5 text-xs">
+                <Button size="sm" variant="ghost" className="h-auto w-full flex-col items-start gap-0.5 py-1.5 text-left font-normal" disabled={!doc || unavailable || building} onClick={() => {
+                  setCompileMenuOpen(false);
+                  compileCurrent(false);
+                }}>
+                  <span className="font-medium text-foreground">立即增量重编</span>
+                  <span className="text-[11px] text-muted-foreground">复用缓存快速刷新 PDF（日常自动触发）</span>
+                </Button>
+                <Button size="sm" variant="ghost" className="h-auto w-full flex-col items-start gap-0.5 py-1.5 text-left font-normal" disabled={!doc || unavailable || building} onClick={() => {
+                  setCompileMenuOpen(false);
+                  compileCurrent(true);
+                }}>
+                  <span className="font-medium text-foreground">清理缓存并全量重编</span>
+                  <span className="text-[11px] text-muted-foreground">清空 .aux / .bbl 从零重跑，修复缓存报错</span>
+                </Button>
+              </PopoverContent>
+            </Popover>
+          </div>
           <Tabs value={doc?.doc_mode ?? "normal"} onValueChange={value => {
             if (!doc) return;
             if (value === "diff") { setComparison(""); setFeedback(undefined); setDialog("diff"); }
@@ -1165,123 +1207,174 @@ function Studio() {
               }}>Diff 对比</TabsTrigger>
             </TabsList>
           </Tabs>
-          <Popover open={compileMenuOpen} onOpenChange={setCompileMenuOpen}>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <PopoverTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    disabled={!doc || unavailable || building}
-                    aria-label={building ? "正在编译…" : "编译选项（保存源码自动增量编译）"}
-                  >
-                    <RefreshCw className={cn("size-4", building && "animate-spin text-primary")} />
-                  </Button>
-                </PopoverTrigger>
-              </TooltipTrigger>
-              <TooltipContent side="bottom">{building ? "正在后台编译…" : "编译选项（保存源码自动编译）"}</TooltipContent>
-            </Tooltip>
-            <PopoverContent align="start" className="w-56 space-y-1 p-1.5 text-xs">
-              <Button size="sm" variant="ghost" className="h-auto w-full flex-col items-start gap-0.5 py-1.5 text-left font-normal" disabled={!doc || unavailable || building} onClick={() => {
-                setCompileMenuOpen(false);
-                compileCurrent(false);
-              }}>
-                <span className="font-medium text-foreground">立即增量重编</span>
-                <span className="text-[11px] text-muted-foreground">复用缓存快速刷新 PDF（日常自动触发）</span>
-              </Button>
-              <Button size="sm" variant="ghost" className="h-auto w-full flex-col items-start gap-0.5 py-1.5 text-left font-normal" disabled={!doc || unavailable || building} onClick={() => {
-                setCompileMenuOpen(false);
-                compileCurrent(true);
-              }}>
-                <span className="font-medium text-foreground">清理缓存并全量重编</span>
-                <span className="text-[11px] text-muted-foreground">清空 .aux / .bbl 从零重跑，修复缓存报错</span>
-              </Button>
-            </PopoverContent>
-          </Popover>
-          <Separator orientation="vertical" className="hidden sm:block" />
+
+          <Separator orientation="vertical" className="mx-0.5 hidden h-5 bg-border sm:block" />
+
+          {/* Zone 2: PDF Pointer Interaction Mode */}
           <Tooltip>
             <TooltipTrigger asChild>
               <div className="inline-flex">
                 <Tabs value={interactionMode} onValueChange={value => setInteractionMode(value as "text" | "box" | "edit")}>
                   <TabsList aria-label="PDF 交互模式">
-                    <TabsTrigger value="text">划词批注</TabsTrigger>
-                    <TabsTrigger value="box">框选区域</TabsTrigger>
-                    <TabsTrigger value="edit">直接改</TabsTrigger>
+                    <TabsTrigger value="text"><MessageSquarePlus className="size-3.5 shrink-0" /><span>划词批注</span></TabsTrigger>
+                    <TabsTrigger value="box"><Scan className="size-3.5 shrink-0" /><span>框选区域</span></TabsTrigger>
+                    <TabsTrigger value="edit"><PencilLine className="size-3.5 shrink-0" /><span>直接改</span></TabsTrigger>
                   </TabsList>
                 </Tabs>
               </div>
             </TooltipTrigger>
             <TooltipContent side="bottom">按住 Alt + 拖拽可框选区域 · Ctrl + 单击跳转源码</TooltipContent>
           </Tooltip>
-          {icon("查找（Ctrl+F）", <Search />, () => {
-            setSearchOpen(!searchOpen);
-            if (!searchOpen) requestAnimationFrame(() => searchField.current?.focus());
-          }, false, searchOpen)}
-          <Popover open={superpowersOpen} onOpenChange={open => {
-            if (open) setTargetJournal(doc?.target_journal ?? "");
-            else setActiveInfo(null);
-            setSuperpowersOpen(open);
-          }}>
+
+          <Separator orientation="vertical" className="mx-0.5 hidden h-5 bg-border sm:block" />
+
+          {/* Zone 3: Page Assist Tools (Search & Superpowers) */}
+          <div className="inline-flex items-center gap-0.5 rounded-md border border-border/80 bg-muted/40 p-0.5">
             <Tooltip>
-              <PopoverTrigger asChild><TooltipTrigger asChild>
-                <Button size="icon" variant="ghost" aria-label="科研增强" disabled={superpowersDisabled}>
-                  <Atom className="size-4 text-primary" />
+              <TooltipTrigger asChild>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  aria-label="查找（Ctrl+F）"
+                  aria-pressed={searchOpen}
+                  className={cn(
+                    "h-7 px-2 text-xs transition-colors",
+                    searchOpen
+                      ? "bg-primary/18 font-medium text-primary ring-1 ring-primary/45 hover:bg-primary/22"
+                      : "text-muted-foreground hover:text-foreground"
+                  )}
+                  onClick={() => {
+                    setSearchOpen(!searchOpen);
+                    if (!searchOpen) requestAnimationFrame(() => searchField.current?.focus());
+                  }}
+                >
+                  <Search className="size-3.5" />
                 </Button>
-              </TooltipTrigger></PopoverTrigger>
-              <TooltipContent>科研增强</TooltipContent>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">查找（Ctrl+F）</TooltipContent>
             </Tooltip>
-            <PopoverContent align="end" className="w-[min(21rem,calc(100vw-1.5rem))] space-y-3 p-3 text-xs">
-              <div className="flex items-center justify-between">
-                <h2 className="flex items-center gap-1 font-medium">深度体检 {infoBtn("checkup_all", "一键全检说明")}</h2>
-                <Button size="sm" disabled={superpowersDisabled} onClick={() => prepareSuperpower("checkup_all")}>一键全检</Button>
-              </div>
-              <div className="grid grid-cols-2 gap-1.5">
-                {checkups.map(([label, mode]) => splitSuperpower(mode, label, () => prepareSuperpower(mode)))}
-              </div>
-              {infoCallout("checkup_all", ...checkups.map(([, mode]) => mode))}
-              <Separator />
-              <div className="space-y-2">
-                <h2 className="flex items-center gap-1 font-medium">投稿门禁 {infoBtn("gatekeeper", "投稿门禁说明")}</h2>
-                {infoCallout("gatekeeper")}
-                <div className="flex items-center gap-2">
-                  <Label htmlFor="target-journal" className="shrink-0 text-xs">目标期刊</Label>
-                  <Input id="target-journal" className="h-8 min-w-0 flex-1 text-xs" placeholder="如 JFM Rapids、PRL、Nature（可留空）"
-                    value={targetJournal} maxLength={200} onChange={event => setTargetJournal(event.target.value)} disabled={superpowersDisabled} />
+            <Popover open={superpowersOpen} onOpenChange={open => {
+              if (open) setTargetJournal(doc?.target_journal ?? "");
+              else setActiveInfo(null);
+              setSuperpowersOpen(open);
+            }}>
+              <Tooltip>
+                <PopoverTrigger asChild><TooltipTrigger asChild>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    aria-label="科研增强"
+                    aria-pressed={superpowersOpen}
+                    disabled={superpowersDisabled}
+                    className={cn(
+                      "h-7 gap-1 px-2 text-xs transition-colors",
+                      superpowersOpen
+                        ? "bg-primary/18 font-medium text-primary ring-1 ring-primary/45 hover:bg-primary/22"
+                        : "text-muted-foreground hover:text-foreground"
+                    )}
+                  >
+                    <Atom className={cn("size-3.5", superpowersOpen ? "text-primary" : "text-primary/85")} />
+                    <span className="hidden min-[760px]:inline">科研增强</span>
+                  </Button>
+                </TooltipTrigger></PopoverTrigger>
+                <TooltipContent side="bottom">科研增强</TooltipContent>
+              </Tooltip>
+              <PopoverContent align="end" className="w-[min(21rem,calc(100vw-1.5rem))] space-y-3 p-3 text-xs">
+                <div className="flex items-center justify-between">
+                  <h2 className="flex items-center gap-1 font-medium">深度体检 {infoBtn("checkup_all", "一键全检说明")}</h2>
+                  <Button size="sm" disabled={superpowersDisabled} onClick={() => prepareSuperpower("checkup_all")}>一键全检</Button>
                 </div>
-                <Button size="sm" variant="default" className="w-full" disabled={superpowersDisabled}
-                  onClick={() => prepareSuperpower("gatekeeper", { target_journal: targetJournal })}>运行投稿前门禁核查</Button>
-              </div>
-              <Separator />
-              <div className="space-y-2">
-                <h2 className="flex items-center gap-1 font-medium">引文检索与核验 {infoBtn("citation_claim", "论断检索说明")}</h2>
-                {infoCallout("citation_claim", "citation_placeholders", "citation_full")}
-                <form className="flex gap-1.5" onSubmit={event => {
-                  event.preventDefault();
-                  if (claim.trim()) prepareSuperpower("citation_claim", { claim_text: claim.trim() });
-                }}>
-                  <Input className="h-8 min-w-0 text-xs" aria-label="科学论断" placeholder="输入科学论断，检索支撑与反驳论文…"
-                    value={claim} maxLength={6000} onChange={event => setClaim(event.target.value)} disabled={superpowersDisabled} />
-                  <Button size="sm" type="submit" disabled={superpowersDisabled || !claim.trim()}>检索</Button>
-                </form>
                 <div className="grid grid-cols-2 gap-1.5">
-                  {splitSuperpower("citation_placeholders", "核验待填处引文",
-                    () => prepareSuperpower("citation_audit", { audit_scope: "placeholders" }))}
-                  {splitSuperpower("citation_full", "全文引文核验",
-                    () => prepareSuperpower("citation_audit", { audit_scope: "full" }))}
+                  {checkups.map(([label, mode]) => splitSuperpower(mode, label, () => prepareSuperpower(mode)))}
                 </div>
-              </div>
-            </PopoverContent>
-          </Popover>
-          <div className="ml-auto flex max-w-full flex-nowrap items-center gap-0.5 rounded-md border border-border/70 bg-muted/40 p-0.5">
-            <Button size="sm" variant={drawer && tab === "annotations" ? "outline" : "ghost"} className="h-7 px-2 text-xs" aria-pressed={drawer && tab === "annotations"} onClick={() => openDrawer("annotations")}>
-              <PanelRight className="size-3.5" />{pending.length ? `批注 (${pending.length})` : "批注"}
-            </Button>
-            <Button size="sm" variant={drawer && tab === "diagnostics" ? "outline" : "ghost"} className={cn("h-7 px-2 text-xs", (diagnostics?.error_count ?? 0) > 0 && "text-destructive")} aria-pressed={drawer && tab === "diagnostics"} onClick={() => openDrawer("diagnostics")}>
-              {actionableDiagCount > 0 ? `诊断 (${actionableDiagCount})` : "诊断"}
-            </Button>
-            <Button size="sm" variant={drawer && tab === "outline" ? "outline" : "ghost"} className="h-7 px-2 text-xs" aria-pressed={drawer && tab === "outline"} onClick={() => openDrawer("outline")}>大纲</Button>
-            <Button size="sm" variant={drawer && tab === "history" ? "outline" : "ghost"} className="h-7 px-2 text-xs" aria-pressed={drawer && tab === "history"} onClick={() => openDrawer("history")}>版本</Button>
-            {drawer && <Button size="icon" variant="ghost" className="size-7 text-muted-foreground hover:text-foreground" aria-label="收起详情面板" onClick={() => setDrawer(false)}><X className="size-3.5" /></Button>}
+                {infoCallout("checkup_all", ...checkups.map(([, mode]) => mode))}
+                <Separator />
+                <div className="space-y-2">
+                  <h2 className="flex items-center gap-1 font-medium">投稿门禁 {infoBtn("gatekeeper", "投稿门禁说明")}</h2>
+                  {infoCallout("gatekeeper")}
+                  <div className="flex items-center gap-2">
+                    <Label htmlFor="target-journal" className="shrink-0 text-xs">目标期刊</Label>
+                    <Input id="target-journal" className="h-8 min-w-0 flex-1 text-xs" placeholder="如 JFM Rapids、PRL、Nature（可留空）"
+                      value={targetJournal} maxLength={200} onChange={event => setTargetJournal(event.target.value)} disabled={superpowersDisabled} />
+                  </div>
+                  <Button size="sm" variant="default" className="w-full" disabled={superpowersDisabled}
+                    onClick={() => prepareSuperpower("gatekeeper", { target_journal: targetJournal })}>运行投稿前门禁核查</Button>
+                </div>
+                <Separator />
+                <div className="space-y-2">
+                  <h2 className="flex items-center gap-1 font-medium">引文检索与核验 {infoBtn("citation_claim", "论断检索说明")}</h2>
+                  {infoCallout("citation_claim", "citation_placeholders", "citation_full")}
+                  <form className="flex gap-1.5" onSubmit={event => {
+                    event.preventDefault();
+                    if (claim.trim()) prepareSuperpower("citation_claim", { claim_text: claim.trim() });
+                  }}>
+                    <Input className="h-8 min-w-0 text-xs" aria-label="科学论断" placeholder="输入科学论断，检索支撑与反驳论文…"
+                      value={claim} maxLength={6000} onChange={event => setClaim(event.target.value)} disabled={superpowersDisabled} />
+                    <Button size="sm" type="submit" disabled={superpowersDisabled || !claim.trim()}>检索</Button>
+                  </form>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {splitSuperpower("citation_placeholders", "核验待填处引文",
+                      () => prepareSuperpower("citation_audit", { audit_scope: "placeholders" }))}
+                    {splitSuperpower("citation_full", "全文引文核验",
+                      () => prepareSuperpower("citation_audit", { audit_scope: "full" }))}
+                  </div>
+                </div>
+              </PopoverContent>
+            </Popover>
+          </div>
+
+          {/* Zone 4: Right Details Drawer */}
+          <div className="ml-auto flex max-w-full flex-nowrap items-center gap-0.5 rounded-md border border-border/80 bg-muted/60 p-0.5">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  aria-label={drawer ? "收起侧栏" : "展开侧栏"}
+                  aria-pressed={drawer}
+                  className={cn(
+                    "size-7 transition-colors",
+                    drawer
+                      ? "bg-primary/15 text-primary hover:bg-primary/20"
+                      : "text-muted-foreground hover:text-foreground"
+                  )}
+                  onClick={() => setDrawer(d => !d)}
+                >
+                  <PanelRight className="size-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">{drawer ? "收起侧栏" : "展开侧栏"}</TooltipContent>
+            </Tooltip>
+            <span aria-hidden className="mx-0.5 h-4 w-px shrink-0 bg-border/80" />
+            {([
+              ["annotations", pending.length ? `批注 (${pending.length})` : "批注", false],
+              ["diagnostics", actionableDiagCount > 0 ? `诊断 (${actionableDiagCount})` : "诊断", (diagnostics?.error_count ?? 0) > 0],
+              ["outline", "大纲", false],
+              ["history", "版本", false],
+            ] as const).map(([key, label, hasErr]) => {
+              const active = drawer && tab === key;
+              return (
+                <Button
+                  key={key}
+                  size="sm"
+                  variant="ghost"
+                  aria-pressed={active}
+                  className={cn(
+                    "h-7 px-2 text-xs transition-colors",
+                    active
+                      ? hasErr
+                        ? "bg-destructive/15 font-medium text-destructive ring-1 ring-destructive/45 hover:bg-destructive/20"
+                        : "bg-primary/18 font-medium text-primary ring-1 ring-primary/45 hover:bg-primary/22"
+                      : hasErr
+                        ? "font-medium text-destructive/90 hover:text-destructive"
+                        : "text-muted-foreground hover:text-foreground"
+                  )}
+                  onClick={() => openDrawer(key)}
+                >
+                  {label}
+                </Button>
+              );
+            })}
           </div>
         </div>
       </header>
@@ -1387,10 +1480,12 @@ function Studio() {
             </div> : <div className="mx-auto flex w-max min-w-full flex-col items-center gap-4 p-4 pb-16">
             {(doc.page_sizes_bp ?? []).map((size, index) => {
               const target = index + 1;
+              const pageDistance = Math.abs(target - page);
               const currentAnchor = grounded?.page === target && grounded.document === doc.tex_path ? grounded : undefined;
               return <PdfPageSurface key={`${doc.tex_path}:${target}`} build={doc.build_id!} page={target} fingerprint={doc.page_fps?.[index] ?? ""}
                 size={size} baseWidth={base} zoom={zoom} epoch={epoch} viewport={viewport} scheduler={scheduler}
                 words={state?.text_layer?.[index] ?? emptyWords} boxMode={boxMode} interactive={!working}
+                inWindow={pageDistance <= 2} isCurrent={pageDistance === 0} pageDistance={pageDistance}
                 matches={searchOverlays.get(target) ?? []}
                 annotations={pending.flatMap(entry => entry.page === target && entry.build_id === doc.build_id ? entry.rects_bp ?? [] : [])}
                 pulse={pulse?.page === target && pulse.build === doc.build_id ? pulse : undefined} onSelect={selectPdf}>
@@ -1399,8 +1494,10 @@ function Studio() {
                   const editing = interactionMode === "edit";
                   const originSnippet = anchor?.phrase_tex ?? anchor?.tex_snippet ?? "";
                   const targetSpan = anchor?.phrase_span ?? anchor?.edit_span;
-                  const draft = editDraft?.id === currentAnchor.id ? editDraft.text : (status === "resolving" ? selection.text : originSnippet);
-                  const canEdit = !!(anchor?.editable && targetSpan);
+                  const draft = editDraft?.id === currentAnchor.id ? editDraft.text : originSnippet;
+                  const canEdit = !!((anchor?.direct_editable ?? anchor?.editable) && targetSpan);
+                  const isMathEdit = status === "ready" && canEdit && !!anchor?.is_math;
+                  const isCitationEdit = status === "ready" && canEdit && !!anchor?.is_citation;
                   const isCompactEdit = !draft.includes("\n") && originSnippet.length <= 56;
                   const updateDraft = (text: string) => setEditDraft({ id: currentAnchor.id, text });
                   const highlightRects = selection.rects?.length ? selection.rects : [selection.rect];
@@ -1429,14 +1526,39 @@ function Studio() {
                         className={cn(
                           "max-h-[var(--radix-popover-content-available-height)] overflow-auto",
                           editing
-                            ? cn("p-1.5", isCompactEdit ? "w-[min(19rem,calc(100vw-1.5rem))]" : "w-[min(21rem,calc(100vw-1.5rem))] p-2")
+                            ? status === "resolving"
+                              ? "w-auto min-w-36 p-1.5"
+                              : (isMathEdit || isCitationEdit)
+                                ? "w-[min(23rem,calc(100vw-1.5rem))] p-2.5"
+                                : cn("p-1.5", isCompactEdit ? "w-[min(19rem,calc(100vw-1.5rem))]" : "w-[min(21rem,calc(100vw-1.5rem))] p-2")
                             : "w-[min(21rem,calc(100vw-1.5rem))] space-y-2.5"
                         )}>
                         {editing ? (
-                          status === "error" || (status === "ready" && !canEdit) ? (
-                            <p className="px-1 py-0.5 text-xs text-muted-foreground" title={error}>
-                              {status === "error" ? "未定位到对应源码" : "此处由宏包生成，无法直接替换"}
+                          status === "resolving" ? (
+                            <div className="flex items-center gap-1.5 px-1.5 py-1 text-xs text-muted-foreground">
+                              <RefreshCw className="size-3.5 animate-spin text-primary" />
+                              <span>正在定位…</span>
+                            </div>
+                          ) : status === "error" || (status === "ready" && !canEdit) ? (
+                            <p className="px-1 py-0.5 text-xs leading-relaxed text-muted-foreground" title={error}>
+                              {status === "error"
+                                ? "未定位到对应源码"
+                                : (anchor?.direct_edit_reason || "此处由模板自动生成，无法直接替换")}
                             </p>
+                          ) : isMathEdit && anchor ? (
+                            <VisualMathEditor
+                              key={currentAnchor.id}
+                              anchor={anchor}
+                              disabled={working}
+                              onSave={next => saveDirectEdit(currentAnchor, next)}
+                            />
+                          ) : isCitationEdit && anchor ? (
+                            <CitationEditor
+                              key={currentAnchor.id}
+                              anchor={anchor}
+                              disabled={working}
+                              onSave={next => saveDirectEdit(currentAnchor, next)}
+                            />
                           ) : isCompactEdit ? (
                             <form className="flex items-center gap-1.5" onSubmit={event => {
                               event.preventDefault();
@@ -1607,14 +1729,14 @@ function Studio() {
                         type="button"
                         aria-label={isErrorNotice ? "查看报错详情" : isWarningNotice ? "查看编译提示" : "查看通知详情"}
                         className={cn(
-                          "inline-flex max-w-48 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium shadow-lg backdrop-blur-md transition-colors focus-visible:outline-2 focus-visible:outline-ring",
+                          "inline-flex max-w-64 cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium shadow-xl ring-1 ring-black/15 backdrop-blur-md transition-colors focus-visible:outline-2 focus-visible:outline-ring dark:ring-white/10",
                           isErrorNotice
-                            ? "border-destructive/65 bg-destructive/15 text-destructive hover:bg-destructive/25 dark:bg-destructive/25 dark:text-red-300"
+                            ? "border-destructive/80 bg-card/96 text-destructive hover:bg-muted dark:bg-zinc-950/96 dark:text-red-300 dark:hover:bg-zinc-900"
                             : isWarningNotice
-                              ? "border-warning/65 bg-warning/15 text-warning hover:bg-warning/25"
+                              ? "border-amber-500/80 bg-card/96 text-amber-800 hover:bg-muted dark:bg-zinc-950/96 dark:text-amber-300 dark:hover:bg-zinc-900"
                               : agentNote
-                                ? "border-primary/60 bg-primary/15 text-primary hover:bg-primary/25"
-                                : "border-emerald-500/55 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 dark:text-emerald-300"
+                                ? "border-primary/80 bg-card/96 text-primary hover:bg-muted dark:bg-zinc-950/96 dark:hover:bg-zinc-900"
+                                : "border-emerald-600/75 bg-card/96 text-emerald-800 hover:bg-muted dark:border-emerald-500/80 dark:bg-zinc-950/96 dark:text-emerald-300 dark:hover:bg-zinc-900"
                         )}
                       >
                         {(isErrorNotice || isWarningNotice) ? <AlertCircle className="size-3.5 shrink-0" /> : agentNote ? <Sparkles className="size-3.5 shrink-0" /> : <CheckCircle2 className="size-3.5 shrink-0" />}
