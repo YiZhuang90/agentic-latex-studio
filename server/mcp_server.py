@@ -28,7 +28,7 @@ from server.projects import (
     ProjectRegistry, data_dir, detect_active_agy_workspace, find_project_root,
     read_manifest, resolve_conversation_workspace, uri_or_path_to_dir,
 )
-from server.proofreader import Proofreader
+from server.proofreader import Proofreader, format_chunks_for_model
 from server.renderer import Renderer
 from server.superpowers import TITLES, SuperpowerEngine, manuscript_sources
 from server.synctex_engine import decode_source, is_content_source
@@ -1424,7 +1424,7 @@ class Studio:
         return "Annotations", {"annotations": self.annotations.project(entries, snapshot)}
 
     @tool("latex_get_proofread_chunks", "Read uncached manuscript prose chunks",
-          "Return compact uncached prose chunks (< 40 KB) for the flash_lite proofreader subagent.", {
+          "Return numbered uncached prose chunks (< 42 KB) directly in text for the flash_lite proofreader subagent.", {
               "tex_path": STRING,
               "force": prop("boolean", default=False),
           }, ("tex_path",), read_only=True)
@@ -1437,22 +1437,19 @@ class Studio:
             "cached_chunks": data["cached_chunks"],
             "uncached_chunks": data["uncached_chunks"],
         }
-        return (
-            f"Returned {len(data['uncached_chunks'])} of {data['uncached_count']} uncached chunk(s) "
-            f"({data['cached_chunks']} cached)",
-            payload,
-        )
+        return format_chunks_for_model(data), payload
 
     @tool("latex_publish_proofread", "Publish proofread findings",
-          "Validate and cache flash_lite subagent proofread issues so LaTeX Studio Diagnostics live-refreshes.", {
+          "Validate and cache flash_lite subagent proofread issues (auto-marking checked chunks) so LaTeX Studio Diagnostics live-refreshes.", {
               "tex_path": STRING,
-              "checked_hashes": prop("array", items=STRING),
               "issues": prop("array", items={
                   "type": "object",
                   "properties": {
                       "chunk_id": STRING,
+                      "chunk_index": prop("integer", minimum=0),
                       "chunk_hash": STRING,
                       "file": STRING,
+                      "line": prop("integer", minimum=1),
                       "category": choice("typo", "duplication", "grammar", "latex_punct"),
                       "original": STRING,
                       "replacement": STRING,
@@ -1461,13 +1458,22 @@ class Studio:
                   "required": ["category", "original", "replacement", "message"],
                   "additionalProperties": False,
               }),
-          }, ("tex_path", "checked_hashes", "issues"))
-    def publish_proofread(self, tex_path, checked_hashes, issues):
+              "mark_all_checked": prop("boolean", default=True),
+              "checked_hashes": prop("array", items=STRING),
+          }, ("tex_path", "issues"))
+    def publish_proofread(self, tex_path, issues, mark_all_checked=True, checked_hashes=None):
         path = self.current_path(tex_path)
-        result = self.proofreader.publish_subagent_issues(path, checked_hashes, issues)
+        result = self.proofreader.publish_subagent_issues(
+            path, checked_hashes, issues, mark_all_checked=mark_all_checked
+        )
         with self.lock:
             self.seq += 1
-        return f"Published {result['published_count']} proofread issues", result
+        return (
+            f"Published {result['published_count']} proofread issue(s); "
+            f"marked {result['checked_count']} chunk(s) checked "
+            f"({result['cached_chunks']} cached, {result['uncached_count']} uncached remaining).",
+            result,
+        )
 
     @tool("latex_studio_app_proofread", "拼写与语法轻检", "读取已缓存的子代理轻检结果与即时本地规则检查（< 15 ms）。", {
         "tex_path": STRING,

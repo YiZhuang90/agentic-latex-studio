@@ -420,6 +420,7 @@ class Proofreader:
     def __init__(self, data_dir):
         self.cache_path = Path(data_dir) / "proofread_cache.json"
         self._lock = RLock()
+        self._last_served_hashes: dict[str, list[str]] = {}
 
     def _load_cache(self) -> dict:
         try:
@@ -446,7 +447,7 @@ class Proofreader:
         finally:
             tmp.unlink(missing_ok=True)
 
-    def get_uncached_chunks(self, tex_path, active_files=None, *, force: bool = False, max_bytes: int = 36_000) -> dict:
+    def get_uncached_chunks(self, tex_path, active_files=None, *, force: bool = False, max_bytes: int = 34_000) -> dict:
         resolved_main = Path(tex_path).resolve()
         chunks, file_texts = extract_prose_chunks(resolved_main, active_files=active_files)
         with self._lock:
@@ -490,6 +491,12 @@ class Proofreader:
             packed.append(item)
             used_bytes += item_size
 
+        if packed:
+            with self._lock:
+                self._last_served_hashes[os.path.normcase(str(resolved_main))] = [
+                    c["chunk_hash"] for c in packed
+                ]
+
         merged_issues = _dedup_issues([*cached_issues, *local_issues])
         return {
             "tex_path": str(resolved_main),
@@ -505,52 +512,101 @@ class Proofreader:
     def publish_subagent_issues(
         self,
         tex_path,
-        checked_chunk_hashes,
-        raw_issues,
+        checked_chunk_hashes=None,
+        raw_issues=None,
         *,
         active_files=None,
         model_used: str = "flash_lite",
+        mark_all_checked: bool = True,
     ) -> dict:
         resolved_main = Path(tex_path).resolve()
+        norm_main = os.path.normcase(str(resolved_main))
         chunks, file_texts = extract_prose_chunks(resolved_main, active_files=active_files)
         by_id = {c["chunk_id"]: c for c in chunks}
         by_hash = {c["chunk_hash"]: c for c in chunks}
         by_file: dict[str, list[dict]] = {}
+        by_basename: dict[str, list[dict]] = {}
         for c in chunks:
             by_file.setdefault(os.path.normcase(c["file"]), []).append(c)
+            by_basename.setdefault(Path(c["file"]).name.lower(), []).append(c)
 
         grouped_to_cache: dict[str, list[dict]] = {}
         for raw_h in (checked_chunk_hashes or ()):
             if isinstance(raw_h, str) and raw_h.strip() in by_hash:
                 grouped_to_cache.setdefault(raw_h.strip(), [])
 
+        if mark_all_checked or not checked_chunk_hashes:
+            with self._lock:
+                last_served = self._last_served_hashes.pop(norm_main, None)
+            served_valid = [h for h in (last_served or ()) if h in by_hash]
+            target_hashes = served_valid if served_valid else list(by_hash.keys())
+            for h in target_hashes:
+                grouped_to_cache.setdefault(h, [])
+
         verified_new = []
+        seen_per_chunk: dict[str, set[tuple[str, str]]] = {}
         for raw_item in (raw_issues or ()):
             if not isinstance(raw_item, dict):
                 continue
             target_chunk = None
             cid = raw_item.get("chunk_id")
+            cidx = raw_item.get("chunk_index")
             chash = raw_item.get("chunk_hash")
-            if isinstance(cid, str) and cid in by_id:
-                target_chunk = by_id[cid]
-            elif isinstance(chash, str) and chash in by_hash:
-                target_chunk = by_hash[chash]
-            else:
+            if isinstance(cid, str):
+                cid_s = cid.strip()
+                if cid_s in by_id:
+                    target_chunk = by_id[cid_s]
+                elif f"c{cid_s}" in by_id:
+                    target_chunk = by_id[f"c{cid_s}"]
+            if target_chunk is None and type(cidx) is int and 0 <= cidx < len(chunks):
+                target_chunk = chunks[cidx]
+            if target_chunk is None and isinstance(chash, str) and chash.strip() in by_hash:
+                target_chunk = by_hash[chash.strip()]
+            if target_chunk is None:
                 orig = raw_item.get("original")
                 f_hint = raw_item.get("file")
-                pool = by_file.get(os.path.normcase(str(Path(f_hint).resolve())), chunks) if isinstance(f_hint, str) and f_hint.strip() else chunks
+                line_hint = raw_item.get("line") if type(raw_item.get("line")) is int else None
+                pools = []
+                if isinstance(f_hint, str) and f_hint.strip():
+                    f_clean = f_hint.strip()
+                    try:
+                        resolved_hint = os.path.normcase(str(Path(f_clean).resolve()))
+                    except OSError:
+                        resolved_hint = ""
+                    if resolved_hint in by_file:
+                        pools.append(by_file[resolved_hint])
+                    bname = Path(f_clean).name.lower()
+                    if bname in by_basename:
+                        pools.append(by_basename[bname])
+                else:
+                    if norm_main in by_file:
+                        pools.append(by_file[norm_main])
+                pools.append(chunks)
+
                 if isinstance(orig, str) and orig:
-                    matches = [c for c in pool if c["text"].count(orig) == 1]
-                    if len(matches) == 1:
-                        target_chunk = matches[0]
+                    for pool in pools:
+                        matches = [c for c in pool if c["text"].count(orig) == 1]
+                        if len(matches) == 1:
+                            target_chunk = matches[0]
+                            break
+                        if len(matches) > 1 and line_hint is not None:
+                            matches.sort(key=lambda c: abs(c["start_line"] - line_hint))
+                            target_chunk = matches[0]
+                            break
             if target_chunk is None:
                 continue
             full_text = file_texts.get(target_chunk["file"], "")
             grounded = _ground_issue(target_chunk, raw_item, full_text)
             if grounded is None:
                 continue
+            ch_key = target_chunk["chunk_hash"]
+            dedup_pair = (grounded["original"], grounded["replacement"])
+            seen_set = seen_per_chunk.setdefault(ch_key, set())
+            if dedup_pair in seen_set:
+                continue
+            seen_set.add(dedup_pair)
             verified_new.append(grounded)
-            grouped_to_cache.setdefault(target_chunk["chunk_hash"], []).append({
+            grouped_to_cache.setdefault(ch_key, []).append({
                 "category": grounded["category"],
                 "original": grounded["original"],
                 "replacement": grounded["replacement"],
@@ -585,3 +641,35 @@ class Proofreader:
             "scanned_chunks": 0,
             "issues": data["issues"],
         }
+
+
+def format_chunks_for_model(data: dict) -> str:
+    """Format uncached chunks cleanly for model tool content[0].text (< 42 KB)."""
+    packed = data.get("uncached_chunks") or []
+    tex_path = data.get("tex_path", "")
+    uncached_count = int(data.get("uncached_count", len(packed)))
+    cached_chunks = int(data.get("cached_chunks", 0))
+    if not packed:
+        return (
+            f"All {cached_chunks} prose chunk(s) of {tex_path} are already cached "
+            "(0 uncached). No proofreading needed."
+        )
+    header = (
+        f"Manuscript: {tex_path}\n"
+        f"Showing {len(packed)} of {uncached_count} uncached prose chunk(s) ({cached_chunks} cached).\n"
+        "Inspect each numbered chunk below for objective typos, stray/leftover editing words, "
+        "duplicate words, unmistakable grammar errors, or unescaped `%`. "
+        "Then call `latex_publish_proofread(tex_path=..., issues=[...])` "
+        "(chunk hashes are tracked server-side; do NOT copy hashes).\n"
+    )
+    parts = [header]
+    used = len(header.encode("utf-8"))
+    for chunk in packed:
+        fname = Path(chunk["file"]).name
+        block = f"\n[{chunk['chunk_id']} | {fname}:L{chunk['start_line']}]\n{chunk['text']}\n"
+        bsize = len(block.encode("utf-8"))
+        if len(parts) > 1 and used + bsize > 41_000:
+            break
+        parts.append(block)
+        used += bsize
+    return "".join(parts)

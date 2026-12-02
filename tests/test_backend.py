@@ -1416,29 +1416,31 @@ class PDFTests(TemporaryCase):
         self.assertIn("a interesting", local_originals)
         self.assertNotIn("a uniform", local_originals)
 
-        # 2. Subagent calls latex_get_proofread_chunks -> compact (< 40 KB) chunks without equation env
+        # 2. Subagent calls latex_get_proofread_chunks -> model-visible content[0].text has numbered chunks (< 42 KB)
         res_chunks = dispatch(studio, "tools/call", {
             "name": "latex_get_proofread_chunks",
             "arguments": {"tex_path": str(main)},
         })
         self.assertFalse(res_chunks.get("isError"), res_chunks)
+        model_text = res_chunks["content"][0]["text"]
+        self.assertLess(len(model_text.encode("utf-8")), 42_000)
+        self.assertIn("[c0 |", model_text)
+        self.assertIn("supercritical one transition", model_text)
+        self.assertNotIn("x = y + z", model_text)
         chunk_payload = res_chunks["structuredContent"]
         self.assertLess(len(json.dumps(chunk_payload).encode("utf-8")), 40_000)
         chunks = chunk_payload["uncached_chunks"]
         self.assertFalse(any("x = y + z" in c["text"] for c in chunks))
         abs_chunk = next(c for c in chunks if "supercritical one transition" in c["text"])
 
-        # 3. Subagent publishes verified finding + clean chunk hashes -> bumps studio.seq & caches!
+        # 3. Subagent publishes verified finding WITHOUT echoing hashes or file (mark_all_checked=True default)
         seq_before = studio.seq
         res_pub = dispatch(studio, "tools/call", {
             "name": "latex_publish_proofread",
             "arguments": {
                 "tex_path": str(main),
-                "checked_hashes": [c["chunk_hash"] for c in chunks],
                 "issues": [
                     {
-                        "chunk_id": abs_chunk["chunk_id"],
-                        "chunk_hash": abs_chunk["chunk_hash"],
                         "category": "duplication",
                         "original": "supercritical one transition",
                         "replacement": "supercritical transition",
@@ -1457,8 +1459,11 @@ class PDFTests(TemporaryCase):
         })
         self.assertFalse(res_pub.get("isError"), res_pub)
         self.assertGreater(studio.seq, seq_before)
+        self.assertIn("Published 1", res_pub["content"][0]["text"])
+        self.assertIn("0 uncached remaining", res_pub["content"][0]["text"])
         pub_data = res_pub["structuredContent"]
         self.assertEqual(pub_data["published_count"], 1)
+        self.assertEqual(pub_data["checked_count"], len(chunks))
         self.assertEqual(pub_data["uncached_count"], 0)
         self.assertEqual(pub_data["cached_chunks"], len(chunks))
 
