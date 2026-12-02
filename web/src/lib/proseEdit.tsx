@@ -353,7 +353,8 @@ function createChipElement(
   node: Extract<ProseNode, { kind: "math" | "cite" | "ref" }>,
   macros: Record<string, string>,
   citeMap: Map<string, CiteOption>,
-  labelMap: Map<string, LabelOption>
+  labelMap: Map<string, LabelOption>,
+  inlinePaper = false
 ): HTMLSpanElement {
   const span = doc.createElement("span");
   span.contentEditable = "false";
@@ -361,25 +362,33 @@ function createChipElement(
   span.dataset.atomKind = node.kind;
   span.dataset.tex = node.raw;
 
+  const paperChipCls = "inline cursor-pointer rounded-[1px] bg-brand/[0.04] px-0 py-0 underline decoration-brand/35 decoration-1 underline-offset-2 transition-colors hover:bg-brand/14 hover:decoration-brand/75";
+
   if (node.kind === "math") {
     span.dataset.delimOpen = node.open;
     span.dataset.delimClose = node.close;
     span.dataset.mathInner = node.inner;
     span.title = `${node.raw}（点击可视化编辑公式）`;
-    span.className = "mx-0.5 inline-flex cursor-pointer items-baseline rounded border border-brand/35 bg-brand-soft px-1.5 py-0.5 align-baseline font-serif text-[13.5px] leading-none text-brand transition-colors hover:border-brand/60 hover:bg-brand/20";
-    span.innerHTML = renderMathPreviewHtml(node.inner, macros);
+    span.className = inlinePaper
+      ? paperChipCls
+      : "mx-0.5 inline-flex cursor-pointer items-baseline rounded border border-brand/35 bg-brand-soft px-1.5 py-0.5 align-baseline font-serif text-[13.5px] leading-none text-brand transition-colors hover:border-brand/60 hover:bg-brand/20";
+    span.innerHTML = renderMathPreviewHtml(node.inner, macros, inlinePaper);
   } else if (node.kind === "cite") {
     span.dataset.citeCmd = node.cmd;
     span.dataset.citeKeys = node.keys.join(",");
     span.title = `${node.raw}（点击编辑文献引用）`;
-    span.className = "mx-0.5 inline-flex cursor-pointer items-baseline rounded border border-brand/35 bg-brand-soft px-1.5 py-0.5 align-baseline font-sans text-[11px] leading-tight font-medium text-brand transition-colors hover:border-brand/60 hover:bg-brand/20";
+    span.className = inlinePaper
+      ? paperChipCls
+      : "mx-0.5 inline-flex cursor-pointer items-baseline rounded border border-brand/35 bg-brand-soft px-1.5 py-0.5 align-baseline font-sans text-[11px] leading-tight font-medium text-brand transition-colors hover:border-brand/60 hover:bg-brand/20";
     span.textContent = formatCiteChipLabel(node.keys, node.cmd, citeMap);
   } else {
     span.dataset.refCmd = node.cmd;
     span.dataset.refKey = node.key;
     const info = labelMap.get(node.key);
     span.title = `${node.raw}${info?.title ? ` — ${info.title}` : ""}（点击切换或跳转目标）`;
-    span.className = "mx-0.5 inline-flex cursor-pointer items-baseline rounded border border-brand/35 bg-brand-soft px-1.5 py-0.5 align-baseline font-sans text-[11px] leading-tight font-medium text-brand transition-colors hover:border-brand/60 hover:bg-brand/20";
+    span.className = inlinePaper
+      ? paperChipCls
+      : "mx-0.5 inline-flex cursor-pointer items-baseline rounded border border-brand/35 bg-brand-soft px-1.5 py-0.5 align-baseline font-sans text-[11px] leading-tight font-medium text-brand transition-colors hover:border-brand/60 hover:bg-brand/20";
     span.textContent = formatRefChipLabel(node.cmd, node.key, labelMap);
   }
   return span;
@@ -390,18 +399,24 @@ function appendProseNodesToDom(
   nodes: ProseNode[],
   macros: Record<string, string>,
   citeMap: Map<string, CiteOption>,
-  labelMap: Map<string, LabelOption>
+  labelMap: Map<string, LabelOption>,
+  inlinePaper = false
 ) {
   const doc = container.ownerDocument;
   for (const node of nodes) {
     if (node.kind === "text") {
-      const lines = node.text.split("\n");
-      lines.forEach((line, idx) => {
-        if (idx > 0) container.appendChild(doc.createElement("br"));
-        if (line) container.appendChild(doc.createTextNode(line));
-      });
+      if (inlinePaper) {
+        const flowed = node.text.replace(/\r?\n/g, " ").replace(/ {2,}/g, " ");
+        if (flowed) container.appendChild(doc.createTextNode(flowed));
+      } else {
+        const lines = node.text.split("\n");
+        lines.forEach((line, idx) => {
+          if (idx > 0) container.appendChild(doc.createElement("br"));
+          if (line) container.appendChild(doc.createTextNode(line));
+        });
+      }
     } else if (node.kind === "math" || node.kind === "cite" || node.kind === "ref") {
-      container.appendChild(createChipElement(doc, node, macros, citeMap, labelMap));
+      container.appendChild(createChipElement(doc, node, macros, citeMap, labelMap, inlinePaper));
     } else if (node.kind === "style") {
       let el: HTMLElement;
       if (node.style === "bold") {
@@ -422,7 +437,7 @@ function appendProseNodesToDom(
         const css = colorCss(node.color ?? "");
         if (css) el.style.color = css;
       }
-      appendProseNodesToDom(el, node.children, macros, citeMap, labelMap);
+      appendProseNodesToDom(el, node.children, macros, citeMap, labelMap, inlinePaper);
       container.appendChild(el);
     }
   }
@@ -444,6 +459,8 @@ function serializeChildNodes(parent: Node): string {
     }
     if (child.nodeType !== Node.ELEMENT_NODE) continue;
     const el = child as HTMLElement;
+
+    if (el.dataset.prefix) continue;
 
     if (el.dataset.atomKind) {
       parts.push(el.dataset.tex ?? "");
@@ -2280,6 +2297,7 @@ function placeCaretAtTextOffset(root: HTMLElement, targetOffset: number) {
         acc += len;
       } else if (child.nodeType === Node.ELEMENT_NODE) {
         const el = child as HTMLElement;
+        if (el.dataset.prefix) continue;
         if (el.dataset.atomKind) {
           const len = Math.max(1, el.textContent?.length ?? 1);
           if (acc + len >= targetOffset) {
@@ -2338,6 +2356,7 @@ export function InPlaceParagraphEditor({
   const debounceTimer = useRef<number | undefined>(undefined);
 
   const [miniBar, setMiniBar] = useState<{ left: number; top: number } | null>(null);
+  const [overflowing, setOverflowing] = useState(false);
   const [activeChip, setActiveChip] = useState<{
     chipId: string;
     kind: "math" | "cite" | "ref";
@@ -2353,6 +2372,14 @@ export function InPlaceParagraphEditor({
 
   const scale = pageWidthPx / Math.max(1, pageSize[0]);
   const [x0, y0, x1, y1] = anchor.paragraph_box_bp;
+  const origHeightPx = Math.max(12, (y1 - y0) * scale);
+  const endsMidParagraph = Boolean(anchor.is_page_slice && !/[.!?]['")}\]]*$/.test(anchor.tex_snippet.trimEnd()));
+
+  function checkOverflow() {
+    const el = editorRef.current;
+    if (!el) return;
+    setOverflowing(el.scrollHeight > Math.ceil(origHeightPx) + 3);
+  }
 
   function findChipEl(chipId: string | undefined): HTMLSpanElement | null {
     if (!chipId || !editorRef.current) return null;
@@ -2382,9 +2409,19 @@ export function InPlaceParagraphEditor({
     if (!el) return;
     const parsed = parseProseNodes(anchor.tex_snippet);
     el.innerHTML = "";
-    appendProseNodesToDom(el, parsed.nodes, macros, citeMap, labelMap);
+    if (anchor.prefix_text) {
+      const pfx = el.ownerDocument.createElement("span");
+      pfx.contentEditable = "false";
+      pfx.dataset.prefix = "1";
+      pfx.className = "inline select-none opacity-80";
+      pfx.textContent = anchor.prefix_text;
+      el.appendChild(pfx);
+    }
+    appendProseNodesToDom(el, parsed.nodes, macros, citeMap, labelMap, true);
+    lastCommittedRef.current = serializeChildNodes(el);
     el.focus();
     placeCaretAtTextOffset(el, anchor.caret_text_offset ?? 0);
+    checkOverflow();
     // Mount once per paragraph anchor instance
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -2535,13 +2572,14 @@ export function InPlaceParagraphEditor({
       n.kind === "math" || n.kind === "cite" || n.kind === "ref"
     );
     if (first) {
-      const fresh = createChipElement(el.ownerDocument, first, macros, citeMap, labelMap);
+      const fresh = createChipElement(el.ownerDocument, first, macros, citeMap, labelMap, true);
       el.replaceWith(fresh);
     } else {
       el.dataset.tex = replacement;
       el.textContent = replacement;
     }
     setActiveChip(null);
+    checkOverflow();
     scheduleCommit();
   }
 
@@ -2576,13 +2614,15 @@ export function InPlaceParagraphEditor({
       onPointerDown={e => e.stopPropagation()}
       onContextMenu={onContextMenu}
       style={{
-        left: `calc(${(x0 / pageSize[0]) * 100}% - 3px)`,
-        top: `calc(${(y0 / pageSize[1]) * 100}% - 2px)`,
-        width: `calc(${((x1 - x0) / pageSize[0]) * 100}% + 6px)`,
-        minHeight: `calc(${((y1 - y0) / pageSize[1]) * 100}% + 4px)`,
+        left: `${(x0 / pageSize[0]) * 100}%`,
+        top: `${(y0 / pageSize[1]) * 100}%`,
+        width: `${((x1 - x0) / pageSize[0]) * 100}%`,
+        minHeight: `${((y1 - y0) / pageSize[1]) * 100}%`,
       }}
       className="absolute z-20"
     >
+      {/* Whisper-thin 2px left-margin active indicator */}
+      <span aria-hidden className="pointer-events-none absolute top-0 bottom-0 -left-[5px] w-[2px] rounded-full bg-brand/70" />
       {/* Top-right quiet sync status pill */}
       {syncStatus !== "idle" && (
         <div
@@ -2655,7 +2695,7 @@ export function InPlaceParagraphEditor({
         </div>
       )}
 
-      {/* Paper-matched live contentEditable paragraph surface */}
+      {/* Paper-matched invisible contentEditable paragraph surface */}
       <div
         ref={editorRef}
         contentEditable={!disabled}
@@ -2663,12 +2703,24 @@ export function InPlaceParagraphEditor({
         spellCheck={false}
         aria-label="段落原位编辑"
         onInput={() => {
+          checkOverflow();
           scheduleCommit();
         }}
         onClick={handleChipClick}
         onMouseUp={() => requestAnimationFrame(updateMiniBar)}
         onKeyUp={() => requestAnimationFrame(updateMiniBar)}
         onKeyDown={e => {
+          if (e.key === "Backspace" && anchor.prefix_text) {
+            const sel = window.getSelection();
+            const root = editorRef.current;
+            if (sel && sel.isCollapsed && root) {
+              const pfx = root.querySelector('[data-prefix="1"]');
+              if (pfx && ((sel.anchorNode === pfx.nextSibling && sel.anchorOffset === 0) || (sel.anchorNode === root && sel.anchorOffset <= 1))) {
+                e.preventDefault();
+                return;
+              }
+            }
+          }
           if (e.key === "Escape") {
             e.preventDefault();
             e.stopPropagation();
@@ -2684,11 +2736,21 @@ export function InPlaceParagraphEditor({
           }
         }}
         style={{
-          fontSize: `${Math.max(10, anchor.font_size_bp * scale)}px`,
-          lineHeight: `${Math.max(13, anchor.line_height_bp * scale)}px`,
-          textIndent: anchor.first_line_indent_bp > 1 ? `${anchor.first_line_indent_bp * scale}px` : undefined,
+          fontFamily: '"Times New Roman", Times, Georgia, serif',
+          fontSize: `${anchor.font_size_bp * scale}px`,
+          lineHeight: `${anchor.line_height_bp * scale}px`,
+          fontWeight: anchor.font_weight === "bold" ? 700 : 400,
+          fontStyle: anchor.font_style === "italic" ? "italic" : "normal",
+          textIndent: anchor.first_line_indent_bp > 0.5 ? `${anchor.first_line_indent_bp * scale}px` : undefined,
+          textAlign: anchor.text_align ?? "justify",
+          textAlignLast: (anchor.text_align ?? "justify") === "justify"
+            ? (endsMidParagraph ? "justify" : "left")
+            : (anchor.text_align ?? "left"),
         }}
-        className="size-full rounded-[3px] bg-white px-1 py-0.5 font-serif text-[#111] whitespace-pre-wrap break-words shadow-xs ring-1 ring-brand/50 outline-none select-text"
+        className={cn(
+          "m-0 size-full bg-white p-0 text-[#111] whitespace-pre-wrap break-words outline-none select-text",
+          overflowing && "shadow-[0_4px_14px_rgba(0,0,0,0.08)]"
+        )}
       />
 
       {/* Inline Chip Editor Card (when clicking a math / cite / ref chip) */}

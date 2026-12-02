@@ -36,7 +36,7 @@ interface Props {
   activeRemarkId?: string;
   figures?: RenderedFigure[];
   selectedFigureId?: string;
-  pendingResize?: { id: string; targetRatio: number; replacing?: boolean };
+  pendingResize?: { id: string; origBox: BBox; origRatio: number; targetRatio: number; replacing?: boolean };
   pulse?: { rects: Rect[]; key: number };
   onSelect: (page: number, selection: Selection) => void;
   onClickProse?: (info: { page: number; x_bp: number; y_bp: number; clicked_word: string }) => void;
@@ -187,11 +187,13 @@ export function PdfPageSurface({
 }: Props) {
   const [hoveredRemarkId, setHoveredRemarkId] = useState<string | null>(null);
   const figClickStart = useRef<[number, number] | null>(null);
+  const figCropRef = useRef<{ key: string; dataUrl: string } | null>(null);
   const [figDrag, setFigDrag] = useState<{
     fig: RenderedFigure;
     handle: "nw" | "ne" | "sw" | "se";
     ratio: number;
     snapped: boolean;
+    cropUrl: string | null;
   } | null>(null);
   const figDragRef = useRef<{
     pointerId: number;
@@ -254,6 +256,7 @@ export function PdfPageSurface({
     const fetchRaster = () => {
       scheduler.bitmap(build, epoch, page, fingerprint, requested).then(next => {
         if (live) {
+          figCropRef.current = null;
           setBitmap({ image: next, key });
           setFailed(false);
           onRenderedBuild?.(page, build, fingerprint);
@@ -356,6 +359,30 @@ export function PdfPageSurface({
     return best;
   }
 
+  function cropFigureFromCanvas(box: BBox): string | null {
+    const src = canvas.current;
+    if (!src || src.width <= 0 || src.height <= 0 || size[0] <= 0 || size[1] <= 0) return null;
+    const [x0, y0, x1, y1] = box;
+    const sx = Math.max(0, Math.floor((x0 / size[0]) * src.width));
+    const sy = Math.max(0, Math.floor((y0 / size[1]) * src.height));
+    const ex = Math.min(src.width, Math.ceil((x1 / size[0]) * src.width));
+    const ey = Math.min(src.height, Math.ceil((y1 / size[1]) * src.height));
+    const sw = ex - sx;
+    const sh = ey - sy;
+    if (sw < 2 || sh < 2) return null;
+    try {
+      const off = document.createElement("canvas");
+      off.width = sw;
+      off.height = sh;
+      const ctx = off.getContext("2d");
+      if (!ctx) return null;
+      ctx.drawImage(src, sx, sy, sw, sh, 0, 0, sw, sh);
+      return off.toDataURL("image/png");
+    } catch {
+      return null;
+    }
+  }
+
   function startFigDrag(event: PointerEvent<HTMLButtonElement>, fig: RenderedFigure, handle: "nw" | "ne" | "sw" | "se") {
     if (event.button !== 0 || !interactive) return;
     event.preventDefault();
@@ -365,6 +392,9 @@ export function PdfPageSurface({
     const origH = Math.max(4, y1 - y0);
     const tw = Math.max(80, fig.textwidth_bp || size[0] * 0.72);
     const initRatio = Math.min(1, Math.max(0.15, fig.current_ratio || origW / tw));
+    const cropKey = `${fig.id}:${fig.box_bp.join(",")}`;
+    const cropUrl = figCropRef.current?.key === cropKey ? figCropRef.current.dataUrl : cropFigureFromCanvas(fig.box_bp);
+    if (cropUrl) figCropRef.current = { key: cropKey, dataUrl: cropUrl };
     figDragRef.current = {
       pointerId: event.pointerId,
       fig,
@@ -377,7 +407,7 @@ export function PdfPageSurface({
       ratio: initRatio,
     };
     event.currentTarget.setPointerCapture(event.pointerId);
-    setFigDrag({ fig, handle, ratio: initRatio, snapped: false });
+    setFigDrag({ fig, handle, ratio: initRatio, snapped: false, cropUrl });
     onDraggingFigureChange?.(true);
   }
 
@@ -401,7 +431,7 @@ export function PdfPageSurface({
     }
     ratio = Math.round(ratio * 100) / 100;
     cur.ratio = ratio;
-    setFigDrag(prev => (prev && prev.ratio === ratio && prev.snapped === snapped ? prev : { fig: cur.fig, handle: cur.handle, ratio, snapped }));
+    setFigDrag(prev => (prev && prev.ratio === ratio && prev.snapped === snapped ? prev : { fig: cur.fig, handle: cur.handle, ratio, snapped, cropUrl: prev?.cropUrl ?? null }));
   }
 
   function endFigDrag(event: PointerEvent<HTMLButtonElement>) {
@@ -671,16 +701,17 @@ export function PdfPageSurface({
       {(() => {
         const selectedFig = selectedFigureId ? figures?.find(f => f.id === selectedFigureId) : undefined;
         if (!selectedFig) return null;
-        const [x0, y0, x1, y1] = selectedFig.box_bp;
-        const origW = Math.max(4, x1 - x0);
-        const origH = Math.max(4, y1 - y0);
         const activeDrag = figDrag?.fig.id === selectedFig.id ? figDrag : null;
         const activePending = !activeDrag && pendingResize?.id === selectedFig.id ? pendingResize : null;
+        const baseBox = activePending ? activePending.origBox : selectedFig.box_bp;
+        const [x0, y0, x1, y1] = baseBox;
+        const origW = Math.max(4, x1 - x0);
+        const origH = Math.max(4, y1 - y0);
         const previewRatio = activeDrag?.ratio ?? activePending?.targetRatio;
         let frame: Rect = [x0, y0, origW, origH];
         if (previewRatio !== undefined) {
           const tw = Math.max(80, selectedFig.textwidth_bp || size[0] * 0.72);
-          const baseRatio = selectedFig.current_ratio || origW / tw;
+          const baseRatio = activePending ? activePending.origRatio : (selectedFig.current_ratio || origW / tw);
           const scale = previewRatio / Math.max(0.05, baseRatio);
           const liveW = origW * scale;
           const liveH = origH * scale;
@@ -688,6 +719,19 @@ export function PdfPageSurface({
           const cy = (y0 + y1) / 2;
           frame = [cx - liveW / 2, cy - liveH / 2, liveW, liveH];
         }
+        let cropUrl: string | null = null;
+        if (activeDrag) {
+          cropUrl = activeDrag.cropUrl;
+        } else if (activePending && !activePending.replacing) {
+          const cropKey = `${selectedFig.id}:${baseBox.join(",")}`;
+          if (figCropRef.current?.key === cropKey) {
+            cropUrl = figCropRef.current.dataUrl;
+          } else {
+            cropUrl = cropFigureFromCanvas(baseBox);
+            if (cropUrl) figCropRef.current = { key: cropKey, dataUrl: cropUrl };
+          }
+        }
+        const showLivePixelResize = Boolean((activeDrag || (activePending && !activePending.replacing)) && cropUrl);
         const unit = selectedFig.width_unit && selectedFig.width_unit !== "scale" ? selectedFig.width_unit : "\\textwidth";
         const handles: readonly { id: "nw" | "ne" | "sw" | "se"; cls: string }[] = [
           { id: "nw", cls: "-top-1 -left-1 cursor-nwse-resize" },
@@ -695,47 +739,74 @@ export function PdfPageSurface({
           { id: "sw", cls: "-bottom-1 -left-1 cursor-nesw-resize" },
           { id: "se", cls: "-bottom-1 -right-1 cursor-nwse-resize" },
         ];
+        const maskRect: Rect = [Math.max(0, x0 - 1), Math.max(0, y0 - 1), Math.min(size[0], origW + 2), Math.min(size[1], origH + 2)];
         return (
-          <div
-            data-pdf-control=""
-            className={`pointer-events-none absolute z-10 border-[1.5px] ${
-              activePending
-                ? "border-dashed border-brand/80 bg-brand/8 transition-[left,top,width,height] duration-150"
-                : "border-brand bg-brand/6"
-            }`}
-            style={position(frame, size)}
-          >
-            {!activePending && handles.map(h => (
-              <button
-                key={h.id}
-                type="button"
+          <>
+            {showLivePixelResize && (
+              <div
+                aria-hidden
                 data-pdf-control=""
-                aria-label="拖拽调整图像宽度"
-                onPointerDown={e => startFigDrag(e, selectedFig, h.id)}
-                onPointerMove={moveFigDrag}
-                onPointerUp={endFigDrag}
-                onLostPointerCapture={() => {
-                  if (figDragRef.current) {
-                    figDragRef.current = null;
-                    setFigDrag(null);
-                    onDraggingFigureChange?.(false);
-                  }
-                }}
-                className={`pointer-events-auto absolute size-2 rounded-[2px] border-[1.5px] border-brand bg-card shadow-xs ${h.cls}`}
+                className="pointer-events-none absolute z-[9] bg-white"
+                style={position(maskRect, size)}
               />
-            ))}
-            {activeDrag && (
-              <div className="pointer-events-none absolute -top-7 left-1/2 -translate-x-1/2 rounded-md border border-brand/50 bg-popover/96 px-2 py-0.5 font-mono text-[11px] font-medium whitespace-nowrap tabular-nums text-brand shadow-md">
-                {activeDrag.ratio >= 0.995 ? `1.00${unit}` : `${activeDrag.ratio.toFixed(2)}${unit}`} ({Math.round(activeDrag.ratio * 100)}%)
-              </div>
             )}
-            {activePending && (
-              <div className="pointer-events-none absolute -top-7 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-brand/45 bg-popover/96 px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap tabular-nums text-brand shadow-md">
-                <span className="size-1.5 animate-pulse rounded-full bg-brand" />
-                <span>{activePending.replacing ? "替换中…" : `调整中… ${Math.round(activePending.targetRatio * 100)}%`}</span>
-              </div>
-            )}
-          </div>
+            <div
+              data-pdf-control=""
+              className={`pointer-events-none absolute z-10 ${
+                showLivePixelResize
+                  ? activePending
+                    ? "border border-brand/60 bg-white shadow-[0_4px_14px_rgba(0,0,0,0.08)] transition-[left,top,width,height] duration-150"
+                    : "border-[1.5px] border-brand bg-white shadow-[0_6px_20px_rgba(0,0,0,0.12)]"
+                  : activePending
+                    ? "border-[1.5px] border-dashed border-brand/80 bg-brand/8 transition-[left,top,width,height] duration-150"
+                    : "border-[1.5px] border-brand bg-brand/6"
+              }`}
+              style={position(frame, size)}
+            >
+              {showLivePixelResize && cropUrl && (
+                <img
+                  src={cropUrl}
+                  alt=""
+                  draggable={false}
+                  className="pointer-events-none block size-full object-fill select-none"
+                />
+              )}
+              {!activePending && handles.map(h => (
+                <button
+                  key={h.id}
+                  type="button"
+                  data-pdf-control=""
+                  aria-label="拖拽调整图像宽度"
+                  onPointerDown={e => startFigDrag(e, selectedFig, h.id)}
+                  onPointerMove={moveFigDrag}
+                  onPointerUp={endFigDrag}
+                  onLostPointerCapture={() => {
+                    if (figDragRef.current) {
+                      figDragRef.current = null;
+                      setFigDrag(null);
+                      onDraggingFigureChange?.(false);
+                    }
+                  }}
+                  className={`pointer-events-auto absolute size-2 rounded-[2px] border-[1.5px] border-brand bg-card shadow-xs ${h.cls}`}
+                />
+              ))}
+              {activeDrag && (
+                <div className="pointer-events-none absolute -top-7 left-1/2 -translate-x-1/2 rounded-md border border-brand/50 bg-popover/96 px-2 py-0.5 font-mono text-[11px] font-medium whitespace-nowrap tabular-nums text-brand shadow-md">
+                  {activeDrag.ratio >= 0.995 ? `1.00${unit}` : `${activeDrag.ratio.toFixed(2)}${unit}`} ({Math.round(activeDrag.ratio * 100)}%)
+                </div>
+              )}
+              {activePending && (
+                <div className={
+                  showLivePixelResize
+                    ? "pointer-events-none absolute top-1.5 right-1.5 flex items-center gap-1 rounded-full border border-brand/35 bg-popover/92 px-2 py-0.5 text-[10px] font-medium whitespace-nowrap text-brand shadow-xs"
+                    : "pointer-events-none absolute -top-7 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-brand/45 bg-popover/96 px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap tabular-nums text-brand shadow-md"
+                }>
+                  <span className="size-1.5 animate-pulse rounded-full bg-brand" />
+                  <span>{activePending.replacing ? "替换中…" : "同步中…"}</span>
+                </div>
+              )}
+            </div>
+          </>
         );
       })()}
       {liveRibbons.map((ribbon, i) => (

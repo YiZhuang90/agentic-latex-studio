@@ -19,7 +19,7 @@ import { Switch } from "./components/ui/switch";
 import { Tabs, TabsList, TabsTrigger } from "./components/ui/tabs";
 import { Textarea } from "./components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./components/ui/tooltip";
-import type { AgentFixItem, AgyProjectItem, Anchor, Annotation, CheckpointEntry, CheckpointListResponse, ExportMode, ExportResponse, FixDiagnosticsResponse, Focus, InsertAnchor, InsertKind, LocalReplacementItem, ParagraphEditAnchor, ProjectListResponse, Projection, ProofreadCategory, ProofreadResponse, Rect, RenderedFigure, RenderedRemark, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, WarningItem, Word } from "./lib/contracts";
+import type { AgentFixItem, AgyProjectItem, Anchor, Annotation, BBox, CheckpointEntry, CheckpointListResponse, ExportMode, ExportResponse, FixDiagnosticsResponse, Focus, InsertAnchor, InsertKind, LocalReplacementItem, ParagraphEditAnchor, ProjectListResponse, Projection, ProofreadCategory, ProofreadResponse, Rect, RenderedFigure, RenderedRemark, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, WarningItem, Word } from "./lib/contracts";
 import { CitationEditor, VisualMathEditor } from "./lib/mathEdit";
 import { CrossRefEditor, InPlaceParagraphEditor, MixedProseEditor } from "./lib/proseEdit";
 import { Scheduler } from "./lib/scheduler";
@@ -345,6 +345,8 @@ function Studio() {
     file: string;
     line: number;
     page: number;
+    origBox: BBox;
+    origRatio: number;
     targetRatio: number;
     fromBuildId: string | null;
     fromPageFp: string;
@@ -1494,11 +1496,15 @@ function Studio() {
     const fromBuildId = doc.build_id;
     const fromPageFp = doc.page_fps?.[fig.page - 1] ?? "";
     const targetRatio = patch.new_width_ratio ?? fig.current_ratio;
+    const origW = Math.max(4, fig.box_bp[2] - fig.box_bp[0]);
+    const tw = Math.max(80, fig.textwidth_bp || 380);
     setPendingFigureResize({
       id: fig.id,
       file: fig.file,
       line: fig.line,
       page: fig.page,
+      origBox: fig.box_bp,
+      origRatio: fig.current_ratio || origW / tw,
       targetRatio,
       fromBuildId,
       fromPageFp,
@@ -2348,7 +2354,13 @@ function Studio() {
                 figures={pageFigures}
                 selectedFigureId={pageSelectedFig?.id}
                 pendingResize={pendingFigureResize && pendingFigureResize.page === target
-                  ? { id: pendingFigureResize.id, targetRatio: pendingFigureResize.targetRatio, replacing: pendingFigureResize.replacing }
+                  ? {
+                    id: pendingFigureResize.id,
+                    origBox: pendingFigureResize.origBox,
+                    origRatio: pendingFigureResize.origRatio,
+                    targetRatio: pendingFigureResize.targetRatio,
+                    replacing: pendingFigureResize.replacing,
+                  }
                   : undefined}
                 onRenderedBuild={(renderedPage, renderedBuildId, renderedFp) => {
                   setPendingFigureResize(prev => {

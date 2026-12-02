@@ -679,7 +679,7 @@ function escapeHtml(text: string): string {
     .replace(/"/g, "&quot;");
 }
 
-function renderNodesToHtml(nodes: MathNode[]): string {
+function renderNodesToHtml(nodes: MathNode[], compact = false): string {
   return nodes.map(node => {
     switch (node.kind) {
       case "leaf": {
@@ -687,38 +687,42 @@ function renderNodesToHtml(nodes: MathNode[]): string {
         return `<span class="${cls}">${escapeHtml(node.value.replace(/^-/, "−"))}</span>`;
       }
       case "op":
-        return `<span class="not-italic ${node.spaced ? "mx-0.5" : ""}">${escapeHtml(node.glyph)}</span>`;
+        return `<span class="not-italic ${node.spaced ? (compact ? "mx-[0.14em]" : "mx-0.5") : ""}">${escapeHtml(node.glyph)}</span>`;
       case "symbol":
         return `<span class="${node.italic ? "italic" : "not-italic"}">${escapeHtml(node.glyph)}</span>`;
       case "macro":
-        return renderNodesToHtml(node.expansion);
+        return renderNodesToHtml(node.expansion, compact);
       case "space":
-        return `<span class="inline-block w-0.5"></span>`;
+        return compact ? "&#8201;" : `<span class="inline-block w-0.5"></span>`;
       case "script": {
-        const base = renderNodesToHtml([node.base]);
+        const base = renderNodesToHtml([node.base], compact);
         if (node.sub && node.sup) {
-          return `<span class="inline-flex items-baseline whitespace-nowrap">${base}<span class="inline-flex flex-col leading-none text-[0.72em] ml-[1px]"><sup>${renderNodesToHtml(node.sup)}</sup><sub>${renderNodesToHtml(node.sub)}</sub></span></span>`;
+          return `<span class="inline-flex items-baseline whitespace-nowrap">${base}<span class="inline-flex flex-col leading-none text-[0.72em] ml-[1px]"><sup>${renderNodesToHtml(node.sup, compact)}</sup><sub>${renderNodesToHtml(node.sub, compact)}</sub></span></span>`;
         }
         if (node.sup) {
-          return `<span class="inline-flex items-baseline whitespace-nowrap">${base}<sup class="relative -top-1 text-[0.75em] leading-none ml-[0.5px]">${renderNodesToHtml(node.sup)}</sup></span>`;
+          return compact
+            ? `${base}<sup class="text-[0.72em] leading-none align-[0.35em]">${renderNodesToHtml(node.sup, compact)}</sup>`
+            : `<span class="inline-flex items-baseline whitespace-nowrap">${base}<sup class="relative -top-1 text-[0.75em] leading-none ml-[0.5px]">${renderNodesToHtml(node.sup, compact)}</sup></span>`;
         }
         if (node.sub) {
-          return `<span class="inline-flex items-baseline whitespace-nowrap">${base}<sub class="relative -bottom-0.5 text-[0.75em] leading-none ml-[0.5px]">${renderNodesToHtml(node.sub)}</sub></span>`;
+          return compact
+            ? `${base}<sub class="text-[0.72em] leading-none align-[-0.22em]">${renderNodesToHtml(node.sub, compact)}</sub>`
+            : `<span class="inline-flex items-baseline whitespace-nowrap">${base}<sub class="relative -bottom-0.5 text-[0.75em] leading-none ml-[0.5px]">${renderNodesToHtml(node.sub, compact)}</sub></span>`;
         }
         return base;
       }
       case "frac":
-        return `<span class="inline-flex flex-col items-center align-middle leading-none mx-0.5 text-[0.82em]"><span class="px-0.5">${renderNodesToHtml(node.num)}</span><span class="h-px w-full bg-current opacity-80 my-[1px]"></span><span class="px-0.5">${renderNodesToHtml(node.den)}</span></span>`;
+        return `<span class="inline-flex flex-col items-center align-middle leading-none mx-0.5 text-[0.82em]"><span class="px-0.5">${renderNodesToHtml(node.num, compact)}</span><span class="h-px w-full bg-current opacity-80 my-[1px]"></span><span class="px-0.5">${renderNodesToHtml(node.den, compact)}</span></span>`;
       case "sqrt": {
-        const idx = node.index ? `<sup class="text-[0.65em] mr-[1px]">${renderNodesToHtml(node.index)}</sup>` : "";
-        return `<span class="inline-flex items-baseline whitespace-nowrap">${idx}<span>√</span><span class="border-t border-current px-0.5">${renderNodesToHtml(node.body)}</span></span>`;
+        const idx = node.index ? `<sup class="text-[0.65em] mr-[1px]">${renderNodesToHtml(node.index, compact)}</sup>` : "";
+        return `<span class="inline-flex items-baseline whitespace-nowrap">${idx}<span>√</span><span class="border-t border-current px-0.5">${renderNodesToHtml(node.body, compact)}</span></span>`;
       }
       case "style":
-        return `<span class="${styleClassFor(node.cmd)}">${renderNodesToHtml(node.body)}</span>`;
+        return `<span class="${styleClassFor(node.cmd)}">${renderNodesToHtml(node.body, compact)}</span>`;
       case "paren": {
         const left = DELIM_DISPLAY[node.open] ?? node.open;
         const right = DELIM_DISPLAY[node.close] ?? node.close;
-        return `${escapeHtml(left)}${renderNodesToHtml(node.body)}${escapeHtml(right)}`;
+        return `${escapeHtml(left)}${renderNodesToHtml(node.body, compact)}${escapeHtml(right)}`;
       }
       case "raw":
         return `<span class="font-mono text-[0.85em]">${escapeHtml(node.raw)}</span>`;
@@ -726,10 +730,10 @@ function renderNodesToHtml(nodes: MathNode[]): string {
   }).join("");
 }
 
-export function renderMathPreviewHtml(inner: string, macros: Record<string, string> = {}): string {
+export function renderMathPreviewHtml(inner: string, macros: Record<string, string> = {}, compact = false): string {
   const parsed = parseMathAst(inner, macros);
   if (!parsed.nodes.length) return escapeHtml(inner);
-  return renderNodesToHtml(parsed.nodes);
+  return renderNodesToHtml(parsed.nodes, compact);
 }
 
 /* -------------------------------------------------------------------------- */

@@ -2440,7 +2440,7 @@ class PDFTests(TemporaryCase):
         self.assertEqual(pa["available_cites"][0]["key"], "hof2008")
         self.assertLess(elapsed_ms, 500.0)
 
-        # 2. Scoped \section{...} and \caption{...} return inner brace content cleanly
+        # 2. Scoped \section{...} and \caption{...} return inner brace content + typography/prefix metadata
         res_sec = dispatch(studio, "tools/call", {
             "name": "latex_studio_app_action",
             "arguments": {
@@ -2451,8 +2451,17 @@ class PDFTests(TemporaryCase):
                 "clicked_word": "Introduction",
             },
         })
-        self.assertTrue(res_sec["structuredContent"]["direct_editable"])
-        self.assertEqual(res_sec["structuredContent"]["tex_snippet"], "Introduction Heading")
+        sec_pa = res_sec["structuredContent"]
+        self.assertTrue(sec_pa["direct_editable"])
+        self.assertEqual(sec_pa["tex_snippet"], "Introduction Heading")
+        self.assertEqual(sec_pa["block_kind"], "heading")
+        self.assertFalse(sec_pa["is_page_slice"])
+        self.assertEqual(sec_pa["prefix_text"].strip(), "1")
+        self.assertTrue(sec_pa["prefix_text"].endswith(" "))
+        self.assertEqual(sec_pa["font_weight"], "bold")
+        self.assertEqual(sec_pa["font_style"], "normal")
+        self.assertIn(sec_pa["text_align"], ("left", "center"))
+        self.assertEqual(sec_pa["first_line_indent_bp"], 0.0)
 
         res_cap = dispatch(studio, "tools/call", {
             "name": "latex_studio_app_action",
@@ -2464,11 +2473,17 @@ class PDFTests(TemporaryCase):
                 "clicked_word": "experimental",
             },
         })
-        self.assertTrue(res_cap["structuredContent"]["direct_editable"])
+        cap_pa = res_cap["structuredContent"]
+        self.assertTrue(cap_pa["direct_editable"])
         self.assertEqual(
-            res_cap["structuredContent"]["tex_snippet"],
+            cap_pa["tex_snippet"],
             "Caption text describing the experimental setup.",
         )
+        self.assertEqual(cap_pa["block_kind"], "caption")
+        self.assertFalse(cap_pa["is_page_slice"])
+        self.assertEqual(cap_pa["prefix_text"], "Figure 1: ")
+        self.assertIn(cap_pa["text_align"], ("left", "center", "justify"))
+        self.assertEqual(cap_pa["first_line_indent_bp"], 0.0)
 
         # 3. Sequential debounced direct_edit saves using returned source_sha256 + edit_span never hit stale SHA
         with patch.object(studio, "build") as spy_build:
@@ -2504,6 +2519,111 @@ class PDFTests(TemporaryCase):
             self.assertFalse(r_d2.get("isError"), r_d2)
             self.assertIn("decaying turbulent puffs", tex.read_text(encoding="utf-8"))
             self.assertEqual(spy_build.call_count, 2)
+
+    def test_resolve_paragraph_edit_cross_page_slicing_and_direct_edit(self):
+        from server.mcp_server import dispatch
+
+        ws = self.directory / "cross_page_ws"
+        ws.mkdir()
+        tex = ws / "paper.tex"
+        tex.write_text(
+            "\\documentclass{article}\n"
+            "\\usepackage[a4paper,margin=2.5cm]{geometry}\n"
+            "\\newcommand{\\Rey}{\\mathit{Re}}\n"
+            "\\begin{document}\n"
+            "\\section{Introduction}\n"
+            "\\vspace*{20.8cm}\n"
+            "Alpha opening sentence establishes baseline transition behavior in straight pipes at $\\Rey = 2040$ across long domains. "
+            "Beta second sentence examines localized turbulent puffs undergoing spontaneous splitting near critical Reynolds numbers. "
+            "Gamma third sentence compares straight pipe lifetime statistics with weak helical curvature effects reported previously. "
+            "Delta fourth sentence highlights viscous dissipation balance inside coherent vortical structures along the wall. "
+            "Epsilon fifth sentence measures downstream advection speed and spatial intermittency across twenty pipe diameters. "
+            "Zeta sixth sentence introduces secondary Dean circulation that modifies the near-wall shear distribution strongly. "
+            "Eta seventh sentence records pressure drop fluctuations during repeated puff interactions in curved ducts. "
+            "Theta eighth sentence concludes the opening overview with asymptotic scaling predictions for laminarization.\n\n"
+            "Second indented paragraph on page two verifies accurate first-line indentation detection without cross-page slicing. "
+            "Additional text ensures this paragraph wraps onto at least two rendered lines on page two.\n"
+            "\\end{document}\n",
+            encoding="utf-8",
+        )
+        studio = Studio(self.directory / "cross_page_data")
+        self.addCleanup(studio.close)
+        studio.select(tex, "normal")
+        b1 = studio.build(tex, wait=True, origin="app")
+        self.assertEqual(b1["status"], "ok")
+        snap = studio.snapshot_for(tex, "normal")
+
+        with fitz.open(stream=snap.pdf, filetype="pdf") as doc:
+            self.assertGreaterEqual(len(doc), 2, "Expected paragraph to span across 2 pages")
+            r_p1 = doc[0].search_for("Alpha")[0]
+            r_p2_cont = doc[1].search_for("laminarization")[0]
+            r_p2_ind = doc[1].search_for("Second")[0]
+
+        def resolve_at(pg: int, rect: fitz.Rect, word: str) -> dict:
+            res = dispatch(studio, "tools/call", {
+                "name": "latex_studio_app_action",
+                "arguments": {
+                    "action": "resolve_paragraph_edit", "tex_path": str(tex),
+                    "page": pg,
+                    "x_bp": (rect.x0 + rect.x1) * 0.5,
+                    "y_bp": (rect.y0 + rect.y1) * 0.5,
+                    "clicked_word": word,
+                },
+            })
+            self.assertFalse(res.get("isError"), res)
+            return res["structuredContent"]
+
+        pa1 = resolve_at(1, r_p1, "Alpha")
+        pa2 = resolve_at(2, r_p2_cont, "Theta")
+        pa2_ind = resolve_at(2, r_p2_ind, "Second")
+
+        # Page 1 bottom half: clipped strictly to Page 1's rendered text, brace-balanced, excludes Page 2 tail
+        self.assertTrue(pa1["direct_editable"], pa1)
+        self.assertTrue(pa1["is_page_slice"], pa1)
+        self.assertEqual(pa1["block_kind"], "prose")
+        self.assertIn("Alpha opening", pa1["tex_snippet"])
+        self.assertIn(r"$\Rey = 2040$", pa1["tex_snippet"])
+        self.assertNotIn("Theta eighth", pa1["tex_snippet"])
+        self.assertEqual(pa1["tex_snippet"].count("{"), pa1["tex_snippet"].count("}"))
+        self.assertEqual(pa1["tex_snippet"].count("$") % 2, 0)
+
+        # Page 2 top continuation half: clipped strictly to Page 2, indent forced to 0.0, non-overlapping with P1
+        self.assertTrue(pa2["direct_editable"], pa2)
+        self.assertTrue(pa2["is_page_slice"], pa2)
+        self.assertEqual(pa2["first_line_indent_bp"], 0.0)
+        self.assertEqual(pa2["block_kind"], "prose")
+        self.assertIn("Theta eighth", pa2["tex_snippet"])
+        self.assertNotIn("Alpha opening", pa2["tex_snippet"])
+        self.assertGreaterEqual(pa2["edit_span"]["start"], pa1["edit_span"]["end"])
+        self.assertEqual(pa2["tex_snippet"].count("{"), pa2["tex_snippet"].count("}"))
+        self.assertEqual(pa2["tex_snippet"].count("$") % 2, 0)
+
+        # Page 2 normal indented paragraph: not a page slice, positive indentation
+        self.assertTrue(pa2_ind["direct_editable"], pa2_ind)
+        self.assertFalse(pa2_ind["is_page_slice"], pa2_ind)
+        self.assertGreater(pa2_ind["first_line_indent_bp"], 8.0)
+
+        # Editing Page 1's slice leaves Page 2's continuation half completely intact and recompiles cleanly
+        repl = pa1["tex_snippet"].replace("Alpha opening sentence", "Alpha revised opening sentence")
+        with patch.object(studio, "build"):
+            ed = dispatch(studio, "tools/call", {
+                "name": "latex_studio_app_direct_edit",
+                "arguments": {
+                    "tex_path": str(tex),
+                    "target_file": pa1["file"],
+                    "source_sha256": pa1["source_sha256"],
+                    "edit_span": [pa1["edit_span"]["start"], pa1["edit_span"]["end"]],
+                    "original_snippet": pa1["tex_snippet"],
+                    "replacement": repl,
+                },
+            })
+        self.assertFalse(ed.get("isError"), ed)
+        updated = tex.read_text(encoding="utf-8")
+        self.assertIn("Alpha revised opening sentence", updated)
+        self.assertIn("Theta eighth sentence concludes the opening overview", updated)
+        b2 = studio.build(tex, wait=True, origin="app")
+        self.assertEqual(b2["status"], "ok")
+        self.assertEqual(b2.get("error_count", 0), 0)
 
     def test_fix_diagnostics_batch_descending_spans_preamble_and_agent_prompt(self):
         from server.mcp_server import dispatch

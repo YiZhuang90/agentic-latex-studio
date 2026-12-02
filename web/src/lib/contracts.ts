@@ -52,6 +52,12 @@ export interface ParagraphEditAnchor {
   line_height_bp: number;
   first_line_indent_bp: number;
   caret_text_offset: number;
+  is_page_slice?: boolean;
+  block_kind?: "prose" | "heading" | "caption" | "title";
+  prefix_text?: string;
+  font_weight?: "bold" | "normal";
+  font_style?: "italic" | "normal";
+  text_align?: "center" | "left" | "justify";
   available_cites?: CiteOption[];
   available_labels?: LabelOption[];
   math_macros?: Record<string, string>;
