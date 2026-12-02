@@ -25,8 +25,8 @@ from server.compiler import Compiler, file_stamp, read
 from server.differ import read_revision, write_diff
 from server.layout_guard import alert_delta, analyze_layout
 from server.projects import (
-    ProjectRegistry, data_dir, find_project_root, read_manifest,
-    resolve_conversation_workspace, uri_or_path_to_dir,
+    ProjectRegistry, data_dir, detect_active_agy_workspace, find_project_root,
+    read_manifest, resolve_conversation_workspace, uri_or_path_to_dir,
 )
 from server.renderer import Renderer
 from server.superpowers import TITLES, SuperpowerEngine, manuscript_sources
@@ -245,8 +245,40 @@ def _extract_meta_workspace_dir(meta):
     return None
 
 
+def _ensure_preamble_packages(source_text, replacement):
+    needs_ulem = r"\sout{" in replacement
+    needs_xcolor = (r"\textcolor{" in replacement or r"\color{" in replacement)
+    if not needs_ulem and not needs_xcolor:
+        return source_text, False
+    doc_match = re.search(r"(?m)^(?![ \t]*%)([^\r\n]*?)\\begin\s*\{document\}", source_text)
+    if not doc_match:
+        return source_text, False
+    insert_pos = doc_match.start()
+    preamble = source_text[:insert_pos]
+    preamble_uncommented = "\n".join(
+        re.sub(r"(?<!\\)%.*$", "", ln) for ln in preamble.splitlines()
+    )
+    to_add = []
+    if needs_ulem:
+        has_ulem = bool(re.search(r"\\usepackage(?:\[[^\]]*\])?\{[^}]*\bulem\b[^}]*\}", preamble_uncommented))
+        has_sout_def = bool(re.search(r"\\(?:re|provide)?newcommand\*?\s*\{?\s*\\sout\b|\\def\s*\\sout\b", preamble_uncommented))
+        if not has_ulem and not has_sout_def:
+            to_add.append(r"\usepackage[normalem]{ulem}")
+    if needs_xcolor:
+        has_color = bool(re.search(r"\\usepackage(?:\[[^\]]*\])?\{[^}]*\bx?color\b[^}]*\}", preamble_uncommented))
+        if not has_color:
+            to_add.append(r"\usepackage{xcolor}")
+    if not to_add:
+        return source_text, False
+    eol = "\r\n" if "\r\n" in source_text else "\n"
+    block = eol.join(to_add) + eol
+    if insert_pos > 0 and source_text[insert_pos - 1] not in ("\n", "\r"):
+        block = eol + block
+    return source_text[:insert_pos] + block + source_text[insert_pos:], True
+
+
 class Studio:
-    def __init__(self, directory, rpc_sender=None):
+    def __init__(self, directory, rpc_sender=None, *, allow_active_detect=False):
         self.directory = Path(directory)
         self.renderer = Renderer(directory)
         self.compiler = Compiler(directory)
@@ -254,6 +286,7 @@ class Studio:
         self.checkpoints = Checkpoints(directory)
         self.projects = ProjectRegistry(directory)
         self.superpowers = SuperpowerEngine()
+        self.allow_active_detect = bool(allow_active_detect)
         self.build_submission = RLock()
         self.lock = RLock()
         self.seq = int(time.time() * 1000)
@@ -359,6 +392,12 @@ class Studio:
         roots = self.query_client_roots()
         if len(roots) == 1:
             return str(roots[0])
+        if len(roots) > 1:
+            return None
+        if self.allow_active_detect:
+            detected = detect_active_agy_workspace()
+            if detected is not None and not _is_excluded_workspace(detected):
+                return str(detected)
         return None
 
     def _session_file(self):
@@ -513,6 +552,7 @@ class Studio:
         scoped_files = None
         bound_workspace = None
         trigger_auto = None
+        trigger_initial = None
         mounted = None
         cleaned_ws = _clean_path_arg(workspace_dir) if workspace_dir else ""
         if not cleaned_ws and not tex_path and not override_path:
@@ -557,7 +597,18 @@ class Studio:
                         record.last_attempted["normal"] = sig
                         trigger_auto = path
                         busy = True
-            state = {"changed": since_seq != self.seq or include_text_layer or bool(trigger_auto),
+            elif (
+                isolated and mounted and mode == "normal" and not busy
+                and self.snapshot_for(mounted, "normal") is None
+                and (auto_compile or self.allow_active_detect)
+            ):
+                record = self.documents.setdefault(mounted, Document())
+                sig = self.source_sig(mounted, "normal")
+                if sig != record.last_attempted.get("normal"):
+                    record.last_attempted["normal"] = sig
+                    trigger_initial = mounted
+                    busy = True
+            state = {"changed": since_seq != self.seq or include_text_layer or bool(trigger_auto) or bool(trigger_initial),
                      "state_seq": self.seq, "stale_source": stale, "build_in_progress": busy}
             if path:
                 checkpoint_status = self.checkpoints.status(path)
@@ -584,6 +635,8 @@ class Studio:
             recent_files = [str(p) for p in self.documents if p.is_file()] if not isolated and not bound_workspace else []
         if trigger_auto is not None:
             self.build(trigger_auto, activate=False, background=True, origin="auto", expected_sig=sig)
+        elif trigger_initial is not None:
+            self.build(trigger_initial, activate=False, background=True, origin="auto")
         if isolated:
             if bound_workspace:
                 bound_resolved = Path(bound_workspace).resolve()
@@ -1223,14 +1276,27 @@ class Studio:
                 with self.lock:
                     self.documents.setdefault(main_path, Document())
                     return "源码片段未变更", self.public_doc(main_path, "normal")
+            new_decoded = decoded[:start] + normalized + decoded[end:]
+            main_preamble_update = None
+            if file_path == main_path:
+                new_decoded, _ = _ensure_preamble_packages(new_decoded, normalized)
+            elif r"\sout{" in normalized or r"\textcolor{" in normalized or r"\color{" in normalized:
+                try:
+                    main_raw = main_path.read_bytes()
+                    main_decoded, main_enc = decode_source(main_raw)
+                    updated_main_decoded, preamble_changed = _ensure_preamble_packages(main_decoded, normalized)
+                    if preamble_changed:
+                        main_preamble_update = (main_raw, updated_main_decoded.encode(main_enc))
+                except (OSError, UnicodeEncodeError):
+                    main_preamble_update = None
             try:
-                updated = (decoded[:start] + normalized + decoded[end:]).encode(encoding)
+                updated = new_decoded.encode(encoding)
             except UnicodeEncodeError as exc:
                 raise ValueError("替换文本包含源码编码无法保存的字符") from exc
             with self.lock:
                 record = self.documents.get(main_path)
                 dependencies = tuple(record.dependencies.get("normal", ())) if record else ()
-            checkpoint_files = (*dependencies, file_path)
+            checkpoint_files = (*dependencies, file_path, *((main_path,) if main_preamble_update else ()))
             self.checkpoints.record(main_path, checkpoint_files, origin="auto")
             with tempfile.NamedTemporaryFile(dir=file_path.parent, prefix=f".latex-studio-edit-{os.getpid()}-",
                                              suffix=".tmp", delete=False) as stream:
@@ -1242,6 +1308,17 @@ class Studio:
                 retry_file_op(lambda: os.replace(tmp, file_path))
             finally:
                 tmp.unlink(missing_ok=True)
+            if main_preamble_update is not None:
+                expected_main_raw, main_updated_bytes = main_preamble_update
+                with tempfile.NamedTemporaryFile(dir=main_path.parent, prefix=f".latex-studio-edit-{os.getpid()}-",
+                                                 suffix=".tmp", delete=False) as mstream:
+                    mtmp = Path(mstream.name)
+                try:
+                    mtmp.write_bytes(main_updated_bytes)
+                    if main_path.read_bytes() == expected_main_raw:
+                        retry_file_op(lambda: os.replace(mtmp, main_path))
+                finally:
+                    mtmp.unlink(missing_ok=True)
             self.checkpoints.record(main_path, checkpoint_files, origin="manual", label="直接修改源码")
             self.build(main_path, origin="app", note="直接改稿", wait=False)
         return "已保存修改并更新 PDF", self.public_doc(main_path, "normal")
@@ -1411,7 +1488,8 @@ def main():
                 output.flush()
 
     with redirect_stdout(sys.stderr):
-        studio = Studio(data_dir(), rpc_sender=write)
+        allow_active = os.environ.get("LATEX_STUDIO_DISABLE_ACTIVE_DETECT", "").strip() != "1"
+        studio = Studio(data_dir(), rpc_sender=write, allow_active_detect=allow_active)
 
         def invalid_number(value):
             raise ValueError(f"Invalid JSON number: {value}")

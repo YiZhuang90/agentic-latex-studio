@@ -52,6 +52,41 @@ export interface CiteOption {
   label: string;
   title?: string;
 }
+export type LabelCategory = "fig" | "tab" | "eq" | "sec" | "other";
+export interface RefItem {
+  index: number;
+  span_in_phrase: [number, number];
+  prefix: string;
+  cmd: string;
+  key: string;
+  number?: string;
+  target_page?: number;
+  category: LabelCategory;
+  title?: string;
+  file?: string;
+  line?: number;
+}
+export interface LabelOption {
+  key: string;
+  number?: string;
+  target_page?: number;
+  category: LabelCategory;
+  title?: string;
+  file?: string;
+  line?: number;
+}
+export interface StyleContext {
+  outer_span: [number, number];
+  outer_tex: string;
+  bold: boolean;
+  italic: boolean;
+  italic_cmd?: "emph" | "textit";
+  underline: boolean;
+  strike: boolean;
+  color: string;
+  color_syntax?: "textcolor" | "color_group";
+  is_note: boolean;
+}
 export interface Anchor {
   editable?: boolean;
   direct_editable?: boolean;
@@ -67,6 +102,10 @@ export interface Anchor {
   cite_cmd?: string;
   cite_keys?: string[];
   available_cites?: CiteOption[];
+  is_cross_ref?: boolean;
+  ref_items?: RefItem[];
+  available_labels?: LabelOption[];
+  style_context?: StyleContext;
   file: string;
   file_uri: string;
   line_start: number;

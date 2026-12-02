@@ -59,6 +59,10 @@ _TRAIL_AFFIL_RE = re.compile(r"(?<=[a-z\u00e0-\u024f])[0-9\u00b9\u00b2\u00b3\u20
 _PDF_HYPHEN_BREAK_RE = re.compile(r"([A-Za-z\u00C0-\u024F])-\s*[\r\n]+\s*([A-Za-z\u00C0-\u024F])")
 _CITE_CMD_RE = re.compile(r"^\\(cite[A-Za-z]*)\*?(?:\[[^\]]*\])*\{([^{}]+)\}$")
 _ANY_CITE_RE = re.compile(r"\\(cite[A-Za-z]*)\*?(?:\[[^\]]*\])*\{([^{}]+)\}")
+_REF_CMD_RE = re.compile(r"^\\((?:eq|page|auto|c|C)?ref)\*?\{([^{}]+)\}$")
+_ANY_REF_RE = re.compile(r"\\((?:eq|page|auto|c|C)?ref)\*?\{([^{}]+)\}")
+_LABEL_CAT_ORDER = {"fig": 0, "tab": 1, "eq": 2, "sec": 3, "other": 4}
+_LABEL_CAT_WORDS = {"fig": "figure", "tab": "table", "eq": "equation", "sec": "section", "other": ""}
 
 _SUPER_SUB_TRANS = str.maketrans({
     "⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4",
@@ -160,6 +164,8 @@ def _query_variants(query, *, in_float=False):
     else:
         add(base)
     for v in list(variants):
+        if len(v) >= 2 and ((v[0] == "[" and v[-1] == "]") or (v[0] == "(" and v[-1] == ")")):
+            add(v[1:-1])
         no_float = _FLOAT_LABEL_COLON_RE.sub("", v).strip()
         if no_float and no_float != v:
             add(no_float)
@@ -182,11 +188,13 @@ def normalize(file, root):
 
 def plain_text(value, strip_numbers=False):
     value = _fold_tex_accents(value)
+    value = value.replace("§", " section ")
     value = re.sub(
-        r"\\(?:begin|end|cite\w*|label|ref|eqref|aff|corresp|email|documentclass|usepackage|bibliographystyle|bibliography)\*?(?:\[[^]]*\])*\{[^{}]*\}",
+        r"\\(?:begin|end|cite\w*|label|ref|eqref|pageref|autoref|cref|Cref|aff|corresp|email|documentclass|usepackage|bibliographystyle|bibliography)\*?(?:\[[^]]*\])*\{[^{}]*\}",
         " ",
         value,
     )
+    value = re.sub(r"\\S(?![A-Za-z])", " section ", value)
     value = re.sub(r"\\and(?![A-Za-z])", " ", value)
     value = re.sub(r"\\[a-zA-Z@]+\*?", " ", value)
     value = re.sub(r"\bet\s+al\.?(?:\s*\(?\d{4}[a-z]?\)?)?", " ", value, flags=re.I)
@@ -194,6 +202,419 @@ def plain_text(value, strip_numbers=False):
     if strip_numbers:
         tokens = [t for t in tokens if not t.isdigit()]
     return " ".join(tokens)
+
+
+def _expand_refs_for_scoring(text, label_map=None):
+    if not text or ("ref{" not in text and r"\S" not in text):
+        return text
+
+    def repl(match):
+        cmd = match.group(1)
+        keys = [k.strip() for k in match.group(2).split(",") if k.strip()]
+        parts = []
+        for k in keys:
+            info = label_map.get(k) if label_map else None
+            num = info.get("number", "") if info else ""
+            cat_w = _LABEL_CAT_WORDS.get(info.get("category", "other"), "") if (info and cmd in ("autoref", "cref", "Cref")) else ""
+            piece = f"{cat_w} {num}".strip() if num else k.split(":")[-1]
+            if piece:
+                parts.append(piece)
+        return " " + " ".join(parts) + " "
+
+    out = _ANY_REF_RE.sub(repl, text)
+    out = re.sub(r"\\S(?![A-Za-z])", " section ", out)
+    return out
+
+
+def _clean_aux_group(text):
+    cleaned = _tex_accents_to_unicode(text)
+    cleaned = re.sub(r"\\(?:textup|textbf|textit|textrm|mathrm|mbox|text)\s*\{([^{}]*)\}", r"\1", cleaned)
+    cleaned = re.sub(r"\\[A-Za-z@]+\*?", " ", cleaned)
+    cleaned = re.sub(r"[{}]", "", cleaned)
+    return " ".join(cleaned.split()).strip()
+
+
+def _split_top_level_brace_groups(text):
+    groups = []
+    i = 0
+    n = len(text)
+    while i < n:
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        if text[i] == "{":
+            end_g = _scan_balanced_group(text, i, "{", "}")
+            groups.append(text[i + 1:end_g - 1])
+            i = end_g
+        else:
+            j = i
+            while j < n and text[j] != "{":
+                j += 1
+            tok = text[i:j].strip()
+            if tok:
+                groups.append(tok)
+            i = j
+    return groups
+
+
+def _clean_tex_title_snippet(text, max_len=120):
+    s = _tex_accents_to_unicode(text)
+    s = re.sub(r"\\(?:label|index|ref|eqref|cite\w*)\*?(?:\[[^\]]*\])*\{[^{}]*\}", "", s)
+    s = re.sub(r"\\(?:emph|textit|textbf|textrm|texttt|mathrm|mbox|text|note)\s*\{([^{}]*)\}", r"\1", s)
+    s = s.replace("~", " ").replace(r"\,", " ")
+    s = re.sub(r"\\[A-Za-z@]+\*?", " ", s)
+    s = re.sub(r"[{}]", "", s)
+    s = " ".join(s.split()).strip()
+    if len(s) > max_len:
+        s = s[:max_len - 1].rstrip() + "…"
+    return s
+
+
+def parse_document_labels(source_root, directory=None, *, main_tex=None, active_files=None):
+    """Parse \\newlabel entries from .aux and \\label metadata from active project .tex files."""
+    aux_info = {}
+    aux_files = []
+    seen_aux = set()
+    for base in (directory, source_root):
+        if base is None:
+            continue
+        try:
+            p = Path(base)
+            if not p.is_dir():
+                continue
+            candidates = []
+            doc_aux = p / "doc.aux"
+            if doc_aux.is_file():
+                candidates.append(doc_aux)
+            candidates.extend(sorted(p.glob("*.aux")))
+            for cand in candidates:
+                key_p = os.path.normcase(str(cand.resolve()))
+                if key_p not in seen_aux:
+                    seen_aux.add(key_p)
+                    aux_files.append(cand)
+            if aux_files and base == directory:
+                break
+        except OSError:
+            continue
+
+    newlabel_re = re.compile(r"\\newlabel\s*\{([^{}]+)\}\s*\{")
+    for aux_path in aux_files[:6]:
+        try:
+            text, _ = decode_source(aux_path.read_bytes())
+        except OSError:
+            continue
+        pos = 0
+        n = len(text)
+        while pos < n:
+            m = newlabel_re.search(text, pos)
+            if not m:
+                break
+            key = m.group(1).strip()
+            body_open = m.end() - 1
+            body_end = _scan_balanced_group(text, body_open, "{", "}")
+            pos = body_end
+            if not key or key.endswith("@cref"):
+                continue
+            groups = _split_top_level_brace_groups(text[body_open + 1:body_end - 1])
+            number = _clean_aux_group(groups[0]) if len(groups) >= 1 else ""
+            page_str = _clean_aux_group(groups[1]) if len(groups) >= 2 else ""
+            target_page = int(page_str) if page_str.isdigit() else None
+            aux_title = _clean_aux_group(groups[2])[:120] if len(groups) >= 3 else ""
+            anchor = groups[3].strip().lower() if len(groups) >= 4 else ""
+            aux_info[key] = {
+                "number": number,
+                "target_page": target_page,
+                "aux_title": aux_title,
+                "anchor": anchor,
+            }
+
+    labels = {}
+    tex_files = []
+    seen_tex = set()
+    skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", "build", "dist", "target", "out"}
+    try:
+        root = Path(source_root).resolve()
+    except OSError:
+        root = Path(source_root)
+
+    def add_tex(candidate):
+        try:
+            resolved = Path(candidate).resolve()
+            if not resolved.is_file() or resolved.suffix.lower() not in (".tex", ".ltx"):
+                return
+            if not is_content_source(resolved) or not resolved.is_relative_to(root):
+                return
+            key_p = os.path.normcase(str(resolved))
+            if key_p not in seen_tex:
+                seen_tex.add(key_p)
+                tex_files.append(resolved)
+        except OSError:
+            pass
+
+    if main_tex is not None:
+        add_tex(main_tex)
+    if active_files:
+        for af in active_files:
+            add_tex(af)
+    # Only fall back to scanning all .tex files in source_root when no active main/SyncTeX files were provided
+    if not tex_files:
+        try:
+            if root.is_dir():
+                for entry in sorted(root.iterdir(), key=lambda p: p.name.casefold()):
+                    if entry.name.startswith("."):
+                        continue
+                    if entry.is_file() and entry.suffix.lower() == ".tex":
+                        add_tex(entry)
+                    elif entry.is_dir() and entry.name.lower() not in skip_dirs:
+                        try:
+                            for sub in sorted(entry.iterdir(), key=lambda p: p.name.casefold()):
+                                if sub.is_file() and not sub.name.startswith(".") and sub.suffix.lower() == ".tex":
+                                    add_tex(sub)
+                        except OSError:
+                            continue
+        except OSError:
+            pass
+
+    label_re = re.compile(r"\\label\s*\{([^{}]+)\}")
+    sec_re = re.compile(r"\\(chapter|section|subsection|subsubsection)\*?(?:\[[^\]]*\])?\s*\{")
+    cap_re = re.compile(r"\\caption\*?(?:\[[^\]]*\])?\s*\{")
+    order_counter = 0
+
+    for tex_path in tex_files[:40]:
+        try:
+            full_text, _ = decode_source(tex_path.read_bytes())
+        except OSError:
+            continue
+        if r"\label" not in full_text:
+            continue
+        lines = [ln.removesuffix("\r") for ln in full_text.split("\n")]
+        line_offsets = [0, *(m.end() for m in re.finditer("\n", full_text))]
+        env_stack = []
+        sec_counts = [0, 0, 0, 0]
+        fig_count = 0
+        tab_count = 0
+        eq_count = 0
+        last_sec_title = ""
+        last_sec_line = -10
+        last_sec_num = ""
+        env_caption = ""
+        env_start_line = 0
+        try:
+            rel_file = tex_path.resolve().relative_to(root).as_posix()
+        except ValueError:
+            rel_file = tex_path.name
+
+        for idx, raw_line in enumerate(lines):
+            lineno = idx + 1
+            row = _strip_tex_comment(raw_line)
+            if not row.strip():
+                continue
+            for bm in _ENV_BEGIN_RE.finditer(row):
+                env_name = bm.group(1)
+                env_stack.append(env_name)
+                if env_name in ("figure", "figure*"):
+                    fig_count += 1
+                    env_caption = ""
+                    env_start_line = lineno
+                elif env_name in ("table", "table*"):
+                    tab_count += 1
+                    env_caption = ""
+                    env_start_line = lineno
+                elif env_name in _MATH_ONLY_ENVS and not env_name.endswith("*"):
+                    eq_count += 1
+                    env_start_line = lineno
+
+            sm = sec_re.search(row)
+            if sm:
+                kind = sm.group(1)
+                open_brace = line_offsets[idx] + sm.end() - 1
+                close_brace = _scan_balanced_group(full_text, open_brace, "{", "}")
+                last_sec_title = _clean_tex_title_snippet(full_text[open_brace + 1:close_brace - 1], 100)
+                last_sec_line = lineno
+                if not row[sm.start():sm.end()].startswith(f"\\{kind}*"):
+                    if kind == "chapter":
+                        sec_counts = [sec_counts[0] + 1, 0, 0, 0]
+                        last_sec_num = str(sec_counts[0])
+                    elif kind == "section":
+                        sec_counts[1] += 1
+                        sec_counts[2] = sec_counts[3] = 0
+                        last_sec_num = str(sec_counts[1])
+                    elif kind == "subsection":
+                        sec_counts[2] += 1
+                        sec_counts[3] = 0
+                        last_sec_num = f"{sec_counts[1]}.{sec_counts[2]}"
+                    elif kind == "subsubsection":
+                        sec_counts[3] += 1
+                        last_sec_num = f"{sec_counts[1]}.{sec_counts[2]}.{sec_counts[3]}"
+
+            cm = cap_re.search(row)
+            if cm:
+                open_brace = line_offsets[idx] + cm.end() - 1
+                close_brace = _scan_balanced_group(full_text, open_brace, "{", "}")
+                env_caption = _clean_tex_title_snippet(full_text[open_brace + 1:close_brace - 1], 120)
+
+            for lm in label_re.finditer(row):
+                key = lm.group(1).strip()
+                if not key or key in labels:
+                    continue
+                order_counter += 1
+                aux = aux_info.get(key, {})
+                low_key = key.lower()
+                active_env = next((e for e in reversed(env_stack) if e in _BLOCK_ENVS), "")
+                anchor = aux.get("anchor", "")
+
+                if low_key.startswith(("fig:", "figure:")) or active_env in ("figure", "figure*"):
+                    category = "fig"
+                elif low_key.startswith(("tab:", "table:")) or active_env in ("table", "table*"):
+                    category = "tab"
+                elif low_key.startswith(("eq:", "eqn:")) or active_env in _MATH_ONLY_ENVS:
+                    category = "eq"
+                elif low_key.startswith(("sec:", "subsec:", "ch:", "chap:", "app:")) or (lineno - last_sec_line) <= 2:
+                    category = "sec"
+                elif anchor.startswith("figure."):
+                    category = "fig"
+                elif anchor.startswith("table."):
+                    category = "tab"
+                elif anchor.startswith("equation."):
+                    category = "eq"
+                elif anchor.startswith(("section.", "subsection.", "subsubsection.", "chapter.")):
+                    category = "sec"
+                else:
+                    category = "other"
+
+                title = ""
+                fallback_num = ""
+                if category in ("fig", "tab"):
+                    title = env_caption
+                    if not title and active_env:
+                        # Look ahead within the same float block for \caption{...} if \label preceded \caption
+                        for look in range(idx + 1, min(len(lines), idx + 20)):
+                            lrow = _strip_tex_comment(lines[look])
+                            if f"\\end{{{active_env}}}" in lrow:
+                                break
+                            lcm = cap_re.search(lrow)
+                            if lcm:
+                                ob = line_offsets[look] + lcm.end() - 1
+                                cb = _scan_balanced_group(full_text, ob, "{", "}")
+                                title = _clean_tex_title_snippet(full_text[ob + 1:cb - 1], 120)
+                                break
+                    fallback_num = str(fig_count if category == "fig" else tab_count)
+                elif category == "sec":
+                    title = last_sec_title
+                    fallback_num = last_sec_num
+                elif category == "eq":
+                    if env_start_line and env_start_line <= lineno:
+                        eq_lines = []
+                        for look in range(env_start_line, min(len(lines), env_start_line + 15)):
+                            lrow = _strip_tex_comment(lines[look - 1])
+                            if _ENV_BEGIN_RE.search(lrow):
+                                continue
+                            if _ENV_END_RE.search(lrow):
+                                break
+                            cleaned_eq = label_re.sub("", lrow).strip()
+                            if cleaned_eq:
+                                eq_lines.append(cleaned_eq)
+                        title = " ".join(eq_lines)[:90]
+                    fallback_num = str(eq_count) if eq_count else ""
+                if not title:
+                    title = aux.get("aux_title", "")
+
+                number = aux.get("number") or fallback_num
+                labels[key] = {
+                    "key": key,
+                    "number": number,
+                    "target_page": aux.get("target_page"),
+                    "category": category,
+                    "title": title,
+                    "file": rel_file,
+                    "abs_file": str(tex_path.resolve()),
+                    "line": lineno,
+                    "_order": order_counter,
+                }
+
+            for em in _ENV_END_RE.finditer(row):
+                end_name = em.group(1)
+                for rev_i in range(len(env_stack) - 1, -1, -1):
+                    if env_stack[rev_i] == end_name:
+                        del env_stack[rev_i]
+                        break
+                if end_name in ("figure", "figure*", "table", "table*"):
+                    env_caption = ""
+
+    # Include any .aux labels not found in scanned .tex files
+    for key, aux in aux_info.items():
+        if key in labels:
+            continue
+        order_counter += 1
+        low_key = key.lower()
+        anchor = aux.get("anchor", "")
+        if low_key.startswith(("fig:", "figure:")) or anchor.startswith("figure."):
+            cat = "fig"
+        elif low_key.startswith(("tab:", "table:")) or anchor.startswith("table."):
+            cat = "tab"
+        elif low_key.startswith(("eq:", "eqn:")) or anchor.startswith("equation."):
+            cat = "eq"
+        elif low_key.startswith(("sec:", "subsec:", "ch:", "chap:", "app:")) or anchor.startswith(("section.", "subsection.", "chapter.")):
+            cat = "sec"
+        else:
+            cat = "other"
+        labels[key] = {
+            "key": key,
+            "number": aux.get("number", ""),
+            "target_page": aux.get("target_page"),
+            "category": cat,
+            "title": aux.get("aux_title", ""),
+            "file": "",
+            "abs_file": "",
+            "line": None,
+            "_order": order_counter,
+        }
+    return labels
+
+
+def _format_available_labels(label_map, limit=120):
+    if not label_map:
+        return []
+    ordered = sorted(
+        label_map.values(),
+        key=lambda item: (_LABEL_CAT_ORDER.get(item.get("category", "other"), 9), item.get("_order", 0)),
+    )
+    out = []
+    for item in ordered[:limit]:
+        entry = {
+            "key": item["key"],
+            "number": item.get("number", ""),
+            "category": item.get("category", "other"),
+            "title": item.get("title", ""),
+        }
+        if item.get("target_page") is not None:
+            entry["target_page"] = item["target_page"]
+        if item.get("file"):
+            entry["file"] = item["file"]
+        if item.get("line") is not None:
+            entry["line"] = item["line"]
+        out.append(entry)
+    return out
+
+
+def _format_available_cites(bib_map, priority_keys=(), limit=60):
+    if not bib_map:
+        return []
+    out = []
+    seen = set()
+    for k in priority_keys:
+        if k in bib_map and k not in seen:
+            seen.add(k)
+            e = bib_map[k]
+            out.append({"key": e["key"], "label": e["label"], "title": e.get("title", "")})
+    for k, e in bib_map.items():
+        if len(out) >= limit:
+            break
+        if k not in seen:
+            seen.add(k)
+            out.append({"key": e["key"], "label": e["label"], "title": e.get("title", "")})
+    return out
 
 
 def _key_cite_tokens(key):
@@ -559,7 +980,7 @@ _UNWRAP_TEXT_CMDS = {
     "part", "chapter", "section", "subsection", "subsubsection",
     "paragraph", "subparagraph", "caption", "backsection",
     "emph", "textit", "textbf", "textrm", "textsc", "textsf", "texttt",
-    "text", "underline", "note", "footnote",
+    "text", "underline", "sout", "textcolor", "note", "footnote",
 }
 _SECTION_CMDS = {
     "part", "chapter", "section", "subsection", "subsubsection",
@@ -580,14 +1001,14 @@ _MATH_ONLY_ENVS = {
 _FLOAT_ENVS = {"figure", "figure*", "table", "table*", "tabular", "tabular*"}
 _INLINE_STYLE_CMDS = {
     "emph", "textit", "textbf", "textrm", "textsc", "textsf", "texttt",
-    "text", "underline",
+    "text", "underline", "sout", "textcolor",
 }
 _FLOAT_SKIP_CMDS = {
     "includegraphics", "renewcommand", "setlength", "hline",
     "toprule", "midrule", "bottomrule", "cline", "multicolumn", "multirow",
 }
 _NON_PROSE_META_CMDS = {
-    "aff", "corresp", "email", "label", "ref", "eqref", "pageref",
+    "aff", "corresp", "email", "label", "color",
     "and", "thanks", "orcid", "fnref", "fntext", "maketitle",
     "centering", "raggedright", "raggedleft", "noindent", "item",
     "vspace", "hspace", "smallskip", "medskip", "bigskip", "index",
@@ -754,7 +1175,7 @@ def slice_focused_tex(lines, start, end, selected_text):
     return snippet, before, after
 
 
-def slice_focused_tex_span(full_text, line_offsets, start, end, selected_text, *, bib_map=None, macros=None):
+def slice_focused_tex_span(full_text, line_offsets, start, end, selected_text, *, bib_map=None, macros=None, label_map=None):
     def line_end(line):
         if line >= len(line_offsets):
             return len(full_text)
@@ -805,7 +1226,9 @@ def slice_focused_tex_span(full_text, line_offsets, start, end, selected_text, *
     scored = []
     for _, _, sent in sentences:
         sent_score = 0.0
-        s_plain = plain_text(sent, strip_numbers=True)
+        sent_expanded = _expand_refs_for_scoring(sent, label_map) if (label_map or "ref{" in sent) else sent
+        s_plain = plain_text(sent_expanded, strip_numbers=True)
+        s_plain_nums = plain_text(sent_expanded, strip_numbers=False)
         s_words = s_plain.split()
         s_bigrams = {f"{s_words[k]} {s_words[k + 1]}" for k in range(len(s_words) - 1)}
         for q_words in q_word_lists:
@@ -836,6 +1259,12 @@ def slice_focused_tex_span(full_text, line_offsets, start, end, selected_text, *
                                 bigram_hits += 1
                             break
             sent_score = max(sent_score, bigram_hits * 2.5 + word_hits * 0.6)
+
+        if _ANY_REF_RE.search(sent):
+            for v in variants:
+                qv_nums = plain_text(v, strip_numbers=False)
+                if qv_nums and len(qv_nums.split()) >= 2 and (" " + qv_nums + " " in " " + s_plain_nums + " "):
+                    sent_score = max(sent_score, 4.5)
 
         if q_cite_words and _ANY_CITE_RE.search(sent):
             best_cite = 0.0
@@ -957,6 +1386,13 @@ def _parse_unwrap_cmd(piece):
             j = _scan_balanced_group(piece, j, "[", "]")
         else:
             break
+    if cmd_name == "textcolor":
+        if j < n and piece[j] == "{":
+            j = _scan_balanced_group(piece, j, "{", "}")
+            while j < n and piece[j] in " \t\r\n":
+                j += 1
+        else:
+            return None
     if j < n and piece[j] == "{":
         end_grp = _scan_balanced_group(piece, j, "{", "}")
         if end_grp == n and piece[end_grp - 1] == "}":
@@ -1030,10 +1466,28 @@ def _top_level_atoms(text):
     return atoms
 
 
-def _atom_plain(piece, kind, bib_map=None, macros=None):
+def _atom_plain(piece, kind, bib_map=None, macros=None, label_map=None):
     if kind == "math":
         return plain_text(piece, strip_numbers=False)
     if kind == "cmd":
+        if piece == r"\S":
+            return "section"
+        rm = _REF_CMD_RE.match(piece)
+        if rm:
+            cmd = rm.group(1)
+            keys = [k.strip() for k in rm.group(2).split(",") if k.strip()]
+            parts = []
+            for k in keys:
+                info = label_map.get(k) if label_map else None
+                num = info.get("number", "") if info else ""
+                if info and cmd in ("autoref", "cref", "Cref"):
+                    cat_w = _LABEL_CAT_WORDS.get(info.get("category", "other"), "")
+                    tok = f"{cat_w} {num}".strip()
+                else:
+                    tok = num
+                if tok:
+                    parts.append(plain_text(tok, strip_numbers=False))
+            return " ".join(p for p in parts if p)
         cm = _CITE_CMD_RE.match(piece)
         if cm:
             keys = [k.strip() for k in cm.group(2).split(",") if k.strip()]
@@ -1200,7 +1654,7 @@ def _match_single_citation(snippet, atoms, selected_text, bib_map=None):
     return bs, be
 
 
-def narrow_phrase_span(snippet, selected_text, *, bib_map=None, macros=None, _depth=0):
+def narrow_phrase_span(snippet, selected_text, *, bib_map=None, macros=None, label_map=None, _depth=0):
     if not snippet or not selected_text or not selected_text.strip() or _has_math_only_env(snippet) or _depth > 6:
         return 0, len(snippet)
 
@@ -1209,7 +1663,7 @@ def narrow_phrase_span(snippet, selected_text, *, bib_map=None, macros=None, _de
     if env_m and env_m.group(1) in _PROSE_ENVS:
         inner_s, inner_e = env_m.start(2), env_m.end(2)
         sub_s, sub_e = narrow_phrase_span(
-            snippet[inner_s:inner_e], selected_text, bib_map=bib_map, macros=macros, _depth=_depth + 1
+            snippet[inner_s:inner_e], selected_text, bib_map=bib_map, macros=macros, label_map=label_map, _depth=_depth + 1
         )
         return inner_s + sub_s, inner_s + sub_e
 
@@ -1239,7 +1693,7 @@ def narrow_phrase_span(snippet, selected_text, *, bib_map=None, macros=None, _de
                 if stripped_sec:
                     adj_query = stripped_sec
             sub_s, sub_e = narrow_phrase_span(
-                inner_text, adj_query, bib_map=bib_map, macros=macros, _depth=_depth + 1
+                inner_text, adj_query, bib_map=bib_map, macros=macros, label_map=label_map, _depth=_depth + 1
             )
             return inner_s + sub_s, inner_s + sub_e
 
@@ -1325,12 +1779,15 @@ def narrow_phrase_span(snippet, selected_text, *, bib_map=None, macros=None, _de
 
     # 6. Flat atom-sequence fuzzy matcher (respects cell barriers & brace balance, supports partial edge words)
     content = [
-        (s, e, k, _atom_plain(snippet[s:e], k, bib_map=bib_map, macros=macros), cid, inl)
+        (s, e, k, _atom_plain(snippet[s:e], k, bib_map=bib_map, macros=macros, label_map=label_map), cid, inl)
         for s, e, k, cid, inl in flat_atoms
     ]
     if len(content) <= 1:
         if len(content) == 1 and _is_brace_balanced(snippet[content[0][0]:content[0][1]]):
-            if _lexical_overlap_score(selected_text, snippet[content[0][0]:content[0][1]], bib_map=bib_map, macros=macros) >= 0.80:
+            if _lexical_overlap_score(
+                selected_text, snippet[content[0][0]:content[0][1]],
+                bib_map=bib_map, macros=macros, label_map=label_map,
+            ) >= 0.80:
                 return content[0][0], content[0][1]
         return 0, len(snippet)
 
@@ -1418,6 +1875,19 @@ def narrow_phrase_span(snippet, selected_text, *, bib_map=None, macros=None, _de
     if ambiguous:
         return 0, len(snippet)
 
+    # Balance trailing ')' for constructs like equation~(\ref{eq:dean}), trailing punctuation
+    # matched by selected_text (e.g. "." at end of \note{... trigger.}), and leading \S for §3.1
+    chosen_preview = snippet[b_start:b_end]
+    if chosen_preview.count("(") > chosen_preview.count(")") and b_end < len(snippet) and snippet[b_end] == ")":
+        b_end += 1
+    sel_trim_punct = selected_text.strip().rstrip("])")
+    if sel_trim_punct and sel_trim_punct[-1] in ".!?;:" and b_end < len(snippet) and snippet[b_end] == sel_trim_punct[-1]:
+        if _is_brace_balanced(snippet[b_start:b_end + 1]):
+            b_end += 1
+    if snippet[b_start:b_end].startswith(r"\ref{") and b_start >= 2 and snippet[b_start - 2:b_start] == r"\S":
+        if "§" in selected_text:
+            b_start -= 2
+
     # 7. If the narrowed span is itself a single text-bearing command (e.g. \emph{laminar flow}),
     #    recursively unwrap it so formatting commands stay intact!
     chosen = snippet[b_start:b_end]
@@ -1425,7 +1895,7 @@ def narrow_phrase_span(snippet, selected_text, *, bib_map=None, macros=None, _de
     if parsed_chosen:
         _, rel_in_s, rel_in_e = parsed_chosen
         sub_s, sub_e = narrow_phrase_span(
-            chosen[rel_in_s:rel_in_e], selected_text, bib_map=bib_map, macros=macros, _depth=_depth + 1
+            chosen[rel_in_s:rel_in_e], selected_text, bib_map=bib_map, macros=macros, label_map=label_map, _depth=_depth + 1
         )
         return b_start + rel_in_s + sub_s, b_start + rel_in_s + sub_e
     return b_start, b_end
@@ -1463,33 +1933,188 @@ def _detect_citation_expression(phrase_tex, bib_map=None):
         return None
     cmd_name = cm.group(1)
     cite_keys = [k.strip() for k in cm.group(2).split(",") if k.strip()]
-    available = []
-    if bib_map:
-        seen = set()
-        for k in cite_keys:
-            if k in bib_map and k not in seen:
-                seen.add(k)
-                e = bib_map[k]
-                available.append({"key": e["key"], "label": e["label"], "title": e.get("title", "")})
-        for k, e in bib_map.items():
-            if len(available) >= 60:
-                break
-            if k not in seen:
-                seen.add(k)
-                available.append({"key": e["key"], "label": e["label"], "title": e.get("title", "")})
     return {
         "is_citation": True,
         "cite_cmd": cmd_name,
         "cite_keys": cite_keys,
-        "available_cites": available,
+        "available_cites": _format_available_cites(bib_map, priority_keys=cite_keys),
     }
 
 
-def _lexical_overlap_score(selected_text, phrase_tex, *, bib_map=None, macros=None):
+_REF_PREFIX_PATTERN = (
+    r"(?:(?:figures?|figs?\.?|tables?|tabs?\.?|equations?|eqs?\.?|sections?|secs?\.?|"
+    r"appendices|appendix|chap(?:ter)?s?\.?)(?:\s+|~|\\,)*\(?|"
+    r"\\S(?:\s+|~|\\,)*|\()?"
+)
+_REF_ITEM_RE = re.compile(
+    r"(" + _REF_PREFIX_PATTERN + r")\\((?:eq|page|auto|c|C)?ref)\*?\{([^{}]+)\}(\)?)",
+    re.I,
+)
+_REF_CONNECTOR_RE = re.compile(r"^(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s*;\s*|\s*--\s*|\s*-\s*|\s+to\s+)$", re.I)
+
+
+def _detect_cross_ref_expression(phrase_tex, label_map=None):
+    if not phrase_tex or "ref{" not in phrase_tex:
+        return None
+    lead_ws = len(phrase_tex) - len(phrase_tex.lstrip())
+    trimmed = phrase_tex.strip()
+    if not trimmed:
+        return None
+    work = trimmed
+    work_offset = lead_ws
+    if work.startswith("(") and work.endswith(")") and work[1:-1].count("(") == work[1:-1].count(")"):
+        work = work[1:-1]
+        work_offset += 1
+
+    matches = list(_REF_ITEM_RE.finditer(work))
+    if not matches:
+        return None
+
+    # Verify the entire expression consists ONLY of ref items separated by clean connectors
+    pos = 0
+    items = []
+    for idx, m in enumerate(matches):
+        gap = work[pos:m.start()]
+        if pos == 0:
+            if gap.strip():
+                return None
+        else:
+            if not _REF_CONNECTOR_RE.match(gap):
+                return None
+        prefix = m.group(1) or ""
+        cmd = m.group(2)
+        raw_keys = m.group(3)
+        close_p = m.group(4) or ""
+        # Only keep trailing ')' if '(' was opened in prefix
+        if close_p and "(" not in prefix:
+            item_end = m.end() - len(close_p)
+        else:
+            item_end = m.end()
+        pos = item_end
+        key_list = [k.strip() for k in raw_keys.split(",") if k.strip()]
+        primary_key = key_list[0] if key_list else raw_keys.strip()
+        info = label_map.get(primary_key) if label_map else None
+        if info is None:
+            low_k = primary_key.lower()
+            cat = (
+                "fig" if low_k.startswith(("fig:", "figure:")) else
+                "tab" if low_k.startswith(("tab:", "table:")) else
+                "eq" if low_k.startswith(("eq:", "eqn:")) else
+                "sec" if low_k.startswith(("sec:", "subsec:", "ch:", "app:")) else
+                "other"
+            )
+            info = {"number": "", "target_page": None, "category": cat, "title": "", "file": "", "line": None}
+        entry = {
+            "index": idx,
+            "span_in_phrase": [work_offset + m.start(), work_offset + item_end],
+            "prefix": prefix,
+            "cmd": cmd,
+            "key": primary_key,
+            "number": info.get("number", ""),
+            "category": info.get("category", "other"),
+            "title": info.get("title", ""),
+        }
+        if info.get("target_page") is not None:
+            entry["target_page"] = info["target_page"]
+        if info.get("file"):
+            entry["file"] = info["file"]
+        if info.get("line") is not None:
+            entry["line"] = info["line"]
+        items.append(entry)
+
+    if work[pos:].strip():
+        return None
+    return {
+        "is_cross_ref": True,
+        "ref_items": items,
+        "available_labels": _format_available_labels(label_map),
+    }
+
+
+_STYLE_CMD_WRAP_RE = re.compile(r"\\(textbf|emph|textit|underline|sout|note)\s*\{$")
+_TEXTCOLOR_WRAP_RE = re.compile(r"\\textcolor\s*\{([^{}]+)\}\s*\{$")
+_COLOR_GROUP_WRAP_RE = re.compile(r"\{\s*\\color\s*\{([^{}]+)\}\s*$")
+
+
+def _detect_style_context(full_text, phrase_start, phrase_end):
+    outer_s, outer_e = phrase_start, phrase_end
+    bold = False
+    italic = False
+    italic_cmd = "emph"
+    underline = False
+    strike = False
+    color = ""
+    color_syntax = "textcolor"
+    is_note = False
+
+    n = len(full_text)
+    for _ in range(6):
+        # Match closing brace immediately after outer_e (skipping only spaces/tabs inside braces)
+        r_idx = outer_e
+        while r_idx < n and full_text[r_idx] in " \t":
+            r_idx += 1
+        if r_idx >= n or full_text[r_idx] != "}":
+            break
+        left_slice = full_text[:outer_s]
+        left_rstripped = left_slice.rstrip(" \t")
+
+        m_tc = _TEXTCOLOR_WRAP_RE.search(left_rstripped)
+        if m_tc:
+            if not color:
+                color = m_tc.group(1).strip()
+                color_syntax = "textcolor"
+            outer_s = m_tc.start()
+            outer_e = r_idx + 1
+            continue
+
+        m_cg = _COLOR_GROUP_WRAP_RE.search(left_slice)
+        if m_cg:
+            if not color:
+                color = m_cg.group(1).strip()
+                color_syntax = "color_group"
+            outer_s = m_cg.start()
+            outer_e = r_idx + 1
+            continue
+
+        m_cmd = _STYLE_CMD_WRAP_RE.search(left_rstripped)
+        if m_cmd:
+            cmd = m_cmd.group(1)
+            if cmd == "textbf":
+                bold = True
+            elif cmd in ("emph", "textit"):
+                italic = True
+                italic_cmd = cmd
+            elif cmd == "underline":
+                underline = True
+            elif cmd == "sout":
+                strike = True
+            elif cmd == "note":
+                is_note = True
+            outer_s = m_cmd.start()
+            outer_e = r_idx + 1
+            continue
+        break
+
+    return {
+        "outer_span": [outer_s, outer_e],
+        "outer_tex": full_text[outer_s:outer_e],
+        "bold": bold,
+        "italic": italic,
+        "italic_cmd": italic_cmd,
+        "underline": underline,
+        "strike": strike,
+        "color": color,
+        "color_syntax": color_syntax,
+        "is_note": is_note,
+    }
+
+
+def _lexical_overlap_score(selected_text, phrase_tex, *, bib_map=None, macros=None, label_map=None):
     if not selected_text or not selected_text.strip() or not phrase_tex:
         return 0.0
-    # Build normalized prose + cite + math representations for phrase_tex
-    t_plain = plain_text(_expand_cites_for_scoring(phrase_tex, bib_map), strip_numbers=False)
+    # Build normalized prose + cite + ref + math representations for phrase_tex
+    expanded = _expand_refs_for_scoring(_expand_cites_for_scoring(phrase_tex, bib_map), label_map)
+    t_plain = plain_text(expanded, strip_numbers=False)
     t_words = t_plain.split()
     t_math = _math_plain(phrase_tex, macros)
     best = 0.0
@@ -1580,11 +2205,25 @@ def _looks_like_citation_query(query):
     return 2 <= len(words) <= 6 and any(w.isalpha() for w in words)
 
 
-def locate_text(lines, query, hint=None, *, bib_map=None, macros=None):
+def locate_text(lines, query, hint=None, *, bib_map=None, macros=None, label_map=None):
     variants = _query_variants(query)
     if not variants:
         return None
     best = None
+
+    # Cross-reference priority path: when query looks like "(figure 1, table 2)" or "eq. (2.1)"
+    if label_map and re.search(r"\b(?:figures?|figs?\.?|tables?|tabs?\.?|equations?|eqs?\.?|sections?|secs?\.?)\s*\(?\d+|§\s*\d+", query, re.I):
+        q_ref = plain_text(variants[0], strip_numbers=False)
+        if q_ref and len(q_ref.split()) <= 10:
+            ref_norm = [
+                plain_text(_expand_refs_for_scoring(line, label_map), strip_numbers=False)
+                for line in lines
+            ]
+            r_res = _locate_text_single(lines, q_ref, False, hint, normalized=ref_norm)
+            if r_res and r_res[2] >= 0.85:
+                return r_res
+            if r_res:
+                best = r_res
 
     # Citation priority path: preserve author+year tokens and expand \cite* commands so
     # "(Avila et al. 2011)" / "Hof (2023)" match \citep{avila2011} / \citet{hof2023directed}
@@ -1660,6 +2299,7 @@ class SyncIndex:
         self.by_page = defaultdict(list)
         self.tags = defaultdict(list)
         self._bib_cache = None
+        self._label_cache = None
         self._macros_cache = {}
         try:
             with gzip.open(synctex_path, "rt", encoding="utf-8", errors="replace") as stream:
@@ -1673,6 +2313,29 @@ class SyncIndex:
         if self._bib_cache is None:
             self._bib_cache = parse_bib_database(self.source_root, self.directory)
         return self._bib_cache
+
+    def _get_label_map(self):
+        if self._label_cache is None:
+            labels = parse_document_labels(
+                self.source_root, self.directory,
+                main_tex=self.tex_path, active_files=list(self.files.values()),
+            )
+            # Backfill target_page from SyncTeX nodes when .aux did not supply a page number
+            for info in labels.values():
+                if info.get("target_page") is not None:
+                    continue
+                abs_file = info.get("abs_file")
+                lineno = info.get("line")
+                if abs_file and lineno:
+                    line_map = self.by_source_line.get(os.path.normcase(abs_file))
+                    if line_map:
+                        for delta in (0, -1, 1, -2, 2):
+                            nodes = line_map.get(lineno + delta)
+                            if nodes:
+                                info["target_page"] = nodes[0][0]
+                                break
+            self._label_cache = labels
+        return self._label_cache
 
     def _get_macros(self, path, full_text):
         key = os.path.normcase(str(path))
@@ -1853,11 +2516,12 @@ class SyncIndex:
         full_text, encoding_used = decode_source(raw)
         lines = [line.removesuffix("\r") for line in full_text.split("\n")]
         bib_map = self._get_bib_map()
+        label_map = self._get_label_map()
         macros = self._get_macros(path, full_text)
         has_selection = bool(selected_text and selected_text.strip())
         is_tall_box = bool(rect and rect[3] > 22 and not has_selection)
         match = (
-            locate_text(lines, selected_text, start, bib_map=bib_map, macros=macros)
+            locate_text(lines, selected_text, start, bib_map=bib_map, macros=macros, label_map=label_map)
             if (has_selection and not (rect_hit and is_tall_box))
             else None
         )
@@ -1875,7 +2539,10 @@ class SyncIndex:
                 other_text, other_encoding = decode_source(other_raw)
                 other_lines = [line.removesuffix("\r") for line in other_text.split("\n")]
                 other_macros = self._get_macros(other, other_text)
-                refined = locate_text(other_lines, selected_text, nearby_line, bib_map=bib_map, macros=other_macros)
+                refined = locate_text(
+                    other_lines, selected_text, nearby_line,
+                    bib_map=bib_map, macros=other_macros, label_map=label_map,
+                )
                 if refined and (not match or refined[2] > match[2]):
                     path, raw, lines, match = other, other_raw, other_lines, refined
                     full_text, encoding_used, macros = other_text, other_encoding, other_macros
@@ -1915,10 +2582,11 @@ class SyncIndex:
         line_offsets = [0, *(m.end() for m in re.finditer("\n", full_text))]
         eff_selected = "" if (is_tall_box and end > start) else selected_text
         snippet, ctx_before, ctx_after, span_start, span_end = slice_focused_tex_span(
-            full_text, line_offsets, start, end, eff_selected, bib_map=bib_map, macros=macros
+            full_text, line_offsets, start, end, eff_selected,
+            bib_map=bib_map, macros=macros, label_map=label_map,
         )
         rel_p_start, rel_p_end = narrow_phrase_span(
-            snippet, eff_selected, bib_map=bib_map, macros=macros
+            snippet, eff_selected, bib_map=bib_map, macros=macros, label_map=label_map,
         )
         phrase_start = span_start + rel_p_start
         phrase_end = span_start + rel_p_end
@@ -1926,13 +2594,18 @@ class SyncIndex:
 
         math_info = _detect_math_expression(phrase_tex, macros=macros)
         cite_info = _detect_citation_expression(phrase_tex, bib_map=bib_map) if not math_info else None
-        if math_info or cite_info:
+        ref_info = _detect_cross_ref_expression(phrase_tex, label_map=label_map) if (not math_info and not cite_info) else None
+        if math_info or cite_info or ref_info:
             stripped_lead = len(phrase_tex) - len(phrase_tex.lstrip())
             stripped_trail = len(phrase_tex) - len(phrase_tex.rstrip())
             if stripped_lead or stripped_trail:
                 phrase_start += stripped_lead
                 phrase_end -= stripped_trail
                 phrase_tex = full_text[phrase_start:phrase_end]
+                if ref_info:
+                    ref_info = _detect_cross_ref_expression(phrase_tex, label_map=label_map)
+
+        style_ctx = _detect_style_context(full_text, phrase_start, phrase_end)
 
         editable = (
             path.suffix.lower() in (".tex", ".ltx", ".bib")
@@ -1941,8 +2614,10 @@ class SyncIndex:
         )
         direct_editable = bool(editable)
         direct_edit_reason = ""
-        if has_selection and not math_info and not cite_info:
-            overlap = _lexical_overlap_score(selected_text, phrase_tex, bib_map=bib_map, macros=macros)
+        if has_selection and not math_info and not cite_info and not ref_info:
+            overlap = _lexical_overlap_score(
+                selected_text, phrase_tex, bib_map=bib_map, macros=macros, label_map=label_map,
+            )
             if overlap < 0.48:
                 direct_editable = False
                 direct_edit_reason = "此处由模板自动生成（如栏目标题），无法直接替换"
@@ -1959,6 +2634,8 @@ class SyncIndex:
             "direct_edit_reason": direct_edit_reason,
             "is_math": bool(math_info),
             "is_citation": bool(cite_info),
+            "is_cross_ref": bool(ref_info),
+            "style_context": style_ctx,
             "context_before": ctx_before,
             "context_after": ctx_after,
             "source_sha256": hashlib.sha256(raw).hexdigest(), "confidence": confidence,
@@ -1967,4 +2644,15 @@ class SyncIndex:
             result.update(math_info)
         if cite_info:
             result.update(cite_info)
+        if ref_info:
+            result.update(ref_info)
+        # Expose inline rich-chip metadata for mixed prose (formulas / citations / cross-refs / \note)
+        has_inline_math = ("$" in phrase_tex or r"\(" in phrase_tex or r"\[" in phrase_tex)
+        has_inline_cite = bool(_ANY_CITE_RE.search(phrase_tex))
+        has_inline_ref = bool(_ANY_REF_RE.search(phrase_tex))
+        if style_ctx["is_note"] or has_inline_math:
+            result.setdefault("math_macros", dict(macros))
+        if style_ctx["is_note"] or has_inline_cite or has_inline_math or has_inline_ref:
+            result.setdefault("available_cites", _format_available_cites(bib_map))
+            result.setdefault("available_labels", _format_available_labels(label_map))
         return result

@@ -1107,6 +1107,230 @@ class PDFTests(TemporaryCase):
             self.assertFalse(res_list.get("isError"), res_list)
             self.assertIn("agy_projects", res_list["structuredContent"])
 
+    def test_cross_ref_indexing_style_context_and_mixed_prose_metadata(self):
+        workspace = self.directory / "jfm_refs"
+        workspace.mkdir()
+        tex_path = workspace / "main_v2.tex"
+        tex_source = (
+            "\\documentclass[lineno]{jfm}\n"
+            "\\usepackage{natbib}\n"
+            "\\newcommand{\\note}[1]{{\\color{red}[#1]}}\n"
+            "\\newcommand{\\Rec}{\\mbox{\\textit{Re}}_{\\mathrm{c}}}\n"
+            "\\begin{document}\n"
+            "\\section{Introduction}\\label{sec:intro}\n"
+            "For each curvature the tube was bent against a machined guide wall (figure~\\ref{fig:setup}, table~\\ref{tab:fits}); "
+            "see also equation~(\\ref{eq:lifetime}) and \\S\\ref{sec:intro}. "
+            "\\note{Length of the curved section for each $\\delta$ (for $\\delta$-25 the circumference is 5\\,m) and the trigger.}\n"
+            "They lie to the \\emph{left} of the curve and \\textbf{\\textcolor{red}{highlighted}} here.\n"
+            "\\begin{figure}\n"
+            "  \\caption{Schematic of the facility.}\n"
+            "  \\label{fig:setup}\n"
+            "\\end{figure}\n"
+            "\\begin{table}\n"
+            "  \\caption{Curvatures tested.}\n"
+            "  \\label{tab:fits}\n"
+            "\\end{table}\n"
+            "\\begin{equation}\n"
+            "  1 - P = \\exp(-t/\\tau)\n"
+            "  \\label{eq:lifetime}\n"
+            "\\end{equation}\n"
+            "\\end{document}\n"
+        )
+        tex_path.write_text(tex_source, encoding="utf-8")
+        (workspace / "ref.bib").write_text(
+            "@article{avila2011, author={Avila, K. and Hof, B.}, title={Onset}, year={2011}}\n",
+            encoding="utf-8",
+        )
+        # Write hyperref-style 5-brace .aux file in snapshot directory
+        snap_dir = self.directory / "snap_aux"
+        snap_dir.mkdir()
+        (snap_dir / "doc.aux").write_text(
+            "\\newlabel{sec:intro}{{1}{1}{Introduction}{section.1}{}}\n"
+            "\\newlabel{fig:setup}{{1}{3}{Schematic of the facility.}{figure.1}{}}\n"
+            "\\newlabel{tab:fits}{{2}{5}{Curvatures tested.}{table.2}{}}\n"
+            "\\newlabel{eq:lifetime}{{2.1}{4}{}{equation.2.1}{}}\n",
+            encoding="utf-8",
+        )
+
+        lines_list = tex_source.splitlines()
+        line_refs = next(i + 1 for i, ln in enumerate(lines_list) if "figure~\\ref{fig:setup}" in ln)
+        line_styles = next(i + 1 for i, ln in enumerate(lines_list) if "\\emph{left}" in ln)
+
+        def sp(pt):
+            return round(pt * 65536 * 72.27 / 72)
+
+        sync_path = snap_dir / "doc.synctex.gz"
+        sync_rows = [
+            "SyncTeX Version:1",
+            f"Input:1:{tex_path}",
+            "Magnification:1000", "Unit:1",
+            "X Offset:0", "Y Offset:0",
+            "Content:", "{1",
+            f"(1,{line_refs}:{sp(50)},{sp(120)}:{sp(400)},{sp(30)},{sp(4)}",
+            f"x1,{line_refs}:{sp(80)},{sp(105)}", ")",
+            f"(1,{line_styles}:{sp(50)},{sp(200)}:{sp(400)},{sp(20)},{sp(4)}",
+            f"x1,{line_styles}:{sp(80)},{sp(190)}", ")",
+            "}1",
+        ]
+        with gzip.open(sync_path, "wt", encoding="utf-8") as stream:
+            stream.write("\n".join(sync_rows))
+
+        index = SyncIndex(tex_path, sync_path, source_root=workspace)
+
+        # 1. Screenshot 3: (figure 1, table 2) -> exact compound cross-ref, zero truncation
+        ref_res = index.inverse(1, 80, 105, [50, 95, 130, 12], "(figure 1, table 2)")
+        self.assertEqual(ref_res["phrase_tex"], r"figure~\ref{fig:setup}, table~\ref{tab:fits}")
+        self.assertTrue(ref_res["is_cross_ref"])
+        self.assertTrue(ref_res["direct_editable"])
+        self.assertEqual(len(ref_res["ref_items"]), 2)
+        self.assertEqual(ref_res["ref_items"][0]["key"], "fig:setup")
+        self.assertEqual(ref_res["ref_items"][0]["number"], "1")
+        self.assertEqual(ref_res["ref_items"][0]["target_page"], 3)
+        self.assertEqual(ref_res["ref_items"][0]["category"], "fig")
+        self.assertEqual(ref_res["ref_items"][1]["key"], "tab:fits")
+        self.assertEqual(ref_res["ref_items"][1]["number"], "2")
+        self.assertEqual(ref_res["ref_items"][1]["target_page"], 5)
+        self.assertEqual(ref_res["ref_items"][1]["category"], "tab")
+        avail_keys = [item["key"] for item in ref_res["available_labels"]]
+        self.assertEqual(avail_keys, ["fig:setup", "tab:fits", "eq:lifetime", "sec:intro"])
+
+        # 2. Style context on \emph{left}, nested \textbf{\textcolor{red}{highlighted}}, and \note{...}
+        emph_res = index.inverse(1, 80, 190, [50, 180, 50, 12], "left")
+        self.assertEqual(emph_res["phrase_tex"], "left")
+        self.assertTrue(emph_res["style_context"]["italic"])
+        self.assertEqual(emph_res["style_context"]["italic_cmd"], "emph")
+        self.assertEqual(emph_res["style_context"]["outer_tex"], r"\emph{left}")
+        self.assertFalse(emph_res["style_context"]["bold"])
+
+        nested_res = index.inverse(1, 80, 190, [120, 180, 80, 12], "highlighted")
+        self.assertEqual(nested_res["phrase_tex"], "highlighted")
+        self.assertTrue(nested_res["style_context"]["bold"])
+        self.assertEqual(nested_res["style_context"]["color"], "red")
+        self.assertEqual(nested_res["style_context"]["color_syntax"], "textcolor")
+        self.assertEqual(nested_res["style_context"]["outer_tex"], r"\textbf{\textcolor{red}{highlighted}}")
+
+        note_res = index.inverse(
+            1, 80, 105, [50, 95, 320, 26],
+            "[Length of the curved section for each δ (for δ-25 the circumference is 5 m) and the trigger.]",
+        )
+        self.assertEqual(
+            note_res["phrase_tex"],
+            r"Length of the curved section for each $\delta$ (for $\delta$-25 the circumference is 5\,m) and the trigger.",
+        )
+        self.assertTrue(note_res["style_context"]["is_note"])
+        self.assertTrue(note_res["style_context"]["outer_tex"].startswith(r"\note{"))
+        self.assertIn(r"\Rec", note_res["math_macros"])
+        self.assertEqual(note_res["available_cites"][0]["key"], "avila2011")
+        self.assertEqual(len(note_res["available_labels"]), 4)
+
+    def test_direct_edit_auto_injects_ulem_and_xcolor_preserving_offsets(self):
+        workspace = self.directory / "pkg_inject"
+        workspace.mkdir()
+        main = workspace / "paper.tex"
+        original_content = (
+            "\\documentclass{article}\r\n"
+            "\\begin{document}\r\n"
+            "First sentence. Target phrase here. Tail.\r\n"
+            "\\end{document}\r\n"
+        )
+        main.write_bytes(original_content.encode("utf-8"))
+        studio = Studio(self.directory / "pkg_data")
+        self.addCleanup(studio.close)
+        studio.select(main, "normal")
+        target = "Target phrase"
+        pos = original_content.index(target)
+        sha = hashlib.sha256(main.read_bytes()).hexdigest()
+        with patch.object(studio, "build") as build:
+            studio.direct_edit(
+                tex_path=str(main), target_file=str(main), source_sha256=sha,
+                edit_span=[pos, pos + len(target)], original_snippet=target,
+                replacement=r"\textcolor{red}{\sout{Target phrase}}",
+            )
+        build.assert_called_once()
+        updated = main.read_bytes().decode("utf-8")
+        self.assertIn("\\usepackage[normalem]{ulem}\r\n", updated)
+        self.assertIn("\\usepackage{xcolor}\r\n", updated)
+        self.assertLess(updated.index(r"\usepackage[normalem]{ulem}"), updated.index(r"\begin{document}"))
+        self.assertIn(r"First sentence. \textcolor{red}{\sout{Target phrase}} here. Tail.", updated)
+
+        # Second \sout edit must NOT duplicate \usepackage[normalem]{ulem}
+        sha2 = hashlib.sha256(main.read_bytes()).hexdigest()
+        pos2 = updated.index("Tail")
+        with patch.object(studio, "build"):
+            studio.direct_edit(
+                tex_path=str(main), target_file=str(main), source_sha256=sha2,
+                edit_span=[pos2, pos2 + 4], original_snippet="Tail",
+                replacement=r"\sout{Tail}",
+            )
+        updated2 = main.read_bytes().decode("utf-8")
+        self.assertEqual(updated2.count(r"\usepackage[normalem]{ulem}"), 1)
+        self.assertEqual(updated2.count(r"\usepackage{xcolor}"), 1)
+
+    def test_detect_active_agy_workspace_auto_mounts_bound_and_keeps_unbound_clean(self):
+        from contextlib import closing
+        import sqlite3
+        from server.projects import detect_active_agy_workspace
+
+        agy_dir = self.directory / "active_agy"
+        agy_dir.mkdir()
+        puff = self.directory / "Puff"
+        puff.mkdir()
+        puff_main = puff / "main_v2.tex"
+        puff_main.write_text(r"\documentclass{article}\begin{document}Puff\end{document}", encoding="utf-8")
+        esp32 = self.directory / "ESP32"
+        esp32.mkdir()
+
+        studio = Studio(self.directory / "active_studio_data", allow_active_detect=True)
+        self.addCleanup(studio.close)
+        studio.workspace = ROOT
+        studio.projects.write_manifest(puff, puff_main, project_name="Puff", target_journal="JFM")
+
+        db_path = agy_dir / "conversation_summaries.db"
+        with closing(sqlite3.connect(db_path)) as conn:
+            with conn:
+                conn.execute(
+                    "CREATE TABLE conversation_summaries ("
+                    "conversation_id TEXT PRIMARY KEY, workspace_uris TEXT NOT NULL, "
+                    "last_modified_time TEXT NOT NULL, parent_conversation_id TEXT NOT NULL DEFAULT '', "
+                    "nesting_depth INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT '')"
+                )
+                conn.executemany(
+                    "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+                    [
+                        ("top-older", json.dumps([esp32.resolve().as_uri()]), "2026-12-01 01:00:00+00:00", "", 0, ""),
+                        ("top-puff", json.dumps([puff.resolve().as_uri()]), "2026-12-02 05:25:00+00:00", "", 0, ""),
+                        # Newer subagent child conversation pointing to ESP32 must be ignored!
+                        ("sub-child", json.dumps([esp32.resolve().as_uri()]), "2026-12-02 06:00:00+00:00", "top-puff", 1, ""),
+                    ],
+                )
+
+        self.assertEqual(detect_active_agy_workspace(agy_dir=agy_dir, check_foreground=False), puff.resolve())
+
+        with patch("server.mcp_server.detect_active_agy_workspace", return_value=puff.resolve()):
+            with patch.object(studio, "ensure") as ensure:
+                _, opened = studio.open(compile_if_needed=True)
+            self.assertEqual(opened["workspace_dir"], str(puff.resolve()))
+            self.assertEqual(opened["active_doc"]["tex_path"], str(puff_main.resolve()))
+            ensure.assert_called_once_with(puff_main.resolve(), True, None)
+
+            # Isolated state after server restart triggers initial background compile when no snapshot exists
+            with patch.object(studio, "build") as bg_build:
+                st = studio.state(isolated=True)
+            self.assertEqual(st["workspace_dir"], str(puff.resolve()))
+            self.assertEqual(st["active_doc"]["tex_path"], str(puff_main.resolve()))
+            bg_build.assert_called_once_with(puff_main.resolve(), activate=False, background=True, origin="auto")
+
+        # When active session is an unbound non-LaTeX project (ESP32), Studio stays cleanly unbound
+        studio2 = Studio(self.directory / "active_studio_data_2", allow_active_detect=True)
+        self.addCleanup(studio2.close)
+        studio2.workspace = ROOT
+        with patch("server.mcp_server.detect_active_agy_workspace", return_value=esp32.resolve()):
+            _, opened_esp = studio2.open(compile_if_needed=False)
+            self.assertEqual(opened_esp["workspace_dir"], str(esp32.resolve()))
+            self.assertIsNone(opened_esp["active_doc"])
+            self.assertFalse(opened_esp["has_project_file"])
+            self.assertEqual(opened_esp["projects"], [])
+
     def test_structural_fingerprints_and_real_workers(self):
         first, second = self.directory / "first.pdf", self.directory / "second.pdf"
         make_pdf(first)
@@ -1772,7 +1996,12 @@ class IntegrationTests(TemporaryCase):
         main.write_text(r"\documentclass{article}", encoding="utf-8")
         html = self.directory / "app.html"
         shutil.copyfile(ROOT / "dist" / "app.html", html)
-        environment = dict(os.environ, LATEX_STUDIO_APP_HTML=str(html), LATEX_STUDIO_DATA_DIR=str(self.directory / "data"))
+        environment = dict(
+            os.environ,
+            LATEX_STUDIO_APP_HTML=str(html),
+            LATEX_STUDIO_DATA_DIR=str(self.directory / "data"),
+            LATEX_STUDIO_DISABLE_ACTIVE_DETECT="1",
+        )
         stderr_path = self.directory / "stderr.txt"
         with stderr_path.open("w+b") as error_log, subprocess.Popen(
             [sys.executable, "-u", str(ROOT / "server" / "mcp_server.py")], cwd=self.directory, env=environment,

@@ -1,0 +1,1647 @@
+import {
+  ArrowUpRight,
+  Bold,
+  Check,
+  Italic,
+  Plus,
+  RemoveFormatting,
+  Strikethrough,
+  Trash2,
+  Underline,
+  X,
+} from "lucide-react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Badge } from "../components/ui/badge";
+import { Button } from "../components/ui/button";
+import { Input } from "../components/ui/input";
+import { Textarea } from "../components/ui/textarea";
+import type { Anchor, CiteOption, LabelCategory, LabelOption, RefItem } from "./contracts";
+import { CitationEditor, renderMathPreviewHtml, VisualMathEditor } from "./mathEdit";
+import { cn } from "./utils";
+
+export interface DirectEditSavePayload {
+  replacement: string;
+  overrideSpan?: [number, number];
+  overrideOriginal?: string;
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Shared Formatting Constants & Helpers                                     */
+/* -------------------------------------------------------------------------- */
+
+const TEXT_COLORS = [
+  { name: "", label: "默认颜色", hex: "" },
+  { name: "red", label: "红色", hex: "#ef4444" },
+  { name: "blue", label: "蓝色", hex: "#3b82f6" },
+  { name: "teal", label: "青绿", hex: "#10b981" },
+  { name: "orange", label: "橙色", hex: "#f97316" },
+  { name: "purple", label: "紫色", hex: "#a855f7" },
+] as const;
+
+const COLOR_HEX_MAP: Record<string, string> = {
+  red: "#ef4444",
+  blue: "#3b82f6",
+  teal: "#10b981",
+  orange: "#f97316",
+  purple: "#a855f7",
+  green: "#16a34a",
+  gray: "#71717a",
+  magenta: "#d946ef",
+  cyan: "#06b6d4",
+};
+
+function colorCss(name: string): string | undefined {
+  const key = name.trim().toLowerCase();
+  if (!key) return undefined;
+  return COLOR_HEX_MAP[key] ?? (/^[a-z]+$|^#[0-9a-f]{3,6}$/i.test(key) ? key : undefined);
+}
+
+const CATEGORY_LABELS: Record<LabelCategory, string> = {
+  fig: "图",
+  tab: "表",
+  eq: "式",
+  sec: "节",
+  other: "标",
+};
+
+const REF_PREFIX_PRESETS: readonly { label: string; prefix: string; cmd: string }[] = [
+  { label: "figure~", prefix: "figure~", cmd: "ref" },
+  { label: "Figure~", prefix: "Figure~", cmd: "ref" },
+  { label: "Fig.~", prefix: "Fig.~", cmd: "ref" },
+  { label: "table~", prefix: "table~", cmd: "ref" },
+  { label: "Table~", prefix: "Table~", cmd: "ref" },
+  { label: "\\eqref", prefix: "", cmd: "eqref" },
+  { label: "\\S\\ref", prefix: "\\S", cmd: "ref" },
+  { label: "纯编号", prefix: "", cmd: "ref" },
+];
+
+interface PhraseStyle {
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  strike: boolean;
+  color: string;
+}
+
+function applyPhraseStyles(
+  inner: string,
+  style: PhraseStyle,
+  italicCmd: "emph" | "textit" = "emph",
+  colorSyntax: "textcolor" | "color_group" = "textcolor"
+): string {
+  let out = inner;
+  if (style.strike) out = `\\sout{${out}}`;
+  if (style.underline) out = `\\underline{${out}}`;
+  if (style.italic) out = `\\${italicCmd}{${out}}`;
+  if (style.bold) out = `\\textbf{${out}}`;
+  if (style.color) {
+    out = colorSyntax === "color_group"
+      ? `{\\color{${style.color}}${out}}`
+      : `\\textcolor{${style.color}}{${out}}`;
+  }
+  return out;
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function formatCiteChipLabel(keys: string[], cmd: string, citeMap: Map<string, CiteOption>): string {
+  const names = keys.map(k => citeMap.get(k)?.label ?? k);
+  const joined = names.join("; ");
+  if (cmd === "citet" || cmd === "textcite") return joined;
+  return joined.startsWith("(") ? joined : `(${joined})`;
+}
+
+function formatRefChipLabel(cmd: string, key: string, labelMap: Map<string, LabelOption>): string {
+  const info = labelMap.get(key);
+  if (info?.number) {
+    if (cmd === "eqref") return `(${info.number})`;
+    const cat = CATEGORY_LABELS[info.category];
+    return cat !== "标" ? `${cat} ${info.number}` : info.number;
+  }
+  return key;
+}
+
+/* -------------------------------------------------------------------------- */
+/*  LaTeX Mixed-Prose Parser -> Rich DOM + DOM -> LaTeX Serializer            */
+/* -------------------------------------------------------------------------- */
+
+type ProseNode =
+  | { kind: "text"; text: string }
+  | { kind: "math"; raw: string; open: string; close: string; inner: string }
+  | { kind: "cite"; raw: string; cmd: string; opts: string; keys: string[] }
+  | { kind: "ref"; raw: string; cmd: string; key: string }
+  | { kind: "style"; style: "bold" | "italic" | "underline" | "strike" | "color"; cmd: string; color?: string; children: ProseNode[] };
+
+function readBalancedBraces(src: string, start: number): { content: string; end: number } | null {
+  if (src[start] !== "{") return null;
+  let i = start + 1;
+  let depth = 1;
+  while (i < src.length && depth > 0) {
+    const ch = src[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "{") depth++;
+    else if (ch === "}") depth--;
+    i++;
+  }
+  if (depth !== 0) return null;
+  return { content: src.slice(start + 1, i - 1), end: i };
+}
+
+function parseProseNodes(src: string): { nodes: ProseNode[]; supported: boolean; hasChips: boolean } {
+  const nodes: ProseNode[] = [];
+  let supported = true;
+  let hasChips = false;
+  let buf = "";
+  let i = 0;
+
+  const flush = () => {
+    if (buf) {
+      nodes.push({ kind: "text", text: buf });
+      buf = "";
+    }
+  };
+
+  while (i < src.length) {
+    const ch = src[i];
+
+    // Non-breaking space ~ -> \u00A0
+    if (ch === "~") {
+      buf += "\u00A0";
+      i++;
+      continue;
+    }
+
+    // Inline math $...$ (not $$)
+    if (ch === "$" && src[i + 1] !== "$") {
+      let j = i + 1;
+      let found = -1;
+      while (j < src.length) {
+        if (src[j] === "\\") { j += 2; continue; }
+        if (src[j] === "$") { found = j; break; }
+        j++;
+      }
+      if (found > i + 1) {
+        flush();
+        const inner = src.slice(i + 1, found);
+        nodes.push({ kind: "math", raw: src.slice(i, found + 1), open: "$", close: "$", inner });
+        hasChips = true;
+        i = found + 1;
+        continue;
+      }
+      supported = false;
+      buf += ch;
+      i++;
+      continue;
+    }
+
+    // Braced color group {\color{red}...}
+    if (ch === "{") {
+      const m = src.slice(i).match(/^\{\\color\{([^{}]+)\}\s*/);
+      if (m) {
+        const balanced = readBalancedBraces(src, i);
+        if (balanced) {
+          flush();
+          const innerStart = m[0].length;
+          const innerContent = src.slice(i + innerStart, balanced.end - 1);
+          const sub = parseProseNodes(innerContent);
+          if (!sub.supported) supported = false;
+          if (sub.hasChips) hasChips = true;
+          nodes.push({ kind: "style", style: "color", cmd: "color", color: m[1].trim(), children: sub.nodes });
+          i = balanced.end;
+          continue;
+        }
+      }
+      supported = false;
+      buf += ch;
+      i++;
+      continue;
+    }
+
+    // Backslash commands
+    if (ch === "\\") {
+      // Thin space \, -> \u2009
+      if (src[i + 1] === ",") {
+        buf += "\u2009";
+        i += 2;
+        continue;
+      }
+      // Inline math \(...\)
+      if (src[i + 1] === "(") {
+        const endIdx = src.indexOf("\\)", i + 2);
+        if (endIdx > i + 2) {
+          flush();
+          const inner = src.slice(i + 2, endIdx);
+          nodes.push({ kind: "math", raw: src.slice(i, endIdx + 2), open: "\\(", close: "\\)", inner });
+          hasChips = true;
+          i = endIdx + 2;
+          continue;
+        }
+      }
+
+      const cmdMatch = src.slice(i).match(/^\\([A-Za-z]+)/);
+      if (!cmdMatch) {
+        supported = false;
+        buf += src.slice(i, i + 2);
+        i += 2;
+        continue;
+      }
+      const cmdName = cmdMatch[1];
+      const afterCmd = i + cmdMatch[0].length;
+
+      // Citation commands \cite*{...}
+      if (/^cite|^parencite$|^textcite$|^autocite$/.test(cmdName)) {
+        const citeMatch = src.slice(i).match(/^\\([A-Za-z*]+)((?:\[[^\]]*\])*)\{([^{}]+)\}/);
+        if (citeMatch) {
+          flush();
+          const keys = citeMatch[3].split(",").map(s => s.trim()).filter(Boolean);
+          nodes.push({ kind: "cite", raw: citeMatch[0], cmd: citeMatch[1], opts: citeMatch[2] ?? "", keys });
+          hasChips = true;
+          i += citeMatch[0].length;
+          continue;
+        }
+      }
+
+      // Cross-ref commands \ref{...}, \eqref{...}, \pageref{...}, \autoref{...}, \cref{...}, \Cref{...}
+      if (/^(?:eq|page|auto|c|C)?ref$/.test(cmdName)) {
+        const refMatch = src.slice(i).match(/^\\((?:eq|page|auto|c|C)?ref)\{([^{}]+)\}/);
+        if (refMatch) {
+          flush();
+          nodes.push({ kind: "ref", raw: refMatch[0], cmd: refMatch[1], key: refMatch[2].trim() });
+          hasChips = true;
+          i += refMatch[0].length;
+          continue;
+        }
+      }
+
+      // Inline formatting commands
+      if (cmdName === "textbf" || cmdName === "emph" || cmdName === "textit" || cmdName === "underline" || cmdName === "sout") {
+        const arg = readBalancedBraces(src, afterCmd);
+        if (arg) {
+          flush();
+          const sub = parseProseNodes(arg.content);
+          if (!sub.supported) supported = false;
+          if (sub.hasChips) hasChips = true;
+          const style = cmdName === "textbf" ? "bold"
+            : cmdName === "underline" ? "underline"
+            : cmdName === "sout" ? "strike"
+            : "italic";
+          nodes.push({ kind: "style", style, cmd: cmdName, children: sub.nodes });
+          i = arg.end;
+          continue;
+        }
+      }
+
+      if (cmdName === "textcolor") {
+        const colorArg = readBalancedBraces(src, afterCmd);
+        const bodyArg = colorArg ? readBalancedBraces(src, colorArg.end) : null;
+        if (colorArg && bodyArg) {
+          flush();
+          const sub = parseProseNodes(bodyArg.content);
+          if (!sub.supported) supported = false;
+          if (sub.hasChips) hasChips = true;
+          nodes.push({ kind: "style", style: "color", cmd: "textcolor", color: colorArg.content.trim(), children: sub.nodes });
+          i = bodyArg.end;
+          continue;
+        }
+      }
+
+      // Unknown LaTeX command -> mark unsupported for visual mode
+      supported = false;
+      buf += cmdMatch[0];
+      i = afterCmd;
+      continue;
+    }
+
+    if (ch === "}") {
+      supported = false;
+      buf += ch;
+      i++;
+      continue;
+    }
+
+    buf += ch;
+    i++;
+  }
+
+  flush();
+  return { nodes, supported, hasChips };
+}
+
+function createChipElement(
+  doc: Document,
+  node: Extract<ProseNode, { kind: "math" | "cite" | "ref" }>,
+  macros: Record<string, string>,
+  citeMap: Map<string, CiteOption>,
+  labelMap: Map<string, LabelOption>
+): HTMLSpanElement {
+  const span = doc.createElement("span");
+  span.contentEditable = "false";
+  span.dataset.atomKind = node.kind;
+  span.dataset.tex = node.raw;
+
+  if (node.kind === "math") {
+    span.dataset.delimOpen = node.open;
+    span.dataset.delimClose = node.close;
+    span.dataset.mathInner = node.inner;
+    span.title = `${node.raw}（点击可视化编辑公式）`;
+    span.className = "mx-0.5 inline-flex cursor-pointer items-baseline rounded border border-primary/35 bg-primary/10 px-1.5 py-0.5 align-baseline font-serif text-[13.5px] leading-none text-foreground transition-colors hover:border-primary/70 hover:bg-primary/18";
+    span.innerHTML = renderMathPreviewHtml(node.inner, macros);
+  } else if (node.kind === "cite") {
+    span.dataset.citeCmd = node.cmd;
+    span.dataset.citeKeys = node.keys.join(",");
+    span.title = `${node.raw}（点击编辑文献引用）`;
+    span.className = "mx-0.5 inline-flex cursor-pointer items-baseline rounded border border-border bg-muted px-1.5 py-0.5 align-baseline font-sans text-[11px] leading-tight font-medium text-foreground transition-colors hover:border-primary/60 hover:bg-primary/12";
+    span.textContent = formatCiteChipLabel(node.keys, node.cmd, citeMap);
+  } else {
+    span.dataset.refCmd = node.cmd;
+    span.dataset.refKey = node.key;
+    const info = labelMap.get(node.key);
+    span.title = `${node.raw}${info?.title ? ` — ${info.title}` : ""}（点击切换或跳转目标）`;
+    span.className = "mx-0.5 inline-flex cursor-pointer items-baseline rounded border border-primary/40 bg-primary/12 px-1.5 py-0.5 align-baseline font-sans text-[11px] leading-tight font-medium text-primary transition-colors hover:bg-primary/22";
+    span.textContent = formatRefChipLabel(node.cmd, node.key, labelMap);
+  }
+  return span;
+}
+
+function appendProseNodesToDom(
+  container: HTMLElement,
+  nodes: ProseNode[],
+  macros: Record<string, string>,
+  citeMap: Map<string, CiteOption>,
+  labelMap: Map<string, LabelOption>
+) {
+  const doc = container.ownerDocument;
+  for (const node of nodes) {
+    if (node.kind === "text") {
+      const lines = node.text.split("\n");
+      lines.forEach((line, idx) => {
+        if (idx > 0) container.appendChild(doc.createElement("br"));
+        if (line) container.appendChild(doc.createTextNode(line));
+      });
+    } else if (node.kind === "math" || node.kind === "cite" || node.kind === "ref") {
+      container.appendChild(createChipElement(doc, node, macros, citeMap, labelMap));
+    } else if (node.kind === "style") {
+      let el: HTMLElement;
+      if (node.style === "bold") {
+        el = doc.createElement("strong");
+        el.dataset.texCmd = "textbf";
+      } else if (node.style === "italic") {
+        el = doc.createElement("em");
+        el.dataset.texCmd = node.cmd || "emph";
+      } else if (node.style === "underline") {
+        el = doc.createElement("u");
+        el.dataset.texCmd = "underline";
+      } else if (node.style === "strike") {
+        el = doc.createElement("s");
+        el.dataset.texCmd = "sout";
+      } else {
+        el = doc.createElement("span");
+        el.dataset.texColor = node.color ?? "";
+        const css = colorCss(node.color ?? "");
+        if (css) el.style.color = css;
+      }
+      appendProseNodesToDom(el, node.children, macros, citeMap, labelMap);
+      container.appendChild(el);
+    }
+  }
+}
+
+function serializeChildNodes(parent: Node): string {
+  const parts: string[] = [];
+  const children = Array.from(parent.childNodes);
+  for (let idx = 0; idx < children.length; idx++) {
+    const child = children[idx];
+    if (child.nodeType === Node.TEXT_NODE) {
+      const text = (child.textContent ?? "")
+        .replace(/\u2009/g, "\\,")
+        .replace(/\u00A0/g, "~")
+        .replace(/\u200B/g, "");
+      parts.push(text);
+      continue;
+    }
+    if (child.nodeType !== Node.ELEMENT_NODE) continue;
+    const el = child as HTMLElement;
+
+    if (el.dataset.atomKind) {
+      parts.push(el.dataset.tex ?? "");
+      continue;
+    }
+
+    const tag = el.tagName.toUpperCase();
+    if (tag === "BR") {
+      if (idx === children.length - 1 && parts.length === 0) continue;
+      parts.push("\n");
+      continue;
+    }
+
+    const inner = serializeChildNodes(el);
+    if (tag === "DIV" || tag === "P") {
+      if (parts.length > 0 && !parts[parts.length - 1].endsWith("\n")) parts.push("\n");
+      parts.push(inner);
+      continue;
+    }
+    if (!inner) continue;
+
+    if (tag === "STRONG" || tag === "B") {
+      parts.push(`\\textbf{${inner}}`);
+    } else if (tag === "EM" || tag === "I") {
+      parts.push(`\\${el.dataset.texCmd || "emph"}{${inner}}`);
+    } else if (tag === "U") {
+      parts.push(`\\underline{${inner}}`);
+    } else if (tag === "S" || tag === "STRIKE" || tag === "DEL") {
+      parts.push(`\\sout{${inner}}`);
+    } else if (el.dataset.texColor) {
+      parts.push(`\\textcolor{${el.dataset.texColor}}{${inner}}`);
+    } else {
+      let wrapped = inner;
+      const fw = el.style.fontWeight;
+      if (fw === "bold" || Number(fw) >= 600) wrapped = `\\textbf{${wrapped}}`;
+      if (el.style.fontStyle === "italic") wrapped = `\\emph{${wrapped}}`;
+      const td = el.style.textDecoration || el.style.textDecorationLine || "";
+      if (td.includes("underline")) wrapped = `\\underline{${wrapped}}`;
+      if (td.includes("line-through")) wrapped = `\\sout{${wrapped}}`;
+      parts.push(wrapped);
+    }
+  }
+  return parts.join("");
+}
+
+function unwrapElement(el: HTMLElement) {
+  const parent = el.parentNode;
+  if (!parent) return;
+  while (el.firstChild) parent.insertBefore(el.firstChild, el);
+  parent.removeChild(el);
+}
+
+function findStyleAncestor(root: HTMLElement, node: Node | null, predicate: (el: HTMLElement) => boolean): HTMLElement | null {
+  let cur: Node | null = node;
+  while (cur && cur !== root) {
+    if (cur.nodeType === Node.ELEMENT_NODE && predicate(cur as HTMLElement)) {
+      return cur as HTMLElement;
+    }
+    cur = cur.parentNode;
+  }
+  return null;
+}
+
+function placeCaretAtEnd(el: HTMLElement) {
+  const sel = window.getSelection();
+  if (!sel) return;
+  const range = el.ownerDocument.createRange();
+  range.selectNodeContents(el);
+  range.collapse(false);
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
+function wrapTexRange(text: string, start: number, end: number, open: string, close: string): { next: string; newStart: number; newEnd: number } {
+  const selected = text.slice(start, end);
+  if (selected.startsWith(open) && selected.endsWith(close) && selected.length >= open.length + close.length) {
+    const inner = selected.slice(open.length, selected.length - close.length);
+    return {
+      next: text.slice(0, start) + inner + text.slice(end),
+      newStart: start,
+      newEnd: start + inner.length,
+    };
+  }
+  if (text.slice(Math.max(0, start - open.length), start) === open && text.slice(end, end + close.length) === close) {
+    return {
+      next: text.slice(0, start - open.length) + selected + text.slice(end + close.length),
+      newStart: start - open.length,
+      newEnd: end - open.length,
+    };
+  }
+  return {
+    next: text.slice(0, start) + open + selected + close + text.slice(end),
+    newStart: start + open.length,
+    newEnd: end + open.length,
+  };
+}
+
+function stripInlineTexStyles(tex: string): string {
+  let out = tex;
+  let prev = "";
+  while (out !== prev) {
+    prev = out;
+    out = out
+      .replace(/\\(?:textbf|emph|textit|underline|sout)\{([^{}]*)\}/g, "$1")
+      .replace(/\\textcolor\{[^{}]+\}\{([^{}]*)\}/g, "$1")
+      .replace(/\{\\color\{[^{}]+\}\s*([^{}]*)\}/g, "$1");
+  }
+  return out;
+}
+
+/* -------------------------------------------------------------------------- */
+/*  MixedProseEditor Component                                                */
+/* -------------------------------------------------------------------------- */
+
+interface ActiveChipState {
+  kind: "math" | "cite" | "ref";
+  element: HTMLSpanElement;
+  tex: string;
+}
+
+export function MixedProseEditor({
+  anchor,
+  disabled,
+  onSave,
+  onJumpPage,
+}: {
+  anchor: Anchor;
+  disabled: boolean;
+  onSave: (payload: DirectEditSavePayload) => void;
+  onJumpPage: (page: number) => void;
+}) {
+  const originSnippet = anchor.phrase_tex ?? anchor.tex_snippet ?? "";
+  const styleCtx = anchor.style_context;
+  const macros = anchor.math_macros ?? {};
+  const availableCites = anchor.available_cites ?? [];
+  const availableLabels = anchor.available_labels ?? [];
+  const citeMap = useMemo(() => new Map(availableCites.map(c => [c.key, c])), [availableCites]);
+  const labelMap = useMemo(() => new Map(availableLabels.map(l => [l.key, l])), [availableLabels]);
+
+  const initialStyle: PhraseStyle = useMemo(() => ({
+    bold: !!styleCtx?.bold,
+    italic: !!styleCtx?.italic,
+    underline: !!styleCtx?.underline,
+    strike: !!styleCtx?.strike,
+    color: styleCtx?.color ?? "",
+  }), [styleCtx]);
+
+  const hasOuterStyle = !!(
+    styleCtx && (styleCtx.bold || styleCtx.italic || styleCtx.underline || styleCtx.strike || styleCtx.color)
+  );
+
+  const initialParsed = useMemo(() => parseProseNodes(originSnippet), [originSnippet]);
+
+  const [mode, setMode] = useState<"visual" | "tex">(initialParsed.supported ? "visual" : "tex");
+  const [texDraft, setTexDraft] = useState(originSnippet);
+  const [phraseStyle, setPhraseStyle] = useState<PhraseStyle>(initialStyle);
+  const [activeChip, setActiveChip] = useState<ActiveChipState | null>(null);
+  const [refChipSearch, setRefChipSearch] = useState("");
+  const [domVersion, setDomVersion] = useState(0);
+
+  const editorRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const domSeedRef = useRef<string>(originSnippet);
+
+  useLayoutEffect(() => {
+    if (mode !== "visual") return;
+    const el = editorRef.current;
+    if (!el) return;
+    const parsed = parseProseNodes(domSeedRef.current);
+    el.innerHTML = "";
+    appendProseNodesToDom(el, parsed.nodes, macros, citeMap, labelMap);
+    el.focus();
+    placeCaretAtEnd(el);
+  }, [mode, domVersion, macros, citeMap, labelMap]);
+
+  function syncFromDom(): string {
+    const el = editorRef.current;
+    if (!el) return texDraft;
+    const serialized = serializeChildNodes(el);
+    setTexDraft(serialized);
+    return serialized;
+  }
+
+  function highlightChipElement(next: ActiveChipState | null) {
+    if (activeChip?.element) {
+      activeChip.element.classList.remove("ring-2", "ring-primary");
+    }
+    if (next?.element) {
+      next.element.classList.add("ring-2", "ring-primary");
+    }
+    setActiveChip(next);
+    setRefChipSearch("");
+  }
+
+  function styleChangedFromInitial(next: PhraseStyle): boolean {
+    return next.bold !== initialStyle.bold
+      || next.italic !== initialStyle.italic
+      || next.underline !== initialStyle.underline
+      || next.strike !== initialStyle.strike
+      || next.color !== initialStyle.color;
+  }
+
+  function handleSave() {
+    if (disabled) return;
+    const innerTex = mode === "visual" ? syncFromDom() : texDraft;
+    const changedStyle = styleChangedFromInitial(phraseStyle);
+
+    if (!changedStyle) {
+      onSave({ replacement: innerTex });
+      return;
+    }
+
+    const italicCmd = styleCtx?.italic_cmd ?? "emph";
+    const colorSyntax = styleCtx?.color_syntax ?? "textcolor";
+    let wrapped = applyPhraseStyles(innerTex, phraseStyle, italicCmd, colorSyntax);
+
+    if (hasOuterStyle && styleCtx?.outer_span && styleCtx.outer_tex) {
+      if (styleCtx.is_note && styleCtx.outer_tex.startsWith("\\note{") && styleCtx.outer_tex.endsWith("}")) {
+        wrapped = `\\note{${wrapped}}`;
+      }
+      onSave({
+        replacement: wrapped,
+        overrideSpan: styleCtx.outer_span,
+        overrideOriginal: styleCtx.outer_tex,
+      });
+      return;
+    }
+
+    onSave({ replacement: wrapped });
+  }
+
+  function switchToTex() {
+    highlightChipElement(null);
+    const synced = mode === "visual" ? syncFromDom() : texDraft;
+    setTexDraft(synced);
+    setMode("tex");
+    requestAnimationFrame(() => {
+      const ta = textareaRef.current;
+      if (!ta) return;
+      ta.focus();
+      const len = ta.value.length;
+      ta.setSelectionRange(len, len);
+    });
+  }
+
+  function switchToVisual() {
+    const reparsed = parseProseNodes(texDraft);
+    if (!reparsed.supported) return;
+    domSeedRef.current = texDraft;
+    highlightChipElement(null);
+    setMode("visual");
+    setDomVersion(v => v + 1);
+  }
+
+  function applyFormat(action: "bold" | "italic" | "underline" | "strike" | "clear" | { color: string }) {
+    if (disabled) return;
+
+    // TeX mode: operate on textarea sub-selection if non-empty, else toggle whole-phrase style
+    if (mode === "tex") {
+      const ta = textareaRef.current;
+      const start = ta?.selectionStart ?? 0;
+      const end = ta?.selectionEnd ?? 0;
+      if (ta && start < end) {
+        if (action === "clear") {
+          const cleaned = stripInlineTexStyles(texDraft.slice(start, end));
+          const next = texDraft.slice(0, start) + cleaned + texDraft.slice(end);
+          setTexDraft(next);
+          requestAnimationFrame(() => { ta.focus(); ta.setSelectionRange(start, start + cleaned.length); });
+          return;
+        }
+        const [open, close] = typeof action === "object"
+          ? (action.color ? [`\\textcolor{${action.color}}{`, "}"] : ["", ""])
+          : action === "bold" ? ["\\textbf{", "}"]
+          : action === "italic" ? ["\\emph{", "}"]
+          : action === "underline" ? ["\\underline{", "}"]
+          : ["\\sout{", "}"];
+        if (!open) {
+          const cleaned = texDraft.slice(start, end).replace(/\\textcolor\{[^{}]+\}\{([^{}]*)\}/g, "$1");
+          const next = texDraft.slice(0, start) + cleaned + texDraft.slice(end);
+          setTexDraft(next);
+          return;
+        }
+        const res = wrapTexRange(texDraft, start, end, open, close);
+        setTexDraft(res.next);
+        requestAnimationFrame(() => { ta.focus(); ta.setSelectionRange(res.newStart, res.newEnd); });
+        return;
+      }
+      // No sub-selection -> toggle whole-phrase style
+      if (action === "clear") {
+        setPhraseStyle({ bold: false, italic: false, underline: false, strike: false, color: "" });
+        setTexDraft(prev => stripInlineTexStyles(prev));
+      } else if (typeof action === "object") {
+        setPhraseStyle(prev => ({ ...prev, color: prev.color === action.color ? "" : action.color }));
+      } else {
+        setPhraseStyle(prev => ({ ...prev, [action]: !prev[action] }));
+      }
+      return;
+    }
+
+    // Visual mode: check for non-collapsed selection inside editorRef
+    const root = editorRef.current;
+    const sel = window.getSelection();
+    const hasSubSelection = !!(
+      root
+      && sel
+      && !sel.isCollapsed
+      && sel.rangeCount > 0
+      && root.contains(sel.anchorNode)
+      && root.contains(sel.focusNode)
+    );
+
+    if (hasSubSelection && root && sel) {
+      const range = sel.getRangeAt(0);
+      if (action === "clear") {
+        const ancestor = findStyleAncestor(root, range.commonAncestorContainer, el =>
+          ["STRONG", "B", "EM", "I", "U", "S", "STRIKE", "DEL"].includes(el.tagName) || !!el.dataset.texColor
+        );
+        if (ancestor) unwrapElement(ancestor);
+        else {
+          const frag = range.extractContents();
+          const walker = document.createTreeWalker(frag, NodeFilter.SHOW_ELEMENT);
+          const toUnwrap: HTMLElement[] = [];
+          while (walker.nextNode()) {
+            const el = walker.currentNode as HTMLElement;
+            if (["STRONG", "B", "EM", "I", "U", "S", "STRIKE", "DEL"].includes(el.tagName) || el.dataset.texColor) {
+              toUnwrap.push(el);
+            }
+          }
+          toUnwrap.forEach(unwrapElement);
+          range.insertNode(frag);
+        }
+        syncFromDom();
+        return;
+      }
+
+      if (typeof action === "object") {
+        const existingColor = findStyleAncestor(root, range.commonAncestorContainer, el => !!el.dataset.texColor);
+        if (!action.color) {
+          if (existingColor) unwrapElement(existingColor);
+        } else if (existingColor && existingColor.textContent === range.toString()) {
+          existingColor.dataset.texColor = action.color;
+          existingColor.style.color = colorCss(action.color) ?? "";
+        } else {
+          const span = root.ownerDocument.createElement("span");
+          span.dataset.texColor = action.color;
+          span.style.color = colorCss(action.color) ?? "";
+          span.appendChild(range.extractContents());
+          range.insertNode(span);
+          const nextRange = root.ownerDocument.createRange();
+          nextRange.selectNodeContents(span);
+          sel.removeAllRanges();
+          sel.addRange(nextRange);
+        }
+        syncFromDom();
+        return;
+      }
+
+      const tagInfo = action === "bold" ? { tag: "strong", match: ["STRONG", "B"], cmd: "textbf" }
+        : action === "italic" ? { tag: "em", match: ["EM", "I"], cmd: "emph" }
+        : action === "underline" ? { tag: "u", match: ["U"], cmd: "underline" }
+        : { tag: "s", match: ["S", "STRIKE", "DEL"], cmd: "sout" };
+
+      const existing = findStyleAncestor(root, range.commonAncestorContainer, el => tagInfo.match.includes(el.tagName));
+      if (existing) {
+        unwrapElement(existing);
+      } else {
+        const wrapper = root.ownerDocument.createElement(tagInfo.tag);
+        wrapper.dataset.texCmd = tagInfo.cmd;
+        wrapper.appendChild(range.extractContents());
+        range.insertNode(wrapper);
+        const nextRange = root.ownerDocument.createRange();
+        nextRange.selectNodeContents(wrapper);
+        sel.removeAllRanges();
+        sel.addRange(nextRange);
+      }
+      syncFromDom();
+      return;
+    }
+
+    // No sub-selection -> toggle whole-phrase style!
+    if (action === "clear") {
+      setPhraseStyle({ bold: false, italic: false, underline: false, strike: false, color: "" });
+      const cleaned = stripInlineTexStyles(syncFromDom());
+      domSeedRef.current = cleaned;
+      setTexDraft(cleaned);
+      setDomVersion(v => v + 1);
+    } else if (typeof action === "object") {
+      setPhraseStyle(prev => ({ ...prev, color: prev.color === action.color ? "" : action.color }));
+    } else {
+      setPhraseStyle(prev => ({ ...prev, [action]: !prev[action] }));
+    }
+  }
+
+  function insertMathChip() {
+    if (disabled) return;
+    if (mode === "tex") {
+      const ta = textareaRef.current;
+      const pos = ta?.selectionStart ?? texDraft.length;
+      const next = texDraft.slice(0, pos) + "$x$" + texDraft.slice(ta?.selectionEnd ?? pos);
+      setTexDraft(next);
+      requestAnimationFrame(() => {
+        if (!ta) return;
+        ta.focus();
+        ta.setSelectionRange(pos + 1, pos + 2);
+      });
+      return;
+    }
+    const root = editorRef.current;
+    if (!root) return;
+    const chip = createChipElement(
+      root.ownerDocument,
+      { kind: "math", raw: "$x$", open: "$", close: "$", inner: "x" },
+      macros,
+      citeMap,
+      labelMap
+    );
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0 && root.contains(sel.anchorNode)) {
+      const range = sel.getRangeAt(0);
+      range.deleteContents();
+      range.insertNode(chip);
+      range.setStartAfter(chip);
+      range.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } else {
+      root.appendChild(chip);
+    }
+    syncFromDom();
+    highlightChipElement({ kind: "math", element: chip, tex: "$x$" });
+  }
+
+  function updateActiveMathChip(nextTex: string) {
+    if (!activeChip || activeChip.kind !== "math") return;
+    const open = activeChip.element.dataset.delimOpen || "$";
+    const close = activeChip.element.dataset.delimClose || "$";
+    const inner = nextTex.startsWith(open) && nextTex.endsWith(close)
+      ? nextTex.slice(open.length, nextTex.length - close.length)
+      : nextTex.replace(/^\$+/, "").replace(/\$+$/, "");
+    activeChip.element.dataset.tex = nextTex;
+    activeChip.element.dataset.mathInner = inner;
+    activeChip.element.title = `${nextTex}（点击可视化编辑公式）`;
+    activeChip.element.innerHTML = renderMathPreviewHtml(inner, macros);
+    syncFromDom();
+    highlightChipElement(null);
+  }
+
+  function updateActiveCiteChip(nextTex: string) {
+    if (!activeChip || activeChip.kind !== "cite") return;
+    const m = nextTex.trim().match(/^\\([A-Za-z*]+)((?:\[[^\]]*\])*)\{([^{}]+)\}$/);
+    const cmd = m?.[1] || "citep";
+    const keys = m?.[3] ? m[3].split(",").map(s => s.trim()).filter(Boolean) : [];
+    activeChip.element.dataset.tex = nextTex;
+    activeChip.element.dataset.citeCmd = cmd;
+    activeChip.element.dataset.citeKeys = keys.join(",");
+    activeChip.element.title = `${nextTex}（点击编辑文献引用）`;
+    activeChip.element.textContent = keys.length ? formatCiteChipLabel(keys, cmd, citeMap) : nextTex;
+    syncFromDom();
+    highlightChipElement(null);
+  }
+
+  function updateActiveRefChip(nextKey: string) {
+    if (!activeChip || activeChip.kind !== "ref") return;
+    const cmd = activeChip.element.dataset.refCmd || "ref";
+    const nextTex = `\\${cmd}{${nextKey}}`;
+    const info = labelMap.get(nextKey);
+    activeChip.element.dataset.tex = nextTex;
+    activeChip.element.dataset.refKey = nextKey;
+    activeChip.element.title = `${nextTex}${info?.title ? ` — ${info.title}` : ""}（点击切换或跳转目标）`;
+    activeChip.element.textContent = formatRefChipLabel(cmd, nextKey, labelMap);
+    syncFromDom();
+    highlightChipElement(null);
+  }
+
+  function removeActiveChip() {
+    if (!activeChip) return;
+    activeChip.element.remove();
+    highlightChipElement(null);
+    syncFromDom();
+  }
+
+  const canSwitchVisual = mode === "tex" && parseProseNodes(texDraft).supported;
+  const isShortSingleLine = !originSnippet.includes("\n") && originSnippet.length <= 48 && !initialParsed.hasChips;
+  const lineCount = texDraft.split("\n").length;
+  const texRows = texDraft.length > 160
+    ? Math.min(14, Math.max(5, Math.ceil(texDraft.length / 64) + lineCount - 1))
+    : Math.min(8, Math.max(2, Math.ceil(texDraft.length / 48) + lineCount - 1));
+
+  const styleBtnCls = (active: boolean) => cn(
+    "inline-flex size-6 items-center justify-center rounded text-xs transition-colors disabled:opacity-45",
+    active
+      ? "bg-primary/18 text-primary ring-1 ring-primary/45"
+      : "text-muted-foreground hover:bg-muted hover:text-foreground"
+  );
+
+  const filteredRefLabels = useMemo(() => {
+    const q = refChipSearch.trim().toLowerCase();
+    if (!q) return availableLabels;
+    return availableLabels.filter(item =>
+      item.key.toLowerCase().includes(q)
+      || (item.number?.toLowerCase().includes(q) ?? false)
+      || (item.title?.toLowerCase().includes(q) ?? false)
+    );
+  }, [availableLabels, refChipSearch]);
+
+  return (
+    <div className="space-y-2">
+      {/* Compact Formatting & Mode Toolbar */}
+      <div className="flex flex-wrap items-center gap-1 border-b border-border/70 pb-1.5">
+        <div className="inline-flex items-center gap-0.5">
+          <button
+            type="button"
+            title="加粗（\\textbf）"
+            aria-label="加粗"
+            aria-pressed={phraseStyle.bold}
+            disabled={disabled}
+            onMouseDown={e => e.preventDefault()}
+            onClick={() => applyFormat("bold")}
+            className={styleBtnCls(phraseStyle.bold)}
+          >
+            <Bold className="size-3.5" />
+          </button>
+          <button
+            type="button"
+            title="斜体（\\emph）"
+            aria-label="斜体"
+            aria-pressed={phraseStyle.italic}
+            disabled={disabled}
+            onMouseDown={e => e.preventDefault()}
+            onClick={() => applyFormat("italic")}
+            className={styleBtnCls(phraseStyle.italic)}
+          >
+            <Italic className="size-3.5" />
+          </button>
+          <button
+            type="button"
+            title="下划线（\\underline）"
+            aria-label="下划线"
+            aria-pressed={phraseStyle.underline}
+            disabled={disabled}
+            onMouseDown={e => e.preventDefault()}
+            onClick={() => applyFormat("underline")}
+            className={styleBtnCls(phraseStyle.underline)}
+          >
+            <Underline className="size-3.5" />
+          </button>
+          <button
+            type="button"
+            title="中划线（\\sout）"
+            aria-label="中划线"
+            aria-pressed={phraseStyle.strike}
+            disabled={disabled}
+            onMouseDown={e => e.preventDefault()}
+            onClick={() => applyFormat("strike")}
+            className={styleBtnCls(phraseStyle.strike)}
+          >
+            <Strikethrough className="size-3.5" />
+          </button>
+        </div>
+
+        <span aria-hidden className="mx-0.5 h-3.5 w-px bg-border/80" />
+
+        {/* Color Swatches */}
+        <div className="inline-flex items-center gap-1" role="group" aria-label="文字颜色">
+          {TEXT_COLORS.map(item => {
+            const selected = phraseStyle.color.toLowerCase() === item.name;
+            return (
+              <button
+                key={item.name || "default"}
+                type="button"
+                title={item.label}
+                aria-label={item.label}
+                aria-pressed={selected}
+                disabled={disabled}
+                onMouseDown={e => e.preventDefault()}
+                onClick={() => applyFormat({ color: item.name })}
+                className={cn(
+                  "inline-flex size-4 items-center justify-center rounded-full border transition-transform hover:scale-110 disabled:opacity-45",
+                  item.hex ? "border-black/20 dark:border-white/25" : "border-border bg-card",
+                  selected && "ring-2 ring-primary ring-offset-1 ring-offset-popover"
+                )}
+                style={item.hex ? { backgroundColor: item.hex } : undefined}
+              >
+                {!item.hex && <span className="block h-px w-2.5 -rotate-45 bg-muted-foreground" />}
+              </button>
+            );
+          })}
+        </div>
+
+        <button
+          type="button"
+          title="清除样式"
+          aria-label="清除样式"
+          disabled={disabled}
+          onMouseDown={e => e.preventDefault()}
+          onClick={() => applyFormat("clear")}
+          className={styleBtnCls(false)}
+        >
+          <RemoveFormatting className="size-3.5" />
+        </button>
+
+        <div className="ml-auto flex items-center gap-1">
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            title="在光标处插入行内公式"
+            className="h-6 gap-0.5 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+            disabled={disabled}
+            onMouseDown={e => e.preventDefault()}
+            onClick={insertMathChip}
+          >
+            <Plus className="size-3" />公式
+          </Button>
+          {mode === "visual" ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="h-6 px-1.5 font-mono text-[11px] text-muted-foreground hover:text-foreground"
+              disabled={disabled}
+              onClick={switchToTex}
+            >
+              TeX
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="h-6 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+              disabled={disabled || !canSwitchVisual}
+              title={canSwitchVisual ? "切换回混排可视化模式" : "当前含复杂宏，请在 TeX 模式编辑"}
+              onClick={switchToVisual}
+            >
+              可视化
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {/* Main Editing Surface */}
+      {mode === "visual" ? (
+        <div
+          id={activeChip ? undefined : "direct-edit-input"}
+          ref={editorRef}
+          role="textbox"
+          aria-multiline="true"
+          aria-label="直接修改内容"
+          contentEditable={!disabled}
+          suppressContentEditableWarning
+          style={colorCss(phraseStyle.color) ? { color: colorCss(phraseStyle.color) } : undefined}
+          className={cn(
+            "min-h-9 max-h-[min(24rem,62vh)] w-full overflow-y-auto rounded-md border border-border bg-card px-2.5 py-2 text-[13px] leading-relaxed text-foreground focus-visible:outline-2 focus-visible:outline-ring",
+            phraseStyle.bold && "font-bold",
+            phraseStyle.italic && "italic",
+            phraseStyle.underline && "underline",
+            phraseStyle.strike && "line-through",
+            disabled && "opacity-55"
+          )}
+          onInput={() => { syncFromDom(); }}
+          onPaste={event => {
+            event.preventDefault();
+            const plain = event.clipboardData.getData("text/plain");
+            if (plain) document.execCommand("insertText", false, plain);
+            syncFromDom();
+          }}
+          onClick={event => {
+            const chip = (event.target as HTMLElement).closest<HTMLSpanElement>("[data-atom-kind]");
+            if (chip && editorRef.current?.contains(chip)) {
+              event.preventDefault();
+              const kind = chip.dataset.atomKind as ActiveChipState["kind"];
+              highlightChipElement({ kind, element: chip, tex: chip.dataset.tex ?? "" });
+            } else if (activeChip) {
+              highlightChipElement(null);
+            }
+          }}
+          onKeyDown={event => {
+            if (event.nativeEvent.isComposing) return;
+            if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+              event.preventDefault();
+              handleSave();
+            } else if (event.key === "Enter" && !event.shiftKey && isShortSingleLine && !activeChip) {
+              event.preventDefault();
+              handleSave();
+            }
+          }}
+        />
+      ) : (
+        <Textarea
+          id="direct-edit-input"
+          ref={textareaRef}
+          aria-label="直接修改 TeX 内容"
+          rows={texRows}
+          value={texDraft}
+          disabled={disabled}
+          onChange={event => setTexDraft(event.target.value)}
+          style={colorCss(phraseStyle.color) ? { color: colorCss(phraseStyle.color) } : undefined}
+          className={cn(
+            "[field-sizing:content] min-h-16 max-h-[min(24rem,62vh)] font-mono text-xs leading-relaxed",
+            phraseStyle.bold && "font-bold",
+            phraseStyle.italic && "italic",
+            phraseStyle.underline && "underline",
+            phraseStyle.strike && "line-through"
+          )}
+          onKeyDown={event => {
+            if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              handleSave();
+            }
+          }}
+        />
+      )}
+
+      {/* Embedded Inline Chip Sub-Editor */}
+      {mode === "visual" && activeChip && (
+        <div className="space-y-1.5 rounded-md border border-primary/40 bg-muted/40 p-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-medium text-primary">
+              {activeChip.kind === "math" ? "编辑行内公式" : activeChip.kind === "cite" ? "编辑行内引文" : "编辑交叉引用"}
+            </span>
+            <div className="flex items-center gap-1">
+              {activeChip.kind === "ref" && (() => {
+                const key = activeChip.element.dataset.refKey ?? "";
+                const targetPage = labelMap.get(key)?.target_page;
+                return targetPage ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-5 gap-0.5 px-1.5 text-[11px] text-primary"
+                    onClick={() => onJumpPage(targetPage)}
+                  >
+                    <ArrowUpRight className="size-3" />跳转第 {targetPage} 页
+                  </Button>
+                ) : null;
+              })()}
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                aria-label="删除此行内项"
+                className="size-5 text-muted-foreground hover:text-destructive"
+                onClick={removeActiveChip}
+              >
+                <Trash2 className="size-3" />
+              </Button>
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                aria-label="关闭行内编辑器"
+                className="size-5 text-muted-foreground hover:text-foreground"
+                onClick={() => highlightChipElement(null)}
+              >
+                <X className="size-3" />
+              </Button>
+            </div>
+          </div>
+
+          {activeChip.kind === "math" && (
+            <VisualMathEditor
+              key={activeChip.tex}
+              anchor={{
+                ...anchor,
+                phrase_tex: activeChip.tex,
+                math_delim: [activeChip.element.dataset.delimOpen || "$", activeChip.element.dataset.delimClose || "$"],
+                math_inner: activeChip.element.dataset.mathInner ?? activeChip.tex.replace(/^\$|\$$/g, ""),
+              }}
+              disabled={disabled}
+              onSave={updateActiveMathChip}
+            />
+          )}
+
+          {activeChip.kind === "cite" && (
+            <CitationEditor
+              key={activeChip.tex}
+              anchor={{
+                ...anchor,
+                phrase_tex: activeChip.tex,
+                cite_cmd: activeChip.element.dataset.citeCmd,
+                cite_keys: (activeChip.element.dataset.citeKeys ?? "").split(",").filter(Boolean),
+              }}
+              disabled={disabled}
+              onSave={updateActiveCiteChip}
+            />
+          )}
+
+          {activeChip.kind === "ref" && (
+            <div className="space-y-1.5">
+              <Input
+                value={refChipSearch}
+                onChange={e => setRefChipSearch(e.target.value)}
+                placeholder="筛选目标标签名、编号或标题…"
+                className="h-7 text-xs"
+              />
+              <div className="max-h-32 divide-y divide-border/60 overflow-y-auto rounded border border-border bg-card">
+                {filteredRefLabels.length > 0 ? filteredRefLabels.map(item => {
+                  const isSelected = activeChip.element.dataset.refKey === item.key;
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => updateActiveRefChip(item.key)}
+                      className={cn(
+                        "flex w-full items-center justify-between gap-2 px-2 py-1 text-left text-xs hover:bg-muted/70",
+                        isSelected && "bg-primary/10"
+                      )}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <Badge variant="outline" className="shrink-0 px-1 py-0 text-[10px]">
+                            {CATEGORY_LABELS[item.category]}{item.number ? ` ${item.number}` : ""}
+                          </Badge>
+                          <span className="truncate font-mono text-[11px] font-medium text-foreground">{item.key}</span>
+                        </div>
+                        {item.title && <p className="truncate text-[11px] text-muted-foreground">{item.title}</p>}
+                      </div>
+                      {isSelected && <Check className="size-3.5 shrink-0 text-primary" />}
+                    </button>
+                  );
+                }) : (
+                  <p className="px-2 py-2 text-center text-[11px] text-muted-foreground">未找到匹配的标签</p>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Footer Action Bar */}
+      <div className="flex items-center justify-between gap-2 pt-0.5">
+        <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
+          {styleCtx?.is_note && <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">红字批注</Badge>}
+          <span className="truncate">
+            {isShortSingleLine ? "Enter 确认 · 选中部分文字可局部设样式" : "Ctrl+Enter 确认 · 点击行内芯片可直接编辑"}
+          </span>
+        </div>
+        <Button
+          size="sm"
+          className="h-7 shrink-0 px-2.5 text-xs"
+          disabled={disabled}
+          onClick={handleSave}
+        >
+          确认
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/*  CrossRefEditor Component                                                  */
+/* -------------------------------------------------------------------------- */
+
+interface EditableRefItem {
+  index: number;
+  span_in_phrase: [number, number];
+  prefix: string;
+  cmd: string;
+  key: string;
+  category: LabelCategory;
+  number?: string;
+  target_page?: number;
+  title?: string;
+}
+
+function fallbackParseRefs(phrase: string, labelMap: Map<string, LabelOption>): EditableRefItem[] {
+  const regex = /((?:[Ff]igures?~|[Ff]igs?\.~|[Tt]ables?~|[Ee]qs?\.~|\\S)?)\\((?:eq|page|auto|c|C)?ref)\{([^{}]+)\}/g;
+  const items: EditableRefItem[] = [];
+  let match: RegExpExecArray | null;
+  let idx = 0;
+  while ((match = regex.exec(phrase)) !== null) {
+    const key = match[3].trim();
+    const info = labelMap.get(key);
+    items.push({
+      index: idx++,
+      span_in_phrase: [match.index, match.index + match[0].length],
+      prefix: match[1] ?? "",
+      cmd: match[2],
+      key,
+      category: info?.category ?? "other",
+      number: info?.number,
+      target_page: info?.target_page,
+      title: info?.title,
+    });
+  }
+  return items;
+}
+
+function serializeCrossRefPhrase(origin: string, items: EditableRefItem[]): string {
+  if (!items.length) return origin;
+  const sorted = [...items].sort((a, b) => a.span_in_phrase[0] - b.span_in_phrase[0]);
+  let out = "";
+  let cursor = 0;
+  for (const item of sorted) {
+    const [s, e] = item.span_in_phrase;
+    if (s >= cursor && e <= origin.length) {
+      out += origin.slice(cursor, s);
+      out += `${item.prefix}\\${item.cmd}{${item.key}}`;
+      cursor = e;
+    }
+  }
+  out += origin.slice(cursor);
+  return out;
+}
+
+const CAT_FILTER_TABS: readonly { key: "all" | LabelCategory; label: string }[] = [
+  { key: "all", label: "全部" },
+  { key: "fig", label: "图" },
+  { key: "tab", label: "表" },
+  { key: "eq", label: "式" },
+  { key: "sec", label: "节" },
+];
+
+export function CrossRefEditor({
+  anchor,
+  disabled,
+  onSave,
+  onJumpPage,
+}: {
+  anchor: Anchor;
+  disabled: boolean;
+  onSave: (payload: DirectEditSavePayload) => void;
+  onJumpPage: (page: number) => void;
+}) {
+  const originPhrase = anchor.phrase_tex ?? anchor.tex_snippet ?? "";
+  const availableLabels = anchor.available_labels ?? [];
+  const labelMap = useMemo(() => new Map(availableLabels.map(l => [l.key, l])), [availableLabels]);
+
+  const initialItems: EditableRefItem[] = useMemo(() => {
+    if (anchor.ref_items?.length) {
+      return anchor.ref_items.map((item: RefItem) => ({
+        index: item.index,
+        span_in_phrase: item.span_in_phrase,
+        prefix: item.prefix,
+        cmd: item.cmd,
+        key: item.key,
+        category: item.category,
+        number: item.number,
+        target_page: item.target_page,
+        title: item.title,
+      }));
+    }
+    return fallbackParseRefs(originPhrase, labelMap);
+  }, [anchor.ref_items, originPhrase, labelMap]);
+
+  const [mode, setMode] = useState<"visual" | "tex">(initialItems.length > 0 ? "visual" : "tex");
+  const [items, setItems] = useState<EditableRefItem[]>(initialItems);
+  const [activeIdx, setActiveIdx] = useState(0);
+  const [catFilter, setCatFilter] = useState<"all" | LabelCategory>("all");
+  const [search, setSearch] = useState("");
+  const [rawTex, setRawTex] = useState(originPhrase);
+  const rawInputRef = useRef<HTMLInputElement>(null);
+
+  const activeItem = items[activeIdx] ?? items[0];
+  const liveTex = useMemo(() => serializeCrossRefPhrase(originPhrase, items), [originPhrase, items]);
+
+  const filteredLabels = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return availableLabels.filter(item => {
+      if (catFilter !== "all" && item.category !== catFilter) return false;
+      if (!q) return true;
+      return item.key.toLowerCase().includes(q)
+        || (item.number?.toLowerCase().includes(q) ?? false)
+        || (item.title?.toLowerCase().includes(q) ?? false);
+    });
+  }, [availableLabels, catFilter, search]);
+
+  function updateActiveItem(updater: (prev: EditableRefItem) => EditableRefItem) {
+    setItems(prev => prev.map((it, i) => (i === activeIdx ? updater(it) : it)));
+  }
+
+  function pickLabel(opt: LabelOption) {
+    updateActiveItem(prev => {
+      let nextPrefix = prev.prefix;
+      let nextCmd = prev.cmd;
+      // Smart prefix adaptation when switching across fig / tab / eq categories
+      if (opt.category === "tab" && /^figure~$/i.test(nextPrefix)) {
+        nextPrefix = nextPrefix[0] === "F" ? "Table~" : "table~";
+      } else if (opt.category === "fig" && /^table~$/i.test(nextPrefix)) {
+        nextPrefix = nextPrefix[0] === "T" ? "Figure~" : "figure~";
+      } else if (opt.category === "eq" && /^(?:figure|table)~$/i.test(nextPrefix)) {
+        nextPrefix = "";
+        nextCmd = "eqref";
+      }
+      return {
+        ...prev,
+        key: opt.key,
+        prefix: nextPrefix,
+        cmd: nextCmd,
+        category: opt.category,
+        number: opt.number,
+        target_page: opt.target_page,
+        title: opt.title,
+      };
+    });
+  }
+
+  function switchToTex() {
+    setRawTex(liveTex);
+    setMode("tex");
+    requestAnimationFrame(() => rawInputRef.current?.focus());
+  }
+
+  return (
+    <div className="space-y-2.5">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[11px] font-medium text-muted-foreground">
+          {mode === "visual" ? "内部交叉引用直改" : "交叉引用 TeX 直改"}
+        </span>
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          className="h-5 px-1.5 font-mono text-[11px] text-muted-foreground hover:text-foreground"
+          disabled={disabled}
+          onClick={() => (mode === "visual" ? switchToTex() : setMode("visual"))}
+        >
+          {mode === "visual" ? "TeX" : "可视化"}
+        </Button>
+      </div>
+
+      {mode === "visual" && activeItem ? (
+        <div className="space-y-2">
+          {/* RefItem cards/tabs */}
+          <div className="space-y-1">
+            {items.map((item, idx) => {
+              const info = labelMap.get(item.key);
+              const num = info?.number ?? item.number;
+              const cat = info?.category ?? item.category;
+              const title = info?.title ?? item.title;
+              const page = info?.target_page ?? item.target_page;
+              const isSelected = idx === activeIdx;
+              return (
+                <div
+                  key={`${item.index}-${idx}`}
+                  onClick={() => setActiveIdx(idx)}
+                  className={cn(
+                    "flex cursor-pointer items-center justify-between gap-2 rounded-md border px-2 py-1.5 transition-colors",
+                    isSelected
+                      ? "border-primary/55 bg-primary/10"
+                      : "border-border bg-muted/30 hover:bg-muted/60"
+                  )}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Badge variant={isSelected ? "accent" : "outline"} className="shrink-0 px-1.5 py-0 text-[10px]">
+                        {CATEGORY_LABELS[cat]}{num ? ` ${num}` : ""}
+                      </Badge>
+                      <span className="truncate font-mono text-xs font-medium text-foreground">{item.key}</span>
+                    </div>
+                    {title && (
+                      <p className="mt-0.5 truncate text-[11px] text-muted-foreground" title={title}>
+                        {title}
+                      </p>
+                    )}
+                  </div>
+                  {page && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-6 shrink-0 gap-0.5 px-2 text-[11px]"
+                      onClick={event => {
+                        event.stopPropagation();
+                        onJumpPage(page);
+                      }}
+                    >
+                      <ArrowUpRight className="size-3" />跳转查看
+                    </Button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Prefix / Command quick pills */}
+          <div className="flex flex-wrap items-center gap-1">
+            {REF_PREFIX_PRESETS.map(preset => {
+              const active = activeItem.prefix === preset.prefix && activeItem.cmd === preset.cmd;
+              return (
+                <button
+                  key={preset.label}
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => updateActiveItem(prev => ({ ...prev, prefix: preset.prefix, cmd: preset.cmd }))}
+                  className={cn(
+                    "rounded border px-1.5 py-0.5 font-mono text-[11px] transition-colors disabled:opacity-45",
+                    active
+                      ? "border-primary/50 bg-primary/18 font-medium text-primary"
+                      : "border-border bg-card text-muted-foreground hover:bg-muted hover:text-foreground"
+                  )}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Filterable Target Label Picker */}
+          {availableLabels.length > 0 ? (
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1.5">
+                <div className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-border/80 bg-muted/50 p-0.5">
+                  {CAT_FILTER_TABS.map(tab => (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      onClick={() => setCatFilter(tab.key)}
+                      className={cn(
+                        "rounded px-1.5 py-0.5 text-[11px] transition-colors",
+                        catFilter === tab.key
+                          ? "bg-primary/18 font-medium text-primary ring-1 ring-primary/40"
+                          : "text-muted-foreground hover:text-foreground"
+                      )}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+                <Input
+                  id="direct-edit-input"
+                  aria-label="筛选交叉引用标签"
+                  value={search}
+                  disabled={disabled}
+                  onChange={e => setSearch(e.target.value)}
+                  placeholder="搜索标签或标题…"
+                  className="h-7 min-w-0 flex-1 text-xs"
+                />
+              </div>
+              <div className="max-h-40 divide-y divide-border/60 overflow-y-auto rounded-md border border-border bg-background/60">
+                {filteredLabels.length > 0 ? filteredLabels.map(opt => {
+                  const selected = activeItem.key === opt.key;
+                  return (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      disabled={disabled}
+                      onClick={() => pickLabel(opt)}
+                      className={cn(
+                        "flex w-full items-center justify-between gap-2 px-2 py-1.5 text-left transition-colors hover:bg-muted/70",
+                        selected && "bg-primary/10"
+                      )}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">
+                            {CATEGORY_LABELS[opt.category]}{opt.number ? ` ${opt.number}` : ""}
+                          </Badge>
+                          <span className="truncate font-mono text-xs font-medium text-foreground">{opt.key}</span>
+                          {opt.target_page && (
+                            <span className="ml-auto shrink-0 text-[10px] tabular-nums text-muted-foreground">
+                              p.{opt.target_page}
+                            </span>
+                          )}
+                        </div>
+                        {opt.title && (
+                          <p className="mt-0.5 truncate text-[11px] text-muted-foreground" title={opt.title}>
+                            {opt.title}
+                          </p>
+                        )}
+                      </div>
+                      {selected && <Check className="size-3.5 shrink-0 text-primary" />}
+                    </button>
+                  );
+                }) : (
+                  <p className="px-2 py-3 text-center text-[11px] text-muted-foreground">未找到匹配的标签</p>
+                )}
+              </div>
+            </div>
+          ) : (
+            <p className="text-[11px] text-muted-foreground">未检测到项目标签，可切换 TeX 直接编辑。</p>
+          )}
+
+          {/* Bottom live preview + confirm */}
+          <div className="flex items-center justify-between gap-2 pt-0.5">
+            <span className="min-w-0 truncate font-mono text-[11px] text-muted-foreground" title={liveTex}>
+              {liveTex}
+            </span>
+            <Button
+              size="sm"
+              className="h-7 shrink-0 px-2.5 text-xs"
+              disabled={disabled || !liveTex.trim()}
+              onClick={() => onSave({ replacement: liveTex })}
+            >
+              确认
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <form
+          className="flex items-center gap-1.5"
+          onSubmit={event => {
+            event.preventDefault();
+            if (!disabled && rawTex.trim()) onSave({ replacement: rawTex });
+          }}
+        >
+          <Input
+            id="direct-edit-input"
+            ref={rawInputRef}
+            aria-label="交叉引用 LaTeX 代码"
+            value={rawTex}
+            disabled={disabled}
+            onChange={e => setRawTex(e.target.value)}
+            className="h-7 min-w-0 flex-1 font-mono text-xs"
+          />
+          <Button size="sm" type="submit" className="h-7 shrink-0 px-2.5 text-xs" disabled={disabled || !rawTex.trim()}>
+            确认
+          </Button>
+        </form>
+      )}
+    </div>
+  );
+}

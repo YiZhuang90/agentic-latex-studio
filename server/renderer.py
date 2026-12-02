@@ -226,6 +226,7 @@ class Renderer:
         directory.mkdir(parents=True, exist_ok=True)
         backup_pdf = directory / "doc.pdf"
         sync = directory / "doc.synctex.gz"
+        aux = directory / "doc.aux"
         meta = directory / "meta.json"
         resolved_tex = Path(tex_path).resolve()
         resolved_root = Path(source_root).resolve() if source_root else resolved_tex.parent
@@ -233,6 +234,12 @@ class Renderer:
             retry_file_op(lambda: backup_pdf.write_bytes(pdf))
             if Path(sync_path).is_file():
                 retry_file_op(lambda: shutil.copyfile(sync_path, sync))
+            aux_src = Path(pdf_path).with_suffix(".aux")
+            if aux_src.is_file():
+                try:
+                    retry_file_op(lambda: shutil.copyfile(aux_src, aux))
+                except OSError:
+                    pass
             meta_bytes = json.dumps(
                 {"tex_path": str(resolved_tex), "source_root": str(resolved_root)},
                 ensure_ascii=False,

@@ -115,6 +115,138 @@ def resolve_conversation_workspace(conversation_id, *, agy_dir=None) -> Path | N
         except OSError:
             pass
     return None
+
+
+def _get_foreground_window_title() -> str:
+    if os.name != "nt":
+        return ""
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return ""
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0 or length > 2048:
+            return ""
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        return buf.value.strip()
+    except Exception:
+        return ""
+
+
+def detect_active_agy_workspace(*, agy_dir=None, appdata_dir=None, check_foreground=True) -> Path | None:
+    """Detect the user's currently active Antigravity workspace directory (read-only, fast, fault-tolerant)."""
+    if agy_dir is not None:
+        agy_base = Path(agy_dir).expanduser()
+        sandboxes = _sandbox_roots(agy_base)
+    else:
+        env_agy = os.environ.get("ANTIGRAVITY_DATA_DIR", "").strip()
+        agy_base = Path(env_agy).expanduser() if env_agy else (Path.home() / ".gemini" / "antigravity")
+        sandboxes = _sandbox_roots(agy_base) if env_agy else ()
+
+    # 1. Fast Win32 foreground window title hint (< 2 ms)
+    if check_foreground and os.name == "nt":
+        title = _get_foreground_window_title()
+        if title and "antigravity" in title.lower():
+            segments = [
+                seg.strip()
+                for seg in re.split(r"\s+[-–—|]\s+", title)
+                if seg.strip() and "antigravity" not in seg.lower()
+            ]
+            if segments:
+                try:
+                    known = ProjectRegistry(data_dir()).list_agy_projects(
+                        agy_dir=agy_dir, appdata_dir=appdata_dir, local_roots=[], limit=50
+                    )
+                    agy_known = [item for item in known if item.get("source") == "agy"]
+                    seg_folded = {seg.casefold() for seg in segments}
+                    matches = [
+                        item for item in agy_known
+                        if item["project_name"].casefold() in seg_folded
+                        or Path(item["project_dir"]).name.casefold() in seg_folded
+                    ]
+                    if len(matches) == 1:
+                        candidate = Path(matches[0]["project_dir"]).resolve()
+                        if candidate.is_dir() and not _is_excluded_project_dir(candidate, sandboxes):
+                            return candidate
+                except Exception:
+                    pass
+
+    def _valid_dirs_from_uris(uri_list):
+        valid = []
+        seen = set()
+        for item in uri_list:
+            if not isinstance(item, str) or _quick_uri_excluded(item, sandboxes):
+                continue
+            resolved = uri_or_path_to_dir(item)
+            if resolved is None or _is_excluded_project_dir(resolved, sandboxes):
+                continue
+            key = os.path.normcase(_normalize_dir_str(resolved))
+            if key not in seen:
+                seen.add(key)
+                valid.append(resolved)
+        return valid
+
+    # 2. Most-recently-active top-level conversation in conversation_summaries.db (excluding subagents & CLI)
+    db_path = agy_base / "conversation_summaries.db"
+    db_checked = False
+    try:
+        if db_path.is_file():
+            db_uri = f"{db_path.resolve().as_uri()}?mode=ro"
+            with closing(sqlite3.connect(db_uri, uri=True, timeout=0.05)) as conn:
+                cols = {
+                    row[1] for row in conn.execute("PRAGMA table_info(conversation_summaries)").fetchall()
+                    if len(row) > 1 and isinstance(row[1], str)
+                }
+                if "workspace_uris" in cols:
+                    db_checked = True
+                    clauses = ["workspace_uris IS NOT NULL", "workspace_uris != ''", "workspace_uris != '[]'"]
+                    if "parent_conversation_id" in cols:
+                        clauses.append("(parent_conversation_id IS NULL OR parent_conversation_id = '')")
+                    if "nesting_depth" in cols:
+                        clauses.append("nesting_depth = 0")
+                    if "source" in cols:
+                        clauses.append("source != 'CORTEX_TRAJECTORY_SOURCE_CLI'")
+                    order_clause = "ORDER BY last_modified_time DESC" if "last_modified_time" in cols else ""
+                    query = (
+                        f"SELECT workspace_uris FROM conversation_summaries "
+                        f"WHERE {' AND '.join(clauses)} {order_clause} LIMIT 15"
+                    )
+                    for (raw_uris,) in conn.execute(query).fetchall():
+                        if not isinstance(raw_uris, str):
+                            continue
+                        try:
+                            parsed = json.loads(raw_uris)
+                        except ValueError:
+                            continue
+                        uris = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, str) else [])
+                        valid = _valid_dirs_from_uris(uris)
+                        if len(valid) == 1:
+                            return valid[0]
+                        if len(valid) > 1:
+                            return None
+    except (sqlite3.Error, OSError, ValueError, RuntimeError):
+        db_checked = False
+
+    # 3. Fallback to agyhub_summaries_proto.pb if SQLite DB is missing/unreadable
+    if not db_checked:
+        pb_path = agy_base / "agyhub_summaries_proto.pb"
+        try:
+            if pb_path.is_file():
+                raw_bytes = pb_path.read_bytes()
+                matches = [
+                    m.decode("utf-8", errors="ignore")
+                    for m in re.findall(rb"file:///[^\x00-\x1f\x7f-\xff\"'\s<>]+", raw_bytes)
+                ]
+                valid = _valid_dirs_from_uris(matches)
+                if valid:
+                    return valid[-1]
+        except OSError:
+            pass
+    return None
 _LOCK = RLock()
 _EXISTS = "目标项目已存在 main.tex 或项目配置，请直接用「打开项目」加载"
 _CLASSES = {

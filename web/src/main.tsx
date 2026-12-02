@@ -1,5 +1,5 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
-import { AlertCircle, Atom, BookOpen, CheckCircle2, ChevronLeft, ChevronRight, FolderOpen, FolderPlus, Info, Maximize, MessageSquarePlus, Minus, PanelRight, PencilLine, Plus, RefreshCw, Scan, Search, Sparkles, X } from "lucide-react";
+import { AlertCircle, Atom, BookOpen, CheckCircle2, ChevronLeft, ChevronRight, FolderOpen, FolderPlus, Info, Maximize, MessageSquarePlus, Minus, PencilLine, Plus, RefreshCw, Scan, Search, Sparkles, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { z } from "zod/v4";
@@ -20,6 +20,7 @@ import { Textarea } from "./components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./components/ui/tooltip";
 import type { AgyProjectItem, Anchor, Annotation, CheckpointEntry, CheckpointListResponse, Focus, ProjectListResponse, Projection, Rect, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, Word } from "./lib/contracts";
 import { CitationEditor, VisualMathEditor } from "./lib/mathEdit";
+import { CrossRefEditor, MixedProseEditor } from "./lib/proseEdit";
 import { Scheduler } from "./lib/scheduler";
 import { anchorMarkdown, filename, formatOutline, projectLabel, searchPage } from "./lib/selection";
 import { cn } from "./lib/utils";
@@ -261,7 +262,6 @@ function Studio() {
   const [zoom, setZoom] = useState(1);
   const [interactionMode, setInteractionMode] = useState<"text" | "box" | "edit">("text");
   const boxMode = interactionMode === "box";
-  const [editDraft, setEditDraft] = useState<{ id: number; text: string }>();
   const [drawer, setDrawer] = useState(false);
   const [drawerWidth, setDrawerWidth] = useState(336);
   const [drawerHeight, setDrawerHeight] = useState(260);
@@ -920,11 +920,13 @@ function Studio() {
       setGrounded(prev => prev?.id === reqId ? { ...prev, status: "ready", anchor, error: undefined } : prev);
       if (forEdit) {
         requestAnimationFrame(() => {
-          const el = document.getElementById("direct-edit-input") as HTMLInputElement | HTMLTextAreaElement | null;
+          const el = document.getElementById("direct-edit-input");
           if (!el) return;
           el.focus();
-          const len = el.value.length;
-          try { el.setSelectionRange(len, len); } catch { /* ignore */ }
+          if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+            const len = el.value.length;
+            try { el.setSelectionRange(len, len); } catch { /* ignore */ }
+          }
         });
       }
       return anchor;
@@ -964,7 +966,6 @@ function Studio() {
     const reqId = ++lookupSeq.current;
     setComment("");
     setComposing(false);
-    setEditDraft(undefined);
     setGrounded({ id: reqId, status: "resolving", page: target, selection, document: doc.tex_path });
     window.getSelection()?.removeAllRanges();
     void lookupAnchor(reqId, build, doc.tex_path, target, selection, interactionMode === "edit");
@@ -1028,10 +1029,15 @@ function Studio() {
     });
   }
 
-  function saveDirectEdit(current: NonNullable<typeof grounded>, replacement: string) {
+  function saveDirectEdit(
+    current: NonNullable<typeof grounded>,
+    replacement: string,
+    overrideSpan?: [number, number],
+    overrideOriginal?: string
+  ) {
     const anchor = current.anchor;
-    const targetSpan = anchor?.phrase_span ?? anchor?.edit_span;
-    const originSnippet = anchor?.phrase_tex ?? anchor?.tex_snippet;
+    const targetSpan = overrideSpan ?? anchor?.phrase_span ?? anchor?.edit_span;
+    const originSnippet = overrideOriginal ?? anchor?.phrase_tex ?? anchor?.tex_snippet;
     const directEditable = anchor?.direct_editable ?? anchor?.editable;
     if (!anchor || !directEditable || !targetSpan || originSnippet === undefined || replacement === originSnippet) {
       lookupSeq.current++;
@@ -1361,27 +1367,6 @@ function Studio() {
 
           {/* Zone 4: Right Details Drawer */}
           <div className="ml-auto flex max-w-full flex-nowrap items-center gap-0.5 rounded-md border border-border/80 bg-muted/60 p-0.5">
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  size="icon"
-                  variant="ghost"
-                  aria-label={drawer ? "收起侧栏" : "展开侧栏"}
-                  aria-pressed={drawer}
-                  className={cn(
-                    "size-7 transition-colors",
-                    drawer
-                      ? "bg-primary/15 text-primary hover:bg-primary/20"
-                      : "text-muted-foreground hover:text-foreground"
-                  )}
-                  onClick={() => setDrawer(d => !d)}
-                >
-                  <PanelRight className="size-3.5" />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent side="bottom">{drawer ? "收起侧栏" : "展开侧栏"}</TooltipContent>
-            </Tooltip>
-            <span aria-hidden className="mx-0.5 h-4 w-px shrink-0 bg-border/80" />
             {([
               ["annotations", pending.length ? `批注 (${pending.length})` : "批注", false],
               ["diagnostics", actionableDiagCount > 0 ? `诊断 (${actionableDiagCount})` : "诊断", (diagnostics?.error_count ?? 0) > 0],
@@ -1584,17 +1569,15 @@ function Studio() {
                   const editing = interactionMode === "edit";
                   const originSnippet = anchor?.phrase_tex ?? anchor?.tex_snippet ?? "";
                   const targetSpan = anchor?.phrase_span ?? anchor?.edit_span;
-                  const draft = editDraft?.id === currentAnchor.id ? editDraft.text : originSnippet;
                   const canEdit = !!((anchor?.direct_editable ?? anchor?.editable) && targetSpan);
                   const isMathEdit = status === "ready" && canEdit && !!anchor?.is_math;
                   const isCitationEdit = status === "ready" && canEdit && !!anchor?.is_citation;
-                  const isCompactEdit = !draft.includes("\n") && draft.length <= 48;
-                  const isLargeEdit = !isCompactEdit && (draft.length > 160 || draft.split("\n").length > 5);
-                  const editLineCount = draft.split("\n").length;
-                  const editRows = isLargeEdit
-                    ? Math.min(16, Math.max(5, Math.ceil(draft.length / 64) + editLineCount - 1))
-                    : Math.min(8, Math.max(3, Math.ceil(draft.length / 52) + editLineCount - 1));
-                  const updateDraft = (text: string) => setEditDraft({ id: currentAnchor.id, text });
+                  const isCrossRefEdit = status === "ready" && canEdit && !!anchor?.is_cross_ref;
+                  const isLargeProse = originSnippet.length > 140 || originSnippet.includes("\n");
+                  const isMediumProse = !isLargeProse && originSnippet.length > 55;
+                  const jumpToRefPage = (targetPage: number) => {
+                    if (targetPage >= 1 && targetPage <= count) goTo(targetPage);
+                  };
                   const highlightRects = selection.rects?.length ? selection.rects : [selection.rect];
                   const [ax, ay, aw, ah] = selection.anchorRect ?? selection.rect;
                   return <>
@@ -1616,11 +1599,13 @@ function Studio() {
                       <PopoverContent align="start" collisionPadding={8} aria-label="PDF 选区"
                         onOpenAutoFocus={event => {
                           event.preventDefault();
-                          const el = document.getElementById(editing ? "direct-edit-input" : "annotation") as HTMLInputElement | HTMLTextAreaElement | null;
+                          const el = document.getElementById(editing ? "direct-edit-input" : "annotation");
                           if (!el) return;
                           el.focus();
-                          const len = el.value.length;
-                          try { el.setSelectionRange(len, len); } catch { /* ignore */ }
+                          if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+                            const len = el.value.length;
+                            try { el.setSelectionRange(len, len); } catch { /* ignore */ }
+                          }
                         }}
                         className={cn(
                           "max-h-[var(--radix-popover-content-available-height)] overflow-auto",
@@ -1631,11 +1616,13 @@ function Studio() {
                                 ? "w-auto max-w-[min(28rem,calc(100vw-1.5rem))] p-2"
                                 : isCitationEdit
                                   ? "w-[min(23rem,calc(100vw-1.5rem))] p-2.5"
-                                  : isCompactEdit
-                                    ? "w-[min(23rem,calc(100vw-1.5rem))] p-1.5"
-                                    : isLargeEdit
-                                      ? "w-[min(42rem,calc(100vw-1.5rem))] p-2.5"
-                                      : "w-[min(32rem,calc(100vw-1.5rem))] p-2"
+                                  : isCrossRefEdit
+                                    ? "w-[min(25rem,calc(100vw-1.5rem))] p-2.5"
+                                    : isLargeProse
+                                      ? "w-[min(40rem,calc(100vw-1.5rem))] p-2.5"
+                                      : isMediumProse
+                                        ? "w-[min(32rem,calc(100vw-1.5rem))] p-2.5"
+                                        : "w-[min(26rem,calc(100vw-1.5rem))] p-2.5"
                             : "w-[min(21rem,calc(100vw-1.5rem))] space-y-2.5"
                         )}>
                         {editing ? (
@@ -1664,52 +1651,25 @@ function Studio() {
                               disabled={working}
                               onSave={next => saveDirectEdit(currentAnchor, next)}
                             />
-                          ) : isCompactEdit ? (
-                            <form className="flex items-center gap-1.5" onSubmit={event => {
-                              event.preventDefault();
-                              if (status === "ready" && canEdit && !working) saveDirectEdit(currentAnchor, draft);
-                            }}>
-                              <Input
-                                id="direct-edit-input"
-                                aria-label="直接修改内容"
-                                value={draft}
-                                disabled={status !== "ready" || working}
-                                onChange={event => updateDraft(event.target.value)}
-                                className="h-7 min-w-0 flex-1 font-mono text-xs"
-                              />
-                              <Button size="sm" type="submit" className="h-7 shrink-0 px-2.5 text-xs" disabled={status !== "ready" || working}>
-                                确认
-                              </Button>
-                            </form>
-                          ) : (
-                            <div className="space-y-1.5">
-                              <Textarea
-                                id="direct-edit-input"
-                                aria-label="直接修改内容"
-                                rows={editRows}
-                                value={draft}
-                                disabled={status !== "ready" || working}
-                                onChange={event => updateDraft(event.target.value)}
-                                className={cn(
-                                  "[field-sizing:content] font-mono text-xs leading-relaxed",
-                                  isLargeEdit ? "min-h-24 max-h-[min(26rem,68vh)]" : "min-h-16 max-h-[min(22rem,60vh)]"
-                                )}
-                                onKeyDown={event => {
-                                  if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && !event.nativeEvent.isComposing) {
-                                    event.preventDefault();
-                                    if (status === "ready" && canEdit && !working) saveDirectEdit(currentAnchor, draft);
-                                  }
-                                }}
-                              />
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="text-[11px] text-muted-foreground">Ctrl+Enter 保存</span>
-                                <Button size="sm" className="h-7 px-2.5 text-xs" disabled={status !== "ready" || working}
-                                  onClick={() => saveDirectEdit(currentAnchor, draft)}>
-                                  确认
-                                </Button>
-                              </div>
-                            </div>
-                          )
+                          ) : isCrossRefEdit && anchor ? (
+                            <CrossRefEditor
+                              key={currentAnchor.id}
+                              anchor={anchor}
+                              disabled={working}
+                              onSave={({ replacement, overrideSpan, overrideOriginal }) =>
+                                saveDirectEdit(currentAnchor, replacement, overrideSpan, overrideOriginal)}
+                              onJumpPage={jumpToRefPage}
+                            />
+                          ) : anchor ? (
+                            <MixedProseEditor
+                              key={currentAnchor.id}
+                              anchor={anchor}
+                              disabled={working}
+                              onSave={({ replacement, overrideSpan, overrideOriginal }) =>
+                                saveDirectEdit(currentAnchor, replacement, overrideSpan, overrideOriginal)}
+                              onJumpPage={jumpToRefPage}
+                            />
+                          ) : null
                         ) : <>
                         {anchor?.crop_data_uri && <img src={anchor.crop_data_uri} alt="PDF 选区预览" className="max-h-24 max-w-full rounded border border-border object-contain" />}
                         {status === "resolving" && <p className="text-xs text-muted-foreground">正在匹配对应 TeX 源码…</p>}
