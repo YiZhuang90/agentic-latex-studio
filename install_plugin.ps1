@@ -13,7 +13,7 @@ if ($target.TrimEnd('\', '/').Equals($source, [StringComparison]::OrdinalIgnoreC
 
 if ($PSCmdlet.ShouldProcess($target, 'Install LaTeX Studio plugin files')) {
     New-Item -ItemType Directory -Path $target -Force | Out-Null
-    foreach ($item in @('plugin.json', 'mcp_config.json', 'README.md', 'assets', 'rules', 'skills', 'dist')) {
+    foreach ($item in @('plugin.json', 'mcp_config.json', 'README.md', 'assets', 'agents', 'rules', 'skills', 'dist')) {
         $srcItem = Join-Path $source $item
         if (Test-Path -LiteralPath $srcItem) {
             Copy-Item -LiteralPath $srcItem -Destination $target -Recurse -Force

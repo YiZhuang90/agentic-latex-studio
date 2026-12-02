@@ -28,6 +28,7 @@ from server.projects import (
     ProjectRegistry, data_dir, detect_active_agy_workspace, find_project_root,
     read_manifest, resolve_conversation_workspace, uri_or_path_to_dir,
 )
+from server.proofreader import Proofreader
 from server.renderer import Renderer
 from server.superpowers import TITLES, SuperpowerEngine, manuscript_sources
 from server.synctex_engine import decode_source, is_content_source
@@ -245,6 +246,12 @@ def _extract_meta_workspace_dir(meta):
     return None
 
 
+_SOUT_SAFE_PREAMBLE = (
+    r"\providecommand{\sout}[1]{\leavevmode\setbox0=\hbox{#1}"
+    r"\rlap{\raisebox{.55ex}{\rule{\wd0}{0.45pt}}}\box0}"
+)
+
+
 def _ensure_preamble_packages(source_text, replacement):
     needs_ulem = r"\sout{" in replacement
     needs_xcolor = (r"\textcolor{" in replacement or r"\color{" in replacement)
@@ -261,11 +268,14 @@ def _ensure_preamble_packages(source_text, replacement):
     to_add = []
     if needs_ulem:
         has_ulem = bool(re.search(r"\\usepackage(?:\[[^\]]*\])?\{[^}]*\bulem\b[^}]*\}", preamble_uncommented))
-        has_sout_def = bool(re.search(r"\\(?:re|provide)?newcommand\*?\s*\{?\s*\\sout\b|\\def\s*\\sout\b", preamble_uncommented))
+        has_sout_def = bool(re.search(
+            r"\\(?:newcommand|renewcommand|providecommand)\*?\s*\{?\s*\\sout\b|\\def\s*\\sout\b",
+            preamble_uncommented,
+        ))
         if not has_ulem and not has_sout_def:
-            to_add.append(r"\usepackage[normalem]{ulem}")
+            to_add.append(_SOUT_SAFE_PREAMBLE)
     if needs_xcolor:
-        has_color = bool(re.search(r"\\usepackage(?:\[[^\]]*\])?\{[^}]*\bx?color\b[^}]*\}", preamble_uncommented))
+        has_color = bool(re.search(r"\\(?:use|Require)package(?:\[[^\]]*\])?\{[^}]*\bx?color\b[^}]*\}", preamble_uncommented, re.I))
         if not has_color:
             to_add.append(r"\usepackage{xcolor}")
     if not to_add:
@@ -277,6 +287,51 @@ def _ensure_preamble_packages(source_text, replacement):
     return source_text[:insert_pos] + block + source_text[insert_pos:], True
 
 
+def _apply_auto_fix_ids(source_text, auto_fix_ids):
+    if not auto_fix_ids:
+        return source_text, 0
+    unique_ids = list(dict.fromkeys(str(x).strip() for x in auto_fix_ids if isinstance(x, str) and x.strip()))
+    if not unique_ids:
+        return source_text, 0
+    eol = "\r\n" if "\r\n" in source_text else "\n"
+    updated = source_text
+    applied = 0
+
+    docclass_re = re.compile(r"(?m)^(?![ \t]*%)([ \t]*)\\documentclass\b")
+
+    if "xcolor_colormodel" in unique_ids:
+        dc_m = docclass_re.search(updated)
+        if dc_m:
+            before_dc = "\n".join(re.sub(r"(?<!\\)%.*$", "", ln) for ln in updated[:dc_m.start()].splitlines())
+            if not re.search(r"\\RequirePackage(?:\[[^\]]*\])?\{[^}]*\bxcolor\b[^}]*\}", before_dc):
+                insert_line = r"\RequirePackage{xcolor}" + eol
+                updated = updated[:dc_m.start()] + insert_line + updated[dc_m.start():]
+                applied += 1
+
+    if "hyperref_hypertexnames" in unique_ids:
+        doc_m = re.search(r"(?m)^(?![ \t]*%)[^\r\n]*\\begin\s*\{document\}", updated)
+        preamble = updated[:doc_m.start()] if doc_m else updated
+        preamble_clean = "\n".join(re.sub(r"(?<!\\)%.*$", "", ln) for ln in preamble.splitlines())
+        if not re.search(r"\bhypertexnames\s*=\s*false\b", preamble_clean):
+            changed_hyper = False
+            hs_m = re.search(r"(?m)^(?![ \t]*%)([^\r\n]*?\\hypersetup\s*\{)", preamble)
+            if hs_m:
+                pos = hs_m.end()
+                updated = updated[:pos] + "hypertexnames=false, " + updated[pos:]
+                changed_hyper = True
+            dc_m = docclass_re.search(updated)
+            if dc_m:
+                before_dc = "\n".join(re.sub(r"(?<!\\)%.*$", "", ln) for ln in updated[:dc_m.start()].splitlines())
+                if not re.search(r"\\PassOptionsToPackage\{[^}]*hypertexnames\s*=\s*false[^}]*\}\{hyperref\}", before_dc):
+                    insert_line = r"\PassOptionsToPackage{hypertexnames=false}{hyperref}" + eol
+                    updated = updated[:dc_m.start()] + insert_line + updated[dc_m.start():]
+                    changed_hyper = True
+            if changed_hyper:
+                applied += 1
+
+    return updated, applied
+
+
 class Studio:
     def __init__(self, directory, rpc_sender=None, *, allow_active_detect=False):
         self.directory = Path(directory)
@@ -285,6 +340,7 @@ class Studio:
         self.annotations = Annotations(directory)
         self.checkpoints = Checkpoints(directory)
         self.projects = ProjectRegistry(directory)
+        self.proofreader = Proofreader(directory)
         self.superpowers = SuperpowerEngine()
         self.allow_active_detect = bool(allow_active_detect)
         self.build_submission = RLock()
@@ -1367,6 +1423,216 @@ class Studio:
             snapshot = self.snapshot_for(path, self.mode if path == self.active else "normal")
         return "Annotations", {"annotations": self.annotations.project(entries, snapshot)}
 
+    @tool("latex_get_proofread_chunks", "Read uncached manuscript prose chunks",
+          "Return compact uncached prose chunks (< 40 KB) for the flash_lite proofreader subagent.", {
+              "tex_path": STRING,
+              "force": prop("boolean", default=False),
+          }, ("tex_path",), read_only=True)
+    def get_proofread_chunks(self, tex_path, force=False):
+        path = self.current_path(tex_path)
+        data = self.proofreader.get_uncached_chunks(path, force=force)
+        payload = {
+            "tex_path": data["tex_path"],
+            "uncached_count": data["uncached_count"],
+            "cached_chunks": data["cached_chunks"],
+            "uncached_chunks": data["uncached_chunks"],
+        }
+        return (
+            f"Returned {len(data['uncached_chunks'])} of {data['uncached_count']} uncached chunk(s) "
+            f"({data['cached_chunks']} cached)",
+            payload,
+        )
+
+    @tool("latex_publish_proofread", "Publish proofread findings",
+          "Validate and cache flash_lite subagent proofread issues so LaTeX Studio Diagnostics live-refreshes.", {
+              "tex_path": STRING,
+              "checked_hashes": prop("array", items=STRING),
+              "issues": prop("array", items={
+                  "type": "object",
+                  "properties": {
+                      "chunk_id": STRING,
+                      "chunk_hash": STRING,
+                      "file": STRING,
+                      "category": choice("typo", "duplication", "grammar", "latex_punct"),
+                      "original": STRING,
+                      "replacement": STRING,
+                      "message": STRING,
+                  },
+                  "required": ["category", "original", "replacement", "message"],
+                  "additionalProperties": False,
+              }),
+          }, ("tex_path", "checked_hashes", "issues"))
+    def publish_proofread(self, tex_path, checked_hashes, issues):
+        path = self.current_path(tex_path)
+        result = self.proofreader.publish_subagent_issues(path, checked_hashes, issues)
+        with self.lock:
+            self.seq += 1
+        return f"Published {result['published_count']} proofread issues", result
+
+    @tool("latex_studio_app_proofread", "拼写与语法轻检", "读取已缓存的子代理轻检结果与即时本地规则检查（< 15 ms）。", {
+        "tex_path": STRING,
+        "force": prop("boolean", default=False),
+    }, app=True)
+    def app_proofread(self, tex_path=None, force=False):
+        path = self.current_path(tex_path)
+        result = self.proofreader.read_status(path, force=force)
+        return "拼写与语法检查状态", result
+
+    @tool("latex_studio_app_fix_diagnostics", "批量诊断修复", "原子应用本地秒修并生成需 Agent 修复的诊断上下文提示。", {
+        "tex_path": STRING,
+        "auto_fix_ids": prop("array", items=STRING),
+        "replacements": prop("array", items={
+            "type": "object",
+            "properties": {
+                "target_file": STRING,
+                "source_sha256": STRING,
+                "edit_span": prop("array", minItems=2, maxItems=2, items=prop("integer", minimum=0)),
+                "original_snippet": STRING,
+                "replacement": STRING,
+            },
+            "required": ["target_file", "source_sha256", "edit_span", "original_snippet", "replacement"],
+            "additionalProperties": False,
+        }),
+        "agent_items": prop("array", items={
+            "type": "object",
+            "properties": {
+                "kind": STRING,
+                "file": STRING,
+                "line": prop("integer", minimum=1),
+                "message": STRING,
+            },
+            "additionalProperties": False,
+        }),
+    }, app=True)
+    def fix_diagnostics(self, tex_path=None, auto_fix_ids=None, replacements=None, agent_items=None):
+        main_path = self.current_path(tex_path)
+        main_dir = main_path.parent.resolve()
+        applied_count = 0
+        build_outcome = None
+
+        with self.build_submission:
+            file_states = {}  # Path -> (raw_bytes, decoded, encoding)
+            grouped_edits = {}  # Path -> list of (s, e, original, repl)
+
+            for item in (replacements or ()):
+                f_path = Path(item["target_file"]).resolve()
+                if (
+                    not f_path.is_relative_to(main_dir)
+                    or not f_path.is_file()
+                    or f_path.suffix.lower() not in (".tex", ".ltx", ".bib")
+                    or not is_content_source(f_path)
+                ):
+                    raise ValueError("只能修改主文档目录内的 LaTeX 源码文件")
+                if f_path not in file_states:
+                    raw = f_path.read_bytes()
+                    decoded, encoding = decode_source(raw)
+                    file_states[f_path] = (raw, decoded, encoding)
+                raw, decoded, _ = file_states[f_path]
+                if hashlib.sha256(raw).hexdigest() != item["source_sha256"]:
+                    raise ValueError("源码文件已在外部发生变动，请重新扫描后再修复")
+                s, e = item["edit_span"]
+                if not 0 <= s <= e <= len(decoded) or decoded[s:e] != item["original_snippet"]:
+                    raise ValueError("未能在源码中唯一定位待修复片段，请重新扫描")
+                grouped_edits.setdefault(f_path, []).append((s, e, item["original_snippet"], item["replacement"]))
+
+            pending_writes = {}  # Path -> (expected_raw, updated_bytes)
+            for f_path, edits in grouped_edits.items():
+                raw, decoded, encoding = file_states[f_path]
+                edits_asc = sorted(edits, key=lambda x: (x[0], x[1]))
+                for idx in range(len(edits_asc) - 1):
+                    if edits_asc[idx][1] > edits_asc[idx + 1][0]:
+                        raise ValueError("批量修复包含重叠的源码区间")
+                new_decoded = decoded
+                file_applied = 0
+                for s, e, orig, repl in reversed(edits_asc):
+                    norm_repl = repl.replace("\r\n", "\n").replace("\r", "\n")
+                    if "\r\n" in decoded:
+                        norm_repl = norm_repl.replace("\n", "\r\n")
+                    if norm_repl != orig:
+                        new_decoded = new_decoded[:s] + norm_repl + new_decoded[e:]
+                        file_applied += 1
+                if file_applied > 0:
+                    try:
+                        updated_bytes = new_decoded.encode(encoding)
+                    except UnicodeEncodeError as exc:
+                        raise ValueError("修复文本包含源码编码无法保存的字符") from exc
+                    pending_writes[f_path] = (raw, new_decoded, encoding, updated_bytes)
+                    applied_count += file_applied
+
+            if auto_fix_ids:
+                if main_path in pending_writes:
+                    raw_m, dec_m, enc_m, _ = pending_writes[main_path]
+                else:
+                    raw_m = main_path.read_bytes()
+                    dec_m, enc_m = decode_source(raw_m)
+                new_dec_m, auto_cnt = _apply_auto_fix_ids(dec_m, auto_fix_ids)
+                if auto_cnt > 0:
+                    try:
+                        upd_m = new_dec_m.encode(enc_m)
+                    except UnicodeEncodeError as exc:
+                        raise ValueError("自动修复包含源码编码无法保存的字符") from exc
+                    pending_writes[main_path] = (raw_m, new_dec_m, enc_m, upd_m)
+                    applied_count += auto_cnt
+
+            if pending_writes and applied_count > 0:
+                with self.lock:
+                    record = self.documents.get(main_path)
+                    dependencies = tuple(record.dependencies.get("normal", ())) if record else ()
+                checkpoint_files = (*dependencies, *pending_writes.keys())
+                self.checkpoints.record(main_path, checkpoint_files, origin="auto")
+                for f_path, (expected_raw, _, _, updated_bytes) in pending_writes.items():
+                    with tempfile.NamedTemporaryFile(
+                        dir=f_path.parent, prefix=f".latex-studio-fix-{os.getpid()}-",
+                        suffix=".tmp", delete=False,
+                    ) as stream:
+                        tmp = Path(stream.name)
+                    try:
+                        tmp.write_bytes(updated_bytes)
+                        if f_path.read_bytes() != expected_raw:
+                            raise ValueError("源码文件已在外部发生变动，请重试")
+                        retry_file_op(lambda p=tmp, t=f_path: os.replace(p, t))
+                    finally:
+                        tmp.unlink(missing_ok=True)
+                self.checkpoints.record(
+                    main_path, checkpoint_files, origin="app", label=f"诊断自动修复 ({applied_count} 项)"
+                )
+                build_outcome = self.build(main_path, wait=False, origin="app")
+
+        agent_prompt = ""
+        if agent_items:
+            blocks = []
+            for idx, item in enumerate(agent_items[:12], 1):
+                kind = str(item.get("kind") or "诊断项").strip()
+                msg = str(item.get("message") or "").strip()
+                raw_file = item.get("file") or str(main_path)
+                line_no = item.get("line")
+                loc = f"{Path(raw_file).name}" + (f":{line_no}" if line_no else "")
+                header = f"{idx}. [{kind}] {loc} — {msg}"
+                ctx_block = ""
+                try:
+                    fp = Path(raw_file).resolve()
+                    if fp.is_file() and fp.is_relative_to(main_dir) and line_no:
+                        text_ctx, _ = decode_source(fp.read_bytes())
+                        src_lines = text_ctx.splitlines()
+                        lo = max(1, int(line_no) - 8)
+                        hi = min(len(src_lines), int(line_no) + 8)
+                        excerpt = "\n".join(f"{ln}: {src_lines[ln - 1]}" for ln in range(lo, hi + 1))
+                        ctx_block = f"\n```tex\n{excerpt}\n```"
+                except (OSError, ValueError):
+                    ctx_block = ""
+                blocks.append(header + ctx_block)
+            agent_prompt = (
+                f"请帮我修复 LaTeX 稿件 `{main_path}` 中的以下 {len(blocks)} 项诊断问题，"
+                "修改对应源码后调用 `latex_compile` 验证编译无报错：\n\n"
+                + "\n\n".join(blocks)
+            )
+
+        return "诊断修复已处理", {
+            "applied_count": applied_count,
+            "agent_prompt": agent_prompt,
+            "build": build_outcome,
+        }
+
 
 def validate(value, schema, field="arguments"):
     kind = schema["type"]
@@ -1380,8 +1646,10 @@ def validate(value, schema, field="arguments"):
     if ("minimum" in schema and value < schema["minimum"]) or ("maximum" in schema and value > schema["maximum"]):
         raise ValueError(f"{field} is out of range")
     if kind == "array":
-        if not schema["minItems"] <= len(value) <= schema["maxItems"]:
-            raise ValueError(f"{field} must have {schema['minItems']} items")
+        min_items = schema.get("minItems", 0)
+        max_items = schema.get("maxItems", 10_000)
+        if not min_items <= len(value) <= max_items:
+            raise ValueError(f"{field} must have between {min_items} and {max_items} items")
         for index, entry in enumerate(value):
             validate(entry, schema["items"], f"{field}[{index}]")
         if schema is RECT and (value[2] <= 0 or value[3] <= 0):

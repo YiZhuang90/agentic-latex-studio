@@ -1248,12 +1248,13 @@ class PDFTests(TemporaryCase):
             )
         build.assert_called_once()
         updated = main.read_bytes().decode("utf-8")
-        self.assertIn("\\usepackage[normalem]{ulem}\r\n", updated)
+        self.assertNotIn(r"\IfFileExists{ulem.sty}", updated)
+        self.assertIn(r"\providecommand{\sout}[1]", updated)
         self.assertIn("\\usepackage{xcolor}\r\n", updated)
-        self.assertLess(updated.index(r"\usepackage[normalem]{ulem}"), updated.index(r"\begin{document}"))
+        self.assertLess(updated.index(r"\providecommand{\sout}[1]"), updated.index(r"\begin{document}"))
         self.assertIn(r"First sentence. \textcolor{red}{\sout{Target phrase}} here. Tail.", updated)
 
-        # Second \sout edit must NOT duplicate \usepackage[normalem]{ulem}
+        # Second \sout edit must NOT duplicate \providecommand{\sout}
         sha2 = hashlib.sha256(main.read_bytes()).hexdigest()
         pos2 = updated.index("Tail")
         with patch.object(studio, "build"):
@@ -1263,7 +1264,7 @@ class PDFTests(TemporaryCase):
                 replacement=r"\sout{Tail}",
             )
         updated2 = main.read_bytes().decode("utf-8")
-        self.assertEqual(updated2.count(r"\usepackage[normalem]{ulem}"), 1)
+        self.assertEqual(updated2.count(r"\providecommand{\sout}[1]"), 1)
         self.assertEqual(updated2.count(r"\usepackage{xcolor}"), 1)
 
     def test_detect_active_agy_workspace_auto_mounts_bound_and_keeps_unbound_clean(self):
@@ -1330,6 +1331,245 @@ class PDFTests(TemporaryCase):
             self.assertIsNone(opened_esp["active_doc"])
             self.assertFalse(opened_esp["has_project_file"])
             self.assertEqual(opened_esp["projects"], [])
+
+    def test_log_parser_denoises_infwarerr_and_classifies_warnings(self):
+        project_dir = self.directory / "Paper"
+        project_dir.mkdir()
+        main = str(project_dir / "main_v2.tex")
+        ext_sty = str(self.directory / "miktex" / "tex" / "latex" / "tools" / "array.sty")
+        log = "\n".join([
+            f"({main}",
+            f"({ext_sty}",
+            "Package: infwarerr 2019/12/03 v1.5 Providing info/warning/error messages (HO)",
+            r"LaTeX Warning: Command \@xhline has changed.",
+            ")",
+            "Package xcolor Warning: Incompatible color definition on input line 49.",
+            "Package xcolor Warning: Incompatible color definition on input line 116.",
+            "pdfTeX warning (ext4): destination with the same identifier (name{equation.1}) has been already used",
+            "pdfTeX warning (ext4): destination with the same identifier (name{equation.1}) has been already used",
+            "LaTeX Warning: Float too large for page by 14pt on input line 90.",
+            ")",
+        ])
+        parsed = parse_log(log, cwd=project_dir, main_file=main)
+        warns = parsed["warnings"]
+        # infwarerr must be completely ignored!
+        self.assertFalse(any("infwarerr" in w["message"] for w in warns))
+        by_fix = {(w["fix_kind"], w["auto_fix_id"]): w for w in warns}
+        # Deduplicated auto fixes
+        self.assertEqual(sum(1 for w in warns if w["auto_fix_id"] == "xcolor_colormodel"), 1)
+        self.assertEqual(sum(1 for w in warns if w["auto_fix_id"] == "hyperref_hypertexnames"), 1)
+        self.assertIn(("auto", "xcolor_colormodel"), by_fix)
+        self.assertIn(("auto", "hyperref_hypertexnames"), by_fix)
+        # External .sty warning is readonly_notice
+        readonly = [w for w in warns if w["fix_kind"] == "readonly_notice"]
+        self.assertEqual(len(readonly), 1)
+        self.assertIn("@xhline", readonly[0]["message"])
+        # In-project warning is agent-actionable
+        agent_w = [w for w in warns if w["fix_kind"] == "agent"]
+        self.assertEqual(len(agent_w), 1)
+        self.assertEqual(agent_w[0]["line"], 90)
+
+    def test_native_proofreader_cache_local_checks_and_publish_flow(self):
+        from server.mcp_server import dispatch
+
+        # Verify ZERO external API keys or external LLM URLs in server/proofreader.py
+        pr_src = (ROOT / "server" / "proofreader.py").read_text(encoding="utf-8")
+        for forbidden in ("GEMINI_API_KEY", "DEEPSEEK_API_KEY", "generativelanguage.googleapis.com", "api.deepseek.com", "urllib"):
+            self.assertNotIn(forbidden, pr_src)
+
+        workspace = self.directory / "proof_paper"
+        workspace.mkdir()
+        main = workspace / "main_v2.tex"
+        main.write_text(
+            "\\documentclass{article}\n"
+            "\\title{Sensitivity of the pipe flow transition}\n"
+            "\\begin{document}\n"
+            "\\begin{abstract}\n"
+            "The resulting supercritical one transition is found only for strong curvature.\n"
+            "\\end{abstract}\n"
+            "\n"
+            "In this study the the flow shows a interesting 20% increase with a uniform profile.\n"
+            "\n"
+            "\\begin{equation}\n"
+            "  x = y + z\n"
+            "\\end{equation}\n"
+            "\\end{document}\n",
+            encoding="utf-8",
+        )
+        studio = Studio(self.directory / "proof_data")
+        self.addCleanup(studio.close)
+        studio.select(main, "normal")
+
+        # 1. App read before subagent run returns uncached_count > 0 + instant local regex findings
+        res_app = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_proofread",
+            "arguments": {"tex_path": str(main)},
+        })
+        self.assertFalse(res_app.get("isError"), res_app)
+        st = res_app["structuredContent"]
+        self.assertEqual(st["status"], "ok")
+        self.assertGreaterEqual(st["uncached_count"], 3)
+        self.assertEqual(st["cached_chunks"], 0)
+        local_originals = {it["original"] for it in st["issues"]}
+        self.assertIn("the the", local_originals)
+        self.assertIn("20%", local_originals)
+        self.assertIn("a interesting", local_originals)
+        self.assertNotIn("a uniform", local_originals)
+
+        # 2. Subagent calls latex_get_proofread_chunks -> compact (< 40 KB) chunks without equation env
+        res_chunks = dispatch(studio, "tools/call", {
+            "name": "latex_get_proofread_chunks",
+            "arguments": {"tex_path": str(main)},
+        })
+        self.assertFalse(res_chunks.get("isError"), res_chunks)
+        chunk_payload = res_chunks["structuredContent"]
+        self.assertLess(len(json.dumps(chunk_payload).encode("utf-8")), 40_000)
+        chunks = chunk_payload["uncached_chunks"]
+        self.assertFalse(any("x = y + z" in c["text"] for c in chunks))
+        abs_chunk = next(c for c in chunks if "supercritical one transition" in c["text"])
+
+        # 3. Subagent publishes verified finding + clean chunk hashes -> bumps studio.seq & caches!
+        seq_before = studio.seq
+        res_pub = dispatch(studio, "tools/call", {
+            "name": "latex_publish_proofread",
+            "arguments": {
+                "tex_path": str(main),
+                "checked_hashes": [c["chunk_hash"] for c in chunks],
+                "issues": [
+                    {
+                        "chunk_id": abs_chunk["chunk_id"],
+                        "chunk_hash": abs_chunk["chunk_hash"],
+                        "category": "duplication",
+                        "original": "supercritical one transition",
+                        "replacement": "supercritical transition",
+                        "message": "多余词「one」",
+                    },
+                    # Unbalanced brace issue must be rejected!
+                    {
+                        "chunk_id": abs_chunk["chunk_id"],
+                        "category": "typo",
+                        "original": "strong curvature",
+                        "replacement": "strong {curvature",
+                        "message": "bad brace",
+                    },
+                ],
+            },
+        })
+        self.assertFalse(res_pub.get("isError"), res_pub)
+        self.assertGreater(studio.seq, seq_before)
+        pub_data = res_pub["structuredContent"]
+        self.assertEqual(pub_data["published_count"], 1)
+        self.assertEqual(pub_data["uncached_count"], 0)
+        self.assertEqual(pub_data["cached_chunks"], len(chunks))
+
+        # 4. Subsequent app_proofread hits cache with 0 uncached chunks and exact span/line/sha256!
+        res_cached = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_proofread",
+            "arguments": {"tex_path": str(main)},
+        })
+        cached_st = res_cached["structuredContent"]
+        self.assertEqual(cached_st["uncached_count"], 0)
+        self.assertEqual(cached_st["cached_chunks"], len(chunks))
+        dup_issue = next(it for it in cached_st["issues"] if it["original"] == "supercritical one transition")
+        text_disk = main.read_bytes().decode("utf-8")
+        s, e = dup_issue["span"]
+        self.assertEqual(text_disk[s:e], "supercritical one transition")
+        self.assertEqual(dup_issue["line"], 5)
+        self.assertEqual(dup_issue["source_sha256"], hashlib.sha256(main.read_bytes()).hexdigest())
+        # Verify the exact span returned by Proofreader applies cleanly via fix_diagnostics (including CRLF)
+        res_apply = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_fix_diagnostics",
+            "arguments": {
+                "tex_path": str(main),
+                "replacements": [{
+                    "target_file": dup_issue["file"],
+                    "source_sha256": dup_issue["source_sha256"],
+                    "edit_span": dup_issue["span"],
+                    "original_snippet": dup_issue["original"],
+                    "replacement": dup_issue["replacement"],
+                }],
+            },
+        })
+        self.assertFalse(res_apply.get("isError"), res_apply)
+        self.assertEqual(res_apply["structuredContent"]["applied_count"], 1)
+        self.assertIn("supercritical transition", main.read_bytes().decode("utf-8"))
+        self.assertNotIn("supercritical one transition", main.read_bytes().decode("utf-8"))
+
+    def test_fix_diagnostics_batch_descending_spans_preamble_and_agent_prompt(self):
+        from server.mcp_server import dispatch
+
+        workspace = self.directory / "fix_diag"
+        workspace.mkdir()
+        main = workspace / "main_v2.tex"
+        original_content = (
+            "\\documentclass[lineno]{article}\r\n"
+            "\\usepackage{xcolor}\r\n"
+            "\\usepackage{hyperref}\r\n"
+            "\\hypersetup{colorlinks=true}\r\n"
+            "\\begin{document}\r\n"
+            "The supercritical one transition occurs in the the pipe.\r\n"
+            "An overfull line sits here.\r\n"
+            "\\end{document}\r\n"
+        )
+        main.write_bytes(original_content.encode("utf-8"))
+        studio = Studio(self.directory / "fix_diag_data")
+        self.addCleanup(studio.close)
+        studio.select(main, "normal")
+
+        sha = hashlib.sha256(main.read_bytes()).hexdigest()
+        s1 = original_content.index("supercritical one transition")
+        s2 = original_content.index("the the")
+
+        # Overlapping spans must raise cleanly without modifying file
+        bad_overlap = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_fix_diagnostics",
+            "arguments": {
+                "tex_path": str(main),
+                "replacements": [
+                    {"target_file": str(main), "source_sha256": sha, "edit_span": [s1, s1 + 17],
+                     "original_snippet": "supercritical one", "replacement": "supercritical"},
+                    {"target_file": str(main), "source_sha256": sha, "edit_span": [s1 + 14, s1 + 28],
+                     "original_snippet": "one transition", "replacement": "transition"},
+                ],
+            },
+        })
+        self.assertTrue(bad_overlap.get("isError"))
+
+        # Valid batch: 2 body replacements (passed out of order to verify descending application)
+        # + BOTH auto_fix_ids + 1 agent_item
+        with patch.object(studio, "build", return_value={"status": "ok", "page_count": 1, "pass_count": 1}) as build_mock:
+            res = dispatch(studio, "tools/call", {
+                "name": "latex_studio_app_fix_diagnostics",
+                "arguments": {
+                    "tex_path": str(main),
+                    "auto_fix_ids": ["hyperref_hypertexnames", "xcolor_colormodel"],
+                    "replacements": [
+                        {"target_file": str(main), "source_sha256": sha, "edit_span": [s1, s1 + len("supercritical one transition")],
+                         "original_snippet": "supercritical one transition", "replacement": "supercritical transition"},
+                        {"target_file": str(main), "source_sha256": sha, "edit_span": [s2, s2 + len("the the")],
+                         "original_snippet": "the the", "replacement": "the"},
+                    ],
+                    "agent_items": [
+                        {"kind": "Overfull", "file": str(main), "line": 7, "message": "Overfull \\hbox (12pt too wide)"},
+                    ],
+                },
+            })
+        self.assertFalse(res.get("isError"), res)
+        payload = res["structuredContent"]
+        self.assertEqual(payload["applied_count"], 4)
+        build_mock.assert_called_once_with(main.resolve(), wait=False, origin="app")
+        self.assertIn("Overfull", payload["agent_prompt"])
+        self.assertIn("An overfull line sits here.", payload["agent_prompt"])
+        self.assertIn("latex_compile", payload["agent_prompt"])
+
+        updated = main.read_bytes().decode("utf-8")
+        self.assertIn("\\RequirePackage{xcolor}\r\n", updated)
+        self.assertIn("\\PassOptionsToPackage{hypertexnames=false}{hyperref}\r\n", updated)
+        self.assertIn("\\hypersetup{hypertexnames=false, colorlinks=true}", updated)
+        self.assertLess(updated.index(r"\RequirePackage{xcolor}"), updated.index(r"\documentclass"))
+        self.assertIn("The supercritical transition occurs in the pipe.", updated)
+        entries = studio.checkpoints.list_entries(main)["entries"]
+        self.assertEqual(entries[0]["label"], "诊断自动修复 (4 项)")
 
     def test_structural_fingerprints_and_real_workers(self):
         first, second = self.directory / "first.pdf", self.directory / "second.pdf"
@@ -2040,12 +2280,16 @@ class IntegrationTests(TemporaryCase):
                 self.assertLess(len(resource["text"].encode("utf-8")), 1_048_576)
                 self.assertNotRegex(resource["text"], r"https?://[A-Za-z0-9]")
                 definitions = {tool["name"]: tool for tool in replies[4]["result"]["tools"]}
-                self.assertEqual(len(definitions), 15)
+                self.assertEqual(len(definitions), 19)
                 self.assertEqual(definitions["latex_studio_app_project"]["_meta"]["ui"]["visibility"], ["app"])
                 self.assertEqual(definitions["latex_studio_app_direct_edit"]["_meta"]["ui"]["visibility"], ["app"])
                 self.assertEqual(definitions["latex_studio_app_checkpoints"]["_meta"]["ui"]["visibility"], ["app"])
                 self.assertEqual(definitions["latex_studio_app_prepare_superpower"]["_meta"]["ui"]["visibility"], ["app"])
+                self.assertEqual(definitions["latex_studio_app_proofread"]["_meta"]["ui"]["visibility"], ["app"])
+                self.assertEqual(definitions["latex_studio_app_fix_diagnostics"]["_meta"]["ui"]["visibility"], ["app"])
                 self.assertIn("model", definitions["latex_get_audit_packet"]["_meta"]["ui"]["visibility"])
+                self.assertIn("model", definitions["latex_get_proofread_chunks"]["_meta"]["ui"]["visibility"])
+                self.assertIn("model", definitions["latex_publish_proofread"]["_meta"]["ui"]["visibility"])
                 opener = definitions["open_latex_studio"]
                 self.assertFalse(opener["inputSchema"].get("required"))
                 self.assertEqual(opener["_meta"]["ui"], {"resourceUri": RESOURCE["uri"], "visibility": ["model", "app"]})

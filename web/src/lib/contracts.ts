@@ -24,6 +24,11 @@ export interface SourceLocation {
   line: number | null;
 }
 export interface Diagnostic extends SourceLocation { message: string }
+export interface WarningItem extends SourceLocation {
+  message: string;
+  fix_kind?: "auto" | "agent" | "readonly_notice";
+  auto_fix_id?: string;
+}
 export interface OverfullBox extends SourceLocation { line_end: number | null; excess_pt: number }
 export interface Diagnostics {
   error_count: number;
@@ -33,7 +38,46 @@ export interface Diagnostics {
   overfull_boxes: OverfullBox[];
   undefined_citations: string[];
   undefined_refs: string[];
-  warnings?: Diagnostic[];
+  warnings?: WarningItem[];
+}
+export type ProofreadCategory = "typo" | "duplication" | "grammar" | "latex_punct";
+export interface ProofreadIssue {
+  id: string;
+  category: ProofreadCategory;
+  file: string;
+  line: number;
+  span: [number, number];
+  source_sha256: string;
+  original: string;
+  replacement: string;
+  message: string;
+}
+export interface ProofreadResponse {
+  status: "ok" | "local_only" | "error";
+  model_used?: string;
+  uncached_count?: number;
+  cached_chunks: number;
+  scanned_chunks?: number;
+  issues: ProofreadIssue[];
+  error?: string;
+}
+export interface AgentFixItem {
+  kind: string;
+  file?: string;
+  line?: number;
+  message: string;
+}
+export interface LocalReplacementItem {
+  target_file: string;
+  source_sha256: string;
+  edit_span: [number, number];
+  original_snippet: string;
+  replacement: string;
+}
+export interface FixDiagnosticsResponse {
+  applied_count: number;
+  agent_prompt: string;
+  build?: Record<string, unknown> | null;
 }
 export interface Projection {
   page: number | null;

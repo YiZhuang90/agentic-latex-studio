@@ -1,0 +1,587 @@
+"""Paragraph-cached local + Antigravity flash_lite subagent proofreader (zero external APIs)."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+from threading import RLock
+
+from .synctex_engine import (
+    _is_brace_balanced,
+    _scan_balanced_group,
+    _strip_tex_comment,
+    decode_source,
+    is_content_source,
+)
+from .win_proc import retry_file_op
+
+
+_CACHE_VERSION = 2
+_MAX_CACHE_ENTRIES = 800
+_VALID_CATEGORIES = ("typo", "duplication", "grammar", "latex_punct")
+
+_SKIP_ENVS = {
+    "equation", "equation*", "align", "align*", "gather", "gather*",
+    "multline", "multline*", "flalign", "flalign*", "eqnarray", "eqnarray*",
+    "tabular", "tabular*", "tikzpicture", "verbatim", "lstlisting", "minted",
+    "thebibliography", "filecontents", "filecontents*",
+}
+_FLOAT_ENVS = {"figure", "figure*", "table", "table*"}
+_ENV_BEGIN_RE = re.compile(r"\\begin\s*\{([a-zA-Z*]+)\}")
+_ENV_END_RE = re.compile(r"\\end\s*\{([a-zA-Z*]+)\}")
+_INPUT_RE = re.compile(r"\\(?:input|include)\s*\{([^{}]+)\}")
+_STRUCTURAL_LINE_RE = re.compile(
+    r"^\s*(?:\\(?:documentclass|usepackage|hypersetup|newcommand|renewcommand|providecommand|def|"
+    r"bibliographystyle|bibliography|maketitle|tableofcontents|newpage|clearpage|pagebreak|"
+    r"centering|includegraphics|label|vspace|hspace|noindent|bigskip|medskip|smallskip|"
+    r"begin\{[^}]+\}|end\{[^}]+\})|%)"
+)
+_DUP_WORD_RE = re.compile(r"(?<![A-Za-z\\])\b([A-Za-z]{2,})[ \t]+\1\b(?![A-Za-z])", re.I)
+_UNESCAPED_PCT_RE = re.compile(r"(?<![\\\d])\b(\d+(?:\.\d+)?)%(?=[ \t]+[a-z]{2,})")
+_ARTICLE_A_VOWEL_RE = re.compile(r"(?<![A-Za-z\\])\b(a)[ \t]+([aeiou][a-z]{2,})\b")
+_ARTICLE_A_EXCEPTIONS = (
+    "uni", "use", "usu", "uti", "ubiq", "uran", "eur", "eup", "one", "once", "ouija",
+    "utop", "ukrain", "ugand", "uruguay", "euler",
+)
+_PRESERVE_CMD_RE = re.compile(r"\\(?:cite\w*|ref|eqref|autoref|cref|Cref|label)\*?\{[^{}]*\}")
+
+
+def _collect_project_tex_files(main_tex_path: Path, active_files=None, max_files=12) -> list[Path]:
+    root = main_tex_path.parent.resolve()
+    ordered = []
+    seen = set()
+
+    def visit(path: Path):
+        if len(ordered) >= max_files:
+            return
+        try:
+            resolved = path.resolve()
+            if not resolved.is_file() or not resolved.is_relative_to(root) or not is_content_source(resolved):
+                return
+            key = os.path.normcase(str(resolved))
+            if key in seen:
+                return
+            seen.add(key)
+            ordered.append(resolved)
+            text, _ = decode_source(resolved.read_bytes())
+        except OSError:
+            return
+        for raw_line in text.splitlines():
+            clean = _strip_tex_comment(raw_line)
+            for m in _INPUT_RE.finditer(clean):
+                target_name = m.group(1).strip()
+                if not target_name:
+                    continue
+                cand = resolved.parent / target_name
+                if cand.suffix == "":
+                    cand = cand.with_suffix(".tex")
+                if not cand.is_file():
+                    cand = root / target_name
+                    if cand.suffix == "":
+                        cand = cand.with_suffix(".tex")
+                if cand.is_file():
+                    visit(cand)
+
+    visit(main_tex_path)
+    if active_files:
+        for af in active_files:
+            if af:
+                visit(Path(af))
+    return ordered
+
+
+def _extract_command_chunks(full_text: str, pattern: re.Pattern, file_str: str, sha: str, counter: list[int]) -> list[dict]:
+    chunks = []
+    pos = 0
+    n = len(full_text)
+    while pos < n:
+        m = pattern.search(full_text, pos)
+        if not m:
+            break
+        line_start = full_text.rfind("\n", 0, m.start()) + 1
+        prefix_on_line = full_text[line_start:m.start()]
+        if re.search(r"(?<!\\)%", prefix_on_line):
+            pos = m.end()
+            continue
+        open_brace = m.end() - 1
+        close_brace = _scan_balanced_group(full_text, open_brace, "{", "}")
+        pos = close_brace
+        inner_s, inner_e = open_brace + 1, close_brace - 1
+        if inner_e > inner_s:
+            chunk_text = full_text[inner_s:inner_e]
+            if len(chunk_text.strip()) >= 12:
+                cid = f"c{counter[0]}"
+                counter[0] += 1
+                chunks.append({
+                    "chunk_id": cid,
+                    "chunk_hash": hashlib.sha256(chunk_text.encode("utf-8")).hexdigest()[:16],
+                    "file": file_str,
+                    "source_sha256": sha,
+                    "start_line": full_text.count("\n", 0, inner_s) + 1,
+                    "char_offset": inner_s,
+                    "end_offset": inner_e,
+                    "text": chunk_text,
+                })
+    return chunks
+
+
+def extract_prose_chunks(main_tex_path: Path, active_files=None) -> tuple[list[dict], dict[str, str]]:
+    """Extract offset-preserving prose chunks across active .tex files."""
+    chunks = []
+    file_texts = {}
+    counter = [0]
+    title_re = re.compile(r"\\title\*?(?:\[[^\]]*\])?\s*\{")
+    caption_re = re.compile(r"\\caption\*?(?:\[[^\]]*\])?\s*\{")
+
+    for tex_path in _collect_project_tex_files(Path(main_tex_path), active_files=active_files):
+        try:
+            raw = tex_path.read_bytes()
+        except OSError:
+            continue
+        sha = hashlib.sha256(raw).hexdigest()
+        full_text, _ = decode_source(raw)
+        file_str = str(tex_path)
+        file_texts[file_str] = full_text
+
+        doc_m = re.search(r"(?m)^(?![ \t]*%)[^\r\n]*\\begin\s*\{document\}", full_text)
+        if doc_m:
+            preamble = full_text[:doc_m.start()]
+            chunks.extend(_extract_command_chunks(preamble, title_re, file_str, sha, counter))
+            body_start_offset = doc_m.end()
+        else:
+            body_start_offset = 0
+
+        line_spans = []
+        cursor = 0
+        for m in re.finditer(r"[^\n]*(?:\n|$)", full_text):
+            if m.start() == m.end():
+                continue
+            line_spans.append((m.start(), m.end()))
+            cursor = m.end()
+        if cursor < len(full_text):
+            line_spans.append((cursor, len(full_text)))
+
+        env_stack = []
+        para_start = None
+        para_end = None
+
+        def flush_para():
+            nonlocal para_start, para_end
+            if para_start is not None and para_end is not None and para_end > para_start:
+                seg = full_text[para_start:para_end]
+                lead = len(seg) - len(seg.lstrip())
+                trail = len(seg) - len(seg.rstrip())
+                s = para_start + lead
+                e = para_end - trail
+                if e > s:
+                    chunk_text = full_text[s:e]
+                    if len(re.findall(r"[A-Za-z]{2,}", chunk_text)) >= 3:
+                        cid = f"c{counter[0]}"
+                        counter[0] += 1
+                        chunks.append({
+                            "chunk_id": cid,
+                            "chunk_hash": hashlib.sha256(chunk_text.encode("utf-8")).hexdigest()[:16],
+                            "file": file_str,
+                            "source_sha256": sha,
+                            "start_line": full_text.count("\n", 0, s) + 1,
+                            "char_offset": s,
+                            "end_offset": e,
+                            "text": chunk_text,
+                        })
+            para_start = None
+            para_end = None
+
+        for ls, le in line_spans:
+            if le <= body_start_offset:
+                continue
+            line_text = full_text[ls:le].rstrip("\r\n")
+            stripped = line_text.strip()
+            uncommented = _strip_tex_comment(line_text)
+
+            begins = [bm.group(1) for bm in _ENV_BEGIN_RE.finditer(uncommented)]
+            ends = [em.group(1) for em in _ENV_END_RE.finditer(uncommented)]
+
+            if begins or ends:
+                flush_para()
+                for b in begins:
+                    env_stack.append(b)
+                for e_name in ends:
+                    for idx in range(len(env_stack) - 1, -1, -1):
+                        if env_stack[idx] == e_name:
+                            del env_stack[idx]
+                            break
+                continue
+
+            if not stripped or stripped.startswith("%"):
+                flush_para()
+                continue
+
+            if any(env in _SKIP_ENVS for env in env_stack):
+                flush_para()
+                continue
+
+            if any(env in _FLOAT_ENVS for env in env_stack):
+                flush_para()
+                cm = caption_re.search(uncommented)
+                if cm:
+                    open_brace = ls + cm.end() - 1
+                    close_brace = _scan_balanced_group(full_text, open_brace, "{", "}")
+                    in_s, in_e = open_brace + 1, close_brace - 1
+                    if in_e > in_s:
+                        cap_text = full_text[in_s:in_e]
+                        if len(re.findall(r"[A-Za-z]{2,}", cap_text)) >= 3:
+                            cid = f"c{counter[0]}"
+                            counter[0] += 1
+                            chunks.append({
+                                "chunk_id": cid,
+                                "chunk_hash": hashlib.sha256(cap_text.encode("utf-8")).hexdigest()[:16],
+                                "file": file_str,
+                                "source_sha256": sha,
+                                "start_line": full_text.count("\n", 0, in_s) + 1,
+                                "char_offset": in_s,
+                                "end_offset": in_e,
+                                "text": cap_text,
+                            })
+                continue
+
+            if _STRUCTURAL_LINE_RE.match(line_text):
+                flush_para()
+                continue
+
+            if para_start is None:
+                para_start = ls
+            para_end = le
+
+        flush_para()
+    return chunks, file_texts
+
+
+def _is_inside_math_or_comment(text: str, pos: int) -> bool:
+    line_start = text.rfind("\n", 0, pos) + 1
+    in_math = False
+    i = line_start
+    while i < pos:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "%":
+            return True
+        if ch == "$":
+            if i + 1 < pos and text[i + 1] == "$":
+                in_math = not in_math
+                i += 2
+                continue
+            in_math = not in_math
+        i += 1
+    return in_math
+
+
+def _local_regex_issues(chunk: dict, full_text: str) -> list[dict]:
+    found = []
+    text = chunk["text"]
+    base = chunk["char_offset"]
+
+    # 1. Adjacent duplicate words ("the the", "is is")
+    for m in _DUP_WORD_RE.finditer(text):
+        word = m.group(1)
+        if word.lower() in ("that", "had"):
+            continue
+        if _is_inside_math_or_comment(text, m.start()):
+            continue
+        orig = m.group(0)
+        if text.count(orig) != 1:
+            continue
+        span_s = base + m.start()
+        span_e = base + m.end()
+        found.append({
+            "id": hashlib.sha256(f"{chunk['file']}:{span_s}:{orig}:{word}".encode("utf-8")).hexdigest()[:12],
+            "category": "duplication",
+            "file": chunk["file"],
+            "line": full_text.count("\n", 0, span_s) + 1,
+            "span": [span_s, span_e],
+            "source_sha256": chunk["source_sha256"],
+            "original": orig,
+            "replacement": word,
+            "message": f"重复词「{word}」",
+        })
+
+    # 2. Unescaped % after digits before lowercase prose
+    for m in _UNESCAPED_PCT_RE.finditer(text):
+        if _is_inside_math_or_comment(text, m.start()):
+            continue
+        orig = m.group(0)
+        repl = f"{m.group(1)}\\%"
+        if text.count(orig) != 1:
+            continue
+        span_s = base + m.start()
+        span_e = base + m.end()
+        found.append({
+            "id": hashlib.sha256(f"{chunk['file']}:{span_s}:{orig}:{repl}".encode("utf-8")).hexdigest()[:12],
+            "category": "latex_punct",
+            "file": chunk["file"],
+            "line": full_text.count("\n", 0, span_s) + 1,
+            "span": [span_s, span_e],
+            "source_sha256": chunk["source_sha256"],
+            "original": orig,
+            "replacement": repl,
+            "message": "数字后的 % 未转义，后续内容会被 LaTeX 注释",
+        })
+
+    # 3. Obvious "a + vowel-sound word" article error (excluding standard consonant-sound exceptions)
+    for m in _ARTICLE_A_VOWEL_RE.finditer(text):
+        nxt = m.group(2)
+        if any(nxt.startswith(prefix) for prefix in _ARTICLE_A_EXCEPTIONS):
+            continue
+        if _is_inside_math_or_comment(text, m.start()):
+            continue
+        # Skip if immediately preceded by "(" like "(a) and" or macro brace
+        if m.start() > 0 and text[m.start() - 1] in "({\\$":
+            continue
+        orig = m.group(0)
+        repl = f"an {nxt}"
+        if text.count(orig) != 1:
+            continue
+        span_s = base + m.start()
+        span_e = base + m.end()
+        found.append({
+            "id": hashlib.sha256(f"{chunk['file']}:{span_s}:{orig}:{repl}".encode("utf-8")).hexdigest()[:12],
+            "category": "grammar",
+            "file": chunk["file"],
+            "line": full_text.count("\n", 0, span_s) + 1,
+            "span": [span_s, span_e],
+            "source_sha256": chunk["source_sha256"],
+            "original": orig,
+            "replacement": repl,
+            "message": f"冠词错误：应为「an {nxt}」",
+        })
+    return found
+
+
+def _ground_issue(chunk: dict, raw_issue: dict, full_text: str) -> dict | None:
+    if not isinstance(raw_issue, dict):
+        return None
+    category = str(raw_issue.get("category", "")).strip()
+    if category not in _VALID_CATEGORIES:
+        return None
+    original = raw_issue.get("original")
+    replacement = raw_issue.get("replacement")
+    message = str(raw_issue.get("message", "")).strip()[:120]
+    if not isinstance(original, str) or not isinstance(replacement, str):
+        return None
+    if not (3 <= len(original) <= 180) or original == replacement:
+        return None
+    if not _is_brace_balanced(original) or not _is_brace_balanced(replacement):
+        return None
+    orig_cmds = _PRESERVE_CMD_RE.findall(original)
+    if orig_cmds and any(cmd not in replacement for cmd in orig_cmds):
+        return None
+    if chunk["text"].count(original) != 1:
+        return None
+    rel_pos = chunk["text"].find(original)
+    span_s = chunk["char_offset"] + rel_pos
+    span_e = span_s + len(original)
+    if full_text[span_s:span_e] != original:
+        return None
+    return {
+        "id": hashlib.sha256(f"{chunk['file']}:{span_s}:{original}:{replacement}".encode("utf-8")).hexdigest()[:12],
+        "category": category,
+        "file": chunk["file"],
+        "line": full_text.count("\n", 0, span_s) + 1,
+        "span": [span_s, span_e],
+        "source_sha256": chunk["source_sha256"],
+        "original": original,
+        "replacement": replacement,
+        "message": message or "拼写或语法建议",
+    }
+
+
+def _dedup_issues(issues: list[dict]) -> list[dict]:
+    merged = []
+    seen = set()
+    for issue in issues:
+        key = (os.path.normcase(issue["file"]), issue["span"][0], issue["span"][1])
+        if key in seen:
+            continue
+        overlaps = any(
+            os.path.normcase(ex["file"]) == key[0]
+            and not (issue["span"][1] <= ex["span"][0] or issue["span"][0] >= ex["span"][1])
+            for ex in merged
+        )
+        if overlaps:
+            continue
+        seen.add(key)
+        merged.append(issue)
+    merged.sort(key=lambda item: (item["file"], item["line"], item["span"][0]))
+    return merged
+
+
+class Proofreader:
+    def __init__(self, data_dir):
+        self.cache_path = Path(data_dir) / "proofread_cache.json"
+        self._lock = RLock()
+
+    def _load_cache(self) -> dict:
+        try:
+            if self.cache_path.is_file():
+                data = json.loads(retry_file_op(lambda: self.cache_path.read_text(encoding="utf-8")))
+                if isinstance(data, dict) and data.get("v") == _CACHE_VERSION and isinstance(data.get("entries"), dict):
+                    return data
+        except (OSError, ValueError):
+            pass
+        return {"v": _CACHE_VERSION, "model": "flash_lite", "entries": {}}
+
+    def _save_cache(self, cache: dict):
+        entries = cache.get("entries", {})
+        if len(entries) > _MAX_CACHE_ENTRIES:
+            keys = list(entries.keys())[-_MAX_CACHE_ENTRIES:]
+            cache["entries"] = {k: entries[k] for k in keys}
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.cache_path.with_suffix(".tmp")
+        try:
+            retry_file_op(lambda: tmp.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8"))
+            retry_file_op(lambda: os.replace(tmp, self.cache_path))
+        except OSError:
+            pass
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def get_uncached_chunks(self, tex_path, active_files=None, *, force: bool = False, max_bytes: int = 36_000) -> dict:
+        resolved_main = Path(tex_path).resolve()
+        chunks, file_texts = extract_prose_chunks(resolved_main, active_files=active_files)
+        with self._lock:
+            cache = self._load_cache()
+            entries = cache["entries"]
+            model_used = cache.get("model") or "flash_lite"
+
+        all_uncached = []
+        cached_count = 0
+        cached_issues = []
+        local_issues = []
+
+        for chunk in chunks:
+            full_text = file_texts.get(chunk["file"], "")
+            h = chunk["chunk_hash"]
+            if not force and h in entries:
+                cached_count += 1
+                for raw_item in entries[h]:
+                    grounded = _ground_issue(chunk, raw_item, full_text)
+                    if grounded is not None:
+                        cached_issues.append(grounded)
+            else:
+                all_uncached.append(chunk)
+            local_issues.extend(_local_regex_issues(chunk, full_text))
+
+        # Pack uncached chunks within the compact byte budget (< 40 KB)
+        packed = []
+        used_bytes = 0
+        for chunk in all_uncached:
+            item = {
+                "chunk_id": chunk["chunk_id"],
+                "chunk_hash": chunk["chunk_hash"],
+                "file": chunk["file"],
+                "start_line": chunk["start_line"],
+                "char_offset": chunk["char_offset"],
+                "text": chunk["text"],
+            }
+            item_size = len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
+            if packed and used_bytes + item_size > max_bytes:
+                break
+            packed.append(item)
+            used_bytes += item_size
+
+        merged_issues = _dedup_issues([*cached_issues, *local_issues])
+        return {
+            "tex_path": str(resolved_main),
+            "model_used": model_used,
+            "uncached_chunks": packed,
+            "uncached_count": len(all_uncached),
+            "cached_chunks": cached_count,
+            "cached_issues": _dedup_issues(cached_issues),
+            "local_issues": _dedup_issues(local_issues),
+            "issues": merged_issues,
+        }
+
+    def publish_subagent_issues(
+        self,
+        tex_path,
+        checked_chunk_hashes,
+        raw_issues,
+        *,
+        active_files=None,
+        model_used: str = "flash_lite",
+    ) -> dict:
+        resolved_main = Path(tex_path).resolve()
+        chunks, file_texts = extract_prose_chunks(resolved_main, active_files=active_files)
+        by_id = {c["chunk_id"]: c for c in chunks}
+        by_hash = {c["chunk_hash"]: c for c in chunks}
+        by_file: dict[str, list[dict]] = {}
+        for c in chunks:
+            by_file.setdefault(os.path.normcase(c["file"]), []).append(c)
+
+        grouped_to_cache: dict[str, list[dict]] = {}
+        for raw_h in (checked_chunk_hashes or ()):
+            if isinstance(raw_h, str) and raw_h.strip() in by_hash:
+                grouped_to_cache.setdefault(raw_h.strip(), [])
+
+        verified_new = []
+        for raw_item in (raw_issues or ()):
+            if not isinstance(raw_item, dict):
+                continue
+            target_chunk = None
+            cid = raw_item.get("chunk_id")
+            chash = raw_item.get("chunk_hash")
+            if isinstance(cid, str) and cid in by_id:
+                target_chunk = by_id[cid]
+            elif isinstance(chash, str) and chash in by_hash:
+                target_chunk = by_hash[chash]
+            else:
+                orig = raw_item.get("original")
+                f_hint = raw_item.get("file")
+                pool = by_file.get(os.path.normcase(str(Path(f_hint).resolve())), chunks) if isinstance(f_hint, str) and f_hint.strip() else chunks
+                if isinstance(orig, str) and orig:
+                    matches = [c for c in pool if c["text"].count(orig) == 1]
+                    if len(matches) == 1:
+                        target_chunk = matches[0]
+            if target_chunk is None:
+                continue
+            full_text = file_texts.get(target_chunk["file"], "")
+            grounded = _ground_issue(target_chunk, raw_item, full_text)
+            if grounded is None:
+                continue
+            verified_new.append(grounded)
+            grouped_to_cache.setdefault(target_chunk["chunk_hash"], []).append({
+                "category": grounded["category"],
+                "original": grounded["original"],
+                "replacement": grounded["replacement"],
+                "message": grounded["message"],
+            })
+
+        with self._lock:
+            cache = self._load_cache()
+            cache["model"] = model_used or "flash_lite"
+            for h, items in grouped_to_cache.items():
+                cache["entries"][h] = items
+            self._save_cache(cache)
+
+        refreshed = self.get_uncached_chunks(resolved_main, active_files=active_files)
+        return {
+            "status": "ok",
+            "model_used": model_used or "flash_lite",
+            "published_count": len(verified_new),
+            "checked_count": len(grouped_to_cache),
+            "uncached_count": refreshed["uncached_count"],
+            "cached_chunks": refreshed["cached_chunks"],
+            "issues": refreshed["issues"],
+        }
+
+    def read_status(self, tex_path, active_files=None, *, force: bool = False) -> dict:
+        data = self.get_uncached_chunks(tex_path, active_files=active_files, force=force)
+        return {
+            "status": "ok",
+            "model_used": data["model_used"] if data["cached_chunks"] > 0 else "flash_lite",
+            "uncached_count": data["uncached_count"],
+            "cached_chunks": data["cached_chunks"],
+            "scanned_chunks": 0,
+            "issues": data["issues"],
+        }

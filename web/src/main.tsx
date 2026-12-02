@@ -18,7 +18,7 @@ import { Separator } from "./components/ui/separator";
 import { Tabs, TabsList, TabsTrigger } from "./components/ui/tabs";
 import { Textarea } from "./components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./components/ui/tooltip";
-import type { AgyProjectItem, Anchor, Annotation, CheckpointEntry, CheckpointListResponse, Focus, ProjectListResponse, Projection, Rect, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, Word } from "./lib/contracts";
+import type { AgentFixItem, AgyProjectItem, Anchor, Annotation, CheckpointEntry, CheckpointListResponse, FixDiagnosticsResponse, Focus, LocalReplacementItem, ProjectListResponse, Projection, ProofreadCategory, ProofreadResponse, Rect, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, WarningItem, Word } from "./lib/contracts";
 import { CitationEditor, VisualMathEditor } from "./lib/mathEdit";
 import { CrossRefEditor, MixedProseEditor } from "./lib/proseEdit";
 import { Scheduler } from "./lib/scheduler";
@@ -37,6 +37,18 @@ const tool = {
   superpower: "latex_studio_app_prepare_superpower",
   directEdit: "latex_studio_app_direct_edit",
   project: "latex_studio_app_project",
+  proofread: "latex_studio_app_proofread",
+  fixDiagnostics: "latex_studio_app_fix_diagnostics",
+};
+const proofreadCategoryLabels: Record<ProofreadCategory, string> = {
+  typo: "拼写",
+  duplication: "重复词",
+  grammar: "语法",
+  latex_punct: "格式",
+};
+const autoFixLabels: Record<string, string> = {
+  hyperref_hypertexnames: "Hyperref 锚点冲突（hypertexnames=false）",
+  xcolor_colormodel: "xcolor 颜色模型冲突（rgb）",
 };
 const projectTemplates = {
   article: "通用单栏期刊 (Article)",
@@ -278,6 +290,10 @@ function Studio() {
   const [targetJournal, setTargetJournal] = useState("");
   const [activeInfo, setActiveInfo] = useState<string | null>(null);
   const [ignoredLayoutAlerts, setIgnoredLayoutAlerts] = useState<Set<string>>(() => new Set());
+  const [proofread, setProofread] = useState<{ path: string; data: ProofreadResponse }>();
+  const [proofreadLoading, setProofreadLoading] = useState(false);
+  const [ignoredProofreadIds, setIgnoredProofreadIds] = useState<Set<string>>(() => new Set());
+  const proofreadSeq = useRef(0);
   const [query, setQuery] = useState("");
   const [match, setMatch] = useState(0);
   const [base, setBase] = useState(620);
@@ -509,6 +525,26 @@ function Studio() {
       .catch(error => { if (active) report(error, "读取版本失败"); });
     return () => { active = false; };
   }, [drawer, tab, historyPath, state?.checkpoints_seq, state?.stale_source, working]);
+
+  function runProofread(texPath: string, force = false) {
+    const reqId = ++proofreadSeq.current;
+    setProofreadLoading(true);
+    void scheduler.call<ProofreadResponse>(tool.proofread, { tex_path: texPath, force })
+      .then(data => {
+        if (proofreadSeq.current === reqId) setProofread({ path: texPath, data });
+      })
+      .catch(() => {
+        /* Non-blocking: compile diagnostics remain fully usable if proofread is unavailable. */
+      })
+      .finally(() => {
+        if (proofreadSeq.current === reqId) setProofreadLoading(false);
+      });
+  }
+
+  useEffect(() => {
+    if (!drawer || tab !== "diagnostics" || !doc?.tex_path || state?.build_in_progress) return;
+    runProofread(doc.tex_path, false);
+  }, [drawer, tab, doc?.tex_path, doc?.build_id, state?.state_seq, state?.build_in_progress]);
 
   function settleViewport() {
     const next = ++motion.current;
@@ -1158,23 +1194,182 @@ function Studio() {
   const effectiveDrawerWidth = Math.min(Math.max(drawerWidth, 200), maxDrawerWidth);
   const effectiveDrawerHeight = Math.min(Math.max(drawerHeight, 130), maxDrawerHeight);
   const overfullBoxes = diagnostics?.overfull_boxes.filter(item => item.excess_pt > 2) ?? [];
-  const actionableDiagCount = (diagnostics?.error_count ?? 0) + overfullBoxes.length + (diagnostics?.undefined_citations.length ?? 0) + (diagnostics?.undefined_refs.length ?? 0);
-  const minorWarnings = diagnostics?.warnings ?? [];
+  const allWarnings: WarningItem[] = diagnostics?.warnings ?? [];
+  const autoWarnings = useMemo(() => {
+    const grouped = new Map<string, { id: string; item: WarningItem; count: number }>();
+    for (const item of allWarnings) {
+      if (item.fix_kind === "auto" && item.auto_fix_id) {
+        const existing = grouped.get(item.auto_fix_id);
+        if (existing) existing.count += 1;
+        else grouped.set(item.auto_fix_id, { id: item.auto_fix_id, item, count: 1 });
+      }
+    }
+    return [...grouped.values()];
+  }, [allWarnings]);
+  const agentWarnings = useMemo(
+    () => allWarnings.filter(item => item.fix_kind === "agent"),
+    [allWarnings]
+  );
+  const readonlyNotices = useMemo(
+    () => allWarnings.filter(item => item.fix_kind !== "auto" && item.fix_kind !== "agent"),
+    [allWarnings]
+  );
+  const proofreadData = proofread && proofread.path === doc?.tex_path ? proofread.data : undefined;
+  const activeProofreadIssues = useMemo(
+    () => (proofreadData?.issues ?? []).filter(issue =>
+      !ignoredProofreadIds.has(JSON.stringify([doc?.tex_path, issue.id]))
+    ),
+    [proofreadData?.issues, ignoredProofreadIds, doc?.tex_path]
+  );
+  const actionableDiagCount = (diagnostics?.error_count ?? 0)
+    + overfullBoxes.length
+    + (diagnostics?.undefined_citations.length ?? 0)
+    + (diagnostics?.undefined_refs.length ?? 0)
+    + autoWarnings.length
+    + agentWarnings.length
+    + activeProofreadIssues.length;
 
-  function diagnosticRow(label: string, location?: SourceLocation, first = false) {
+  function toAgentItem(kind: string, message: string, location?: SourceLocation): AgentFixItem {
+    return {
+      kind,
+      message,
+      ...(location?.file ? { file: location.file } : {}),
+      ...(location?.line && location.line >= 1 ? { line: location.line } : {}),
+    };
+  }
+
+  const allAgentItems: AgentFixItem[] = useMemo(() => {
+    const items: AgentFixItem[] = [];
+    for (const err of diagnostics?.errors ?? []) {
+      items.push(toAgentItem("error", err.message, err));
+    }
+    for (const box of overfullBoxes) {
+      items.push(toAgentItem("overfull", `排版溢出 Overfull \\hbox · 超出 ${box.excess_pt} pt`, box));
+    }
+    for (const cite of diagnostics?.undefined_citations ?? []) {
+      items.push(toAgentItem("undefined_citation", `未定义文献引用：${cite}`));
+    }
+    for (const ref of diagnostics?.undefined_refs ?? []) {
+      items.push(toAgentItem("undefined_ref", `未定义交叉引用：${ref}`));
+    }
+    for (const alert of layoutAlerts) {
+      items.push(toAgentItem("layout_alert", `第 ${alert.page} 页：${alert.message}`));
+    }
+    for (const warn of agentWarnings) {
+      items.push(toAgentItem("warning", warn.message, warn));
+    }
+    return items;
+  }, [diagnostics, overfullBoxes, layoutAlerts, agentWarnings]);
+
+  const localFixCount = autoWarnings.length + activeProofreadIssues.length;
+  const agentFixCount = allAgentItems.length;
+  const totalFixableCount = localFixCount + (capabilities.message ? agentFixCount : 0);
+
+  function applyDiagnosticFixes(opts: {
+    autoFixIds?: string[];
+    replacements?: LocalReplacementItem[];
+    agentItems?: AgentFixItem[];
+    appliedProofreadIds?: string[];
+  }) {
+    if (!doc) return;
+    const autoFixIds = opts.autoFixIds ?? [];
+    const replacements = opts.replacements ?? [];
+    const agentItems = opts.agentItems ?? [];
+    if (!autoFixIds.length && !replacements.length && !agentItems.length) return;
+    const targetDocPath = doc.tex_path;
+    void run("修复诊断失败", async () => {
+      const res = await scheduler.call<FixDiagnosticsResponse>(tool.fixDiagnostics, {
+        tex_path: targetDocPath,
+        ...(autoFixIds.length ? { auto_fix_ids: autoFixIds } : {}),
+        ...(replacements.length ? { replacements } : {}),
+        ...(agentItems.length ? { agent_items: agentItems } : {}),
+      });
+      if (opts.appliedProofreadIds?.length) {
+        const removed = new Set(opts.appliedProofreadIds);
+        setProofread(prev => prev && prev.path === targetDocPath
+          ? { ...prev, data: { ...prev.data, issues: prev.data.issues.filter(it => !removed.has(it.id)) } }
+          : prev);
+      }
+      let sentToAgent = false;
+      if (res.agent_prompt && capabilities.message) {
+        const msgRes = await app.sendMessage({ role: "user", content: [{ type: "text", text: res.agent_prompt }] });
+        if ("isError" in msgRes && msgRes.isError) throw new Error("宿主拒绝了发送修复请求");
+        sentToAgent = true;
+      }
+      if (res.applied_count > 0) {
+        await refresh();
+      }
+      if (res.applied_count > 0 && sentToAgent) {
+        setFeedback({ text: `已本地秒修 ${res.applied_count} 项，并将 ${agentItems.length} 项交由 Agent 修复` });
+      } else if (res.applied_count > 0) {
+        setFeedback({ text: `已本地秒修 ${res.applied_count} 项并触发重编` });
+      } else if (sentToAgent) {
+        setFeedback({ text: `已将 ${agentItems.length} 项诊断发给 Agent 修复` });
+      }
+    });
+  }
+
+  function fixAllDiagnostics() {
+    applyDiagnosticFixes({
+      autoFixIds: autoWarnings.map(w => w.id),
+      replacements: activeProofreadIssues.map(issue => ({
+        target_file: issue.file,
+        source_sha256: issue.source_sha256,
+        edit_span: issue.span,
+        original_snippet: issue.original,
+        replacement: issue.replacement,
+      })),
+      agentItems: capabilities.message ? allAgentItems : [],
+      appliedProofreadIds: activeProofreadIssues.map(issue => issue.id),
+    });
+  }
+
+  function aiFixButton(item: AgentFixItem) {
+    return (
+      <Button
+        size="sm"
+        variant="outline"
+        className="h-6 shrink-0 px-2 text-[11px]"
+        disabled={!capabilities.message || working || !doc}
+        title={capabilities.message ? "交由 Agent 定位并修复" : "当前宿主不支持直接发给 Agent"}
+        onClick={() => applyDiagnosticFixes({ agentItems: [item] })}
+      >
+        AI 修复
+      </Button>
+    );
+  }
+
+  function diagnosticRow(label: string, location?: SourceLocation, first = false, action?: ReactNode) {
     const content = <>
-      <span className="break-words">{label}</span>
-      {location?.file && <span className="block break-all text-xs text-muted-foreground" title={location.file}>
+      <span className="break-words text-xs">{label}</span>
+      {location?.file && <span className="block break-all text-[11px] text-muted-foreground" title={location.file}>
         {filename(location.file)}{location.line ? ` · 第 ${location.line} 行` : ""}
       </span>}
     </>;
     if (first) return <Alert variant="error">
-      <div className="mb-1 font-semibold">首个错误</div>
+      <div className="mb-1 flex items-center justify-between gap-2">
+        <span className="font-semibold">首个错误</span>
+        {action}
+      </div>
       {location?.line ? <Button variant="danger" className="h-auto w-full justify-start whitespace-normal px-0 text-left" disabled={working || !doc?.build_id} onClick={() => forward(location)}><span>{content}</span></Button> : content}
     </Alert>;
-    return location?.line
-      ? <Button variant="ghost" className="h-auto w-full justify-start whitespace-normal py-2 text-left" disabled={working || !doc?.build_id} onClick={() => forward(location)}><span>{content}</span></Button>
-      : <div className="rounded-md bg-muted px-3 py-2">{content}</div>;
+    return (
+      <div className="flex items-start justify-between gap-2 rounded-md border border-border/70 bg-muted/35 px-2.5 py-1.5">
+        {location?.line ? (
+          <button
+            type="button"
+            disabled={working || !doc?.build_id}
+            onClick={() => forward(location)}
+            className="min-w-0 flex-1 text-left transition-colors hover:text-primary disabled:opacity-50"
+          >
+            {content}
+          </button>
+        ) : (
+          <div className="min-w-0 flex-1">{content}</div>
+        )}
+        {action}
+      </div>
+    );
   }
 
 
@@ -1855,9 +2050,9 @@ function Studio() {
           <aside
             aria-label="文档详情"
             style={isSideLayout ? { width: effectiveDrawerWidth } : { height: effectiveDrawerHeight }}
-            className="shrink-0 overflow-auto bg-card"
+            className="flex shrink-0 flex-col overflow-hidden bg-card"
           >
-            {tab === "annotations" && <div className="space-y-2 p-3">
+            {tab === "annotations" && <div className="min-h-0 flex-1 space-y-2 overflow-auto p-3">
               {capabilities.message && !!pending.length && <Button size="sm" className="w-full" disabled={working} onClick={() => send(
                 "请处理以下 LaTeX 待办批注。\n\n" + pending.map((entry, i) =>
                   `### 批注 ${i + 1}\n${anchorMarkdown(entry, entry.comment ?? entry.instruction ?? "")}`).join("\n\n")
@@ -1880,42 +2075,244 @@ function Studio() {
                 </CardContent>
               </Card>)}
             </div>}
-            {tab === "diagnostics" && <div className="space-y-2.5 p-3">
-              {doc?.workshop_conflict_warning && <Alert variant="warning"><strong>检测到 LaTeX Workshop 编译冲突</strong><p className="mt-1 break-words">{doc.workshop_conflict_warning}</p></Alert>}
-              {diagnostics?.first_error && diagnosticRow(diagnostics.first_error.message, diagnostics.first_error, true)}
-              {diagnostics?.errors.slice(diagnostics.first_error ? 1 : 0).map((item, i) =>
-                <div key={i}>{diagnosticRow(item.message, item)}</div>)}
-              {overfullBoxes.map((item, i) =>
-                <div key={i}>{diagnosticRow(`排版溢出 Overfull \\hbox · 超出 ${item.excess_pt} pt`, item)}</div>)}
-              {diagnostics?.undefined_citations.map(item => <div key={item}>{diagnosticRow(`未定义文献引用：${item}`)}</div>)}
-              {diagnostics?.undefined_refs.map(item => <div key={item}>{diagnosticRow(`未定义交叉引用：${item}`)}</div>)}
-              {layoutAlerts.map((alert, index) => (
-                <div className="flex items-start gap-1 rounded-md border border-border px-2 py-1 text-xs" key={`${alert.fingerprint}-${index}`}>
-                  <button className="flex-1 py-1 text-left hover:underline" type="button"
-                    disabled={!doc?.build_id} onClick={() => doc?.build_id && highlight(doc.build_id, alert.page, [alert.crop_box_bp])}>
-                    <span className="mr-1 text-muted-foreground">{alert.severity === "warning" ? "提醒" : "信息"}</span>{alert.message}
-                  </button>
-                  <Button size="sm" variant="ghost" className="h-6 shrink-0 px-1.5 text-xs" onClick={() =>
-                    setIgnoredLayoutAlerts(previous => new Set([...previous, JSON.stringify([doc?.tex_path, alert.fingerprint])]))}>忽略</Button>
-                </div>
-              ))}
-              {!doc?.workshop_conflict_warning && actionableDiagCount === 0 && !layoutAlerts.length && (
-                <p className="py-3 text-center text-xs text-muted-foreground">正文无语法错误、排版溢出或缺失引用。</p>
-              )}
-              {minorWarnings.length > 0 && (
-                <details className="rounded-md border border-border bg-muted/35 p-2.5 text-xs">
-                  <summary className="cursor-pointer font-medium text-muted-foreground hover:text-foreground">
-                    底层宏包 / 字体提示 ({minorWarnings.length})
-                  </summary>
-                  <div className="mt-2 space-y-1.5 border-t border-border/60 pt-2">
-                    {minorWarnings.map((item, i) => (
-                      <div key={i} className="text-xs text-muted-foreground">{diagnosticRow(item.message, item)}</div>
+            {tab === "diagnostics" && <div className="flex min-h-0 flex-1 flex-col">
+              <div className="min-h-0 flex-1 space-y-2.5 overflow-auto p-3">
+                {doc?.workshop_conflict_warning && <Alert variant="warning"><strong>检测到 LaTeX Workshop 编译冲突</strong><p className="mt-1 break-words">{doc.workshop_conflict_warning}</p></Alert>}
+
+                {diagnostics?.first_error && diagnosticRow(
+                  diagnostics.first_error.message,
+                  diagnostics.first_error,
+                  true,
+                  aiFixButton(toAgentItem("error", diagnostics.first_error.message, diagnostics.first_error))
+                )}
+                {diagnostics?.errors.slice(diagnostics.first_error ? 1 : 0).map((item, i) => (
+                  <div key={`err-${i}`}>
+                    {diagnosticRow(item.message, item, false, aiFixButton(toAgentItem("error", item.message, item)))}
+                  </div>
+                ))}
+                {overfullBoxes.map((item, i) => {
+                  const msg = `排版溢出 Overfull \\hbox · 超出 ${item.excess_pt} pt`;
+                  return <div key={`of-${i}`}>{diagnosticRow(msg, item, false, aiFixButton(toAgentItem("overfull", msg, item)))}</div>;
+                })}
+                {diagnostics?.undefined_citations.map(item => {
+                  const msg = `未定义文献引用：${item}`;
+                  return <div key={`uc-${item}`}>{diagnosticRow(msg, undefined, false, aiFixButton(toAgentItem("undefined_citation", msg)))}</div>;
+                })}
+                {diagnostics?.undefined_refs.map(item => {
+                  const msg = `未定义交叉引用：${item}`;
+                  return <div key={`ur-${item}`}>{diagnosticRow(msg, undefined, false, aiFixButton(toAgentItem("undefined_ref", msg)))}</div>;
+                })}
+
+                {autoWarnings.length > 0 && (
+                  <div className="space-y-1.5">
+                    <p className="text-[11px] font-medium text-muted-foreground">可一键本地修复的编译警告 ({autoWarnings.length})</p>
+                    {autoWarnings.map(({ id, item, count: occurrences }) => (
+                      <div key={id} className="flex items-start justify-between gap-2 rounded-md border border-primary/35 bg-primary/5 px-2.5 py-2 text-xs">
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-medium text-foreground">{autoFixLabels[id] ?? item.message}</span>
+                            {occurrences > 1 && <Badge variant="outline" className="px-1.5 py-0 text-[10px]">×{occurrences}</Badge>}
+                          </div>
+                          <p className="break-words text-[11px] text-muted-foreground">{item.message}</p>
+                        </div>
+                        <Button
+                          size="sm"
+                          className="h-6 shrink-0 px-2 text-[11px]"
+                          disabled={working || !doc}
+                          onClick={() => applyDiagnosticFixes({ autoFixIds: [id] })}
+                        >
+                          秒修
+                        </Button>
+                      </div>
                     ))}
                   </div>
-                </details>
+                )}
+
+                {agentWarnings.map((item, i) => (
+                  <div key={`aw-${i}`}>
+                    {diagnosticRow(item.message, item, false, aiFixButton(toAgentItem("warning", item.message, item)))}
+                  </div>
+                ))}
+
+                {layoutAlerts.map((alert, index) => (
+                  <div className="flex items-start gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs" key={`${alert.fingerprint}-${index}`}>
+                    <button className="min-w-0 flex-1 py-0.5 text-left hover:underline" type="button"
+                      disabled={!doc?.build_id} onClick={() => doc?.build_id && highlight(doc.build_id, alert.page, [alert.crop_box_bp])}>
+                      <span className="mr-1 text-muted-foreground">{alert.severity === "warning" ? "提醒" : "信息"}</span>{alert.message}
+                    </button>
+                    <div className="flex shrink-0 items-center gap-1">
+                      {aiFixButton(toAgentItem("layout_alert", `第 ${alert.page} 页：${alert.message}`))}
+                      <Button size="sm" variant="ghost" className="h-6 px-1.5 text-[11px] text-muted-foreground" onClick={() =>
+                        setIgnoredLayoutAlerts(previous => new Set([...previous, JSON.stringify([doc?.tex_path, alert.fingerprint])]))}>忽略</Button>
+                    </div>
+                  </div>
+                ))}
+
+                {/* Native flash_lite Subagent Typo & Grammar Scanner */}
+                {doc && (() => {
+                  const uncachedCount = proofreadData?.uncached_count ?? 0;
+                  const cachedChunks = proofreadData?.cached_chunks ?? 0;
+                  const needsIncremental = uncachedCount > 0 || cachedChunks === 0;
+                  const launchFlashLiteProofread = (forceFull = false) => {
+                    const scope = forceFull ? "全量" : "增量";
+                    const forceNote = forceFull ? "（传入 force=true）" : "";
+                    send(
+                      `请调用 invoke_subagent（Model 设为 "flash_lite"，TypeName 用 "latex-proofreader" 或 "self"）对当前文档 ${doc.tex_path} 执行${scope}拼写与语法轻检：调用 latex_get_proofread_chunks${forceNote} 读取未缓存段落，找出客观拼写/多词/语法硬伤后调用 latex_publish_proofread 写回诊断面板。`
+                    );
+                  };
+                  return (
+                    <div className="space-y-1.5 border-t border-border/70 pt-2.5">
+                      <div className="flex items-center justify-between gap-1.5">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-xs font-medium text-foreground">拼写与语法轻检</span>
+                            <Badge variant="outline" className="shrink-0 px-1.5 py-0 font-mono text-[10px] text-muted-foreground">
+                              flash_lite
+                            </Badge>
+                          </div>
+                          <p className="text-[11px] text-muted-foreground">
+                            {proofreadLoading && !proofreadData
+                              ? "正在读取缓存与本地规则…"
+                              : uncachedCount > 0
+                                ? `${uncachedCount} 段新增/未检文本`
+                                : cachedChunks > 0
+                                  ? `全文已轻检缓存（${cachedChunks} 段）`
+                                  : "尚未执行子代理轻检"}
+                          </p>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <Button
+                            size="sm"
+                            variant={needsIncremental ? "default" : "outline"}
+                            className="h-6 px-2 text-[11px]"
+                            disabled={!capabilities.message || working || building}
+                            title={capabilities.message ? "委派 Antigravity 原生 flash_lite 子代理执行轻检" : "当前宿主不支持委派子代理"}
+                            onClick={() => launchFlashLiteProofread(!needsIncremental)}
+                          >
+                            {needsIncremental ? "启动 flash_lite 轻检" : "全量重检"}
+                          </Button>
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                aria-label="刷新轻检缓存结果"
+                                className="size-6 text-muted-foreground hover:text-foreground"
+                                disabled={proofreadLoading || building}
+                                onClick={() => runProofread(doc.tex_path, false)}
+                              >
+                                <RefreshCw className={cn("size-3.5", proofreadLoading && "animate-spin text-primary")} />
+                              </Button>
+                            </TooltipTrigger>
+                            <TooltipContent side="left">刷新缓存与本地规则</TooltipContent>
+                          </Tooltip>
+                        </div>
+                      </div>
+
+                      {activeProofreadIssues.length > 0 ? (
+                        <div className="space-y-1.5">
+                          {activeProofreadIssues.map(issue => (
+                            <div key={issue.id} className="space-y-1.5 rounded-md border border-border bg-background/60 p-2 text-xs">
+                              <div className="flex items-center justify-between gap-1.5">
+                                <div className="flex min-w-0 items-center gap-1.5">
+                                  <Badge variant="accent" className="shrink-0 px-1.5 py-0 text-[10px]">
+                                    {proofreadCategoryLabels[issue.category] ?? issue.category}
+                                  </Badge>
+                                  <button
+                                    type="button"
+                                    disabled={working || !doc?.build_id}
+                                    onClick={() => forward({ file: issue.file, line: issue.line })}
+                                    className="min-w-0 truncate text-[11px] text-muted-foreground hover:text-primary hover:underline"
+                                    title={`${issue.file}:${issue.line}`}
+                                  >
+                                    {filename(issue.file)} · 第 {issue.line} 行
+                                  </button>
+                                </div>
+                                <div className="flex shrink-0 items-center gap-1">
+                                  <Button
+                                    size="sm"
+                                    className="h-6 px-2 text-[11px]"
+                                    disabled={working}
+                                    onClick={() => applyDiagnosticFixes({
+                                      replacements: [{
+                                        target_file: issue.file,
+                                        source_sha256: issue.source_sha256,
+                                        edit_span: issue.span,
+                                        original_snippet: issue.original,
+                                        replacement: issue.replacement,
+                                      }],
+                                      appliedProofreadIds: [issue.id],
+                                    })}
+                                  >
+                                    秒修
+                                  </Button>
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    className="h-6 px-1.5 text-[11px] text-muted-foreground"
+                                    onClick={() => setIgnoredProofreadIds(prev => new Set([...prev, JSON.stringify([doc.tex_path, issue.id])]))}
+                                  >
+                                    忽略
+                                  </Button>
+                                </div>
+                              </div>
+                              <p className="break-words text-[11px] text-muted-foreground">{issue.message}</p>
+                              <div className="rounded bg-muted/55 px-2 py-1 font-mono text-[11px] leading-relaxed break-words">
+                                <del className="text-destructive line-through">{issue.original}</del>
+                                <span className="mx-1.5 text-muted-foreground">→</span>
+                                <ins className="font-medium text-primary no-underline">{issue.replacement}</ins>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      ) : proofreadData && uncachedCount === 0 && cachedChunks > 0 && (
+                        <p className="py-1 text-[11px] text-muted-foreground">
+                          未发现明显拼写或语法硬伤。
+                        </p>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {!doc?.workshop_conflict_warning && actionableDiagCount === 0 && !layoutAlerts.length && !proofreadLoading && (
+                  <p className="py-2 text-center text-xs text-muted-foreground">正文无语法错误、排版溢出或缺失引用。</p>
+                )}
+
+                {readonlyNotices.length > 0 && (
+                  <details className="rounded-md border border-border bg-muted/35 p-2.5 text-xs">
+                    <summary className="cursor-pointer font-medium text-muted-foreground hover:text-foreground">
+                      模板底层提示 · 无需修改 ({readonlyNotices.length})
+                    </summary>
+                    <div className="mt-2 space-y-1.5 border-t border-border/60 pt-2">
+                      {readonlyNotices.map((item, i) => (
+                        <div key={`ro-${i}`} className="text-xs text-muted-foreground">{diagnosticRow(item.message, item)}</div>
+                      ))}
+                    </div>
+                  </details>
+                )}
+              </div>
+
+              {totalFixableCount > 0 && (
+                <div className="shrink-0 border-t border-border bg-card/95 p-2.5 backdrop-blur-xs">
+                  <Button
+                    size="sm"
+                    className="w-full font-medium"
+                    disabled={working || !doc}
+                    onClick={fixAllDiagnostics}
+                  >
+                    一键全部修复 ({totalFixableCount})
+                  </Button>
+                  <p className="mt-1 text-center text-[11px] text-muted-foreground">
+                    {localFixCount > 0 && capabilities.message && agentFixCount > 0
+                      ? `含 ${localFixCount} 项本地秒修 + ${agentFixCount} 项交由 Agent 修复`
+                      : localFixCount > 0
+                        ? `共 ${localFixCount} 项本地直接秒修并重编`
+                        : `共 ${agentFixCount} 项汇总交由 Agent 修复`}
+                  </p>
+                </div>
               )}
             </div>}
-            {tab === "history" && <div className="space-y-2 p-3">
+            {tab === "history" && <div className="min-h-0 flex-1 space-y-2 overflow-auto p-3">
               <form className="flex items-center gap-2" onSubmit={event => {
                 event.preventDefault();
                 if (historyPath) createCheckpoint(historyPath);
@@ -1951,7 +2348,7 @@ function Studio() {
               })}
               {(!historyPath || historyData?.entries.length === 0) && <p className="py-3 text-center text-xs text-muted-foreground">暂无版本记录。</p>}
             </div>}
-            {tab === "outline" && <div className="space-y-1 p-3">
+            {tab === "outline" && <div className="min-h-0 flex-1 space-y-1 overflow-auto p-3">
               {!(state?.outline?.length) && <p className="py-4 text-center text-muted-foreground">当前 PDF 没有大纲。</p>}
               {formatOutline(state?.outline ?? []).map((item, i) =>
                 <Button key={i} variant="ghost" className="h-auto w-full justify-start gap-2 whitespace-normal py-2 text-left"
