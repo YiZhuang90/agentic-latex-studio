@@ -1,5 +1,5 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
-import { Activity, AlertCircle, Atom, BookOpen, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Copy, Download, FileText, FolderArchive, FolderOpen, FolderPlus, GitCompare, History, ImagePlus, Layers, Link2, ListTree, Maximize, MessageSquare, MessageSquarePlus, Minus, Package, PencilLine, Plus, Quote, RefreshCw, Scan, Search, Sigma, Sparkles, StickyNote, X } from "lucide-react";
+import { Activity, AlertCircle, Atom, BookOpen, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Copy, Download, Eye, FileText, FolderArchive, FolderOpen, FolderPlus, GitCompare, History, ImagePlus, Layers, Link2, ListTree, Maximize, MessageSquare, MessageSquarePlus, Minus, Package, PencilLine, Plus, Quote, RefreshCw, Scan, Search, Sigma, Sparkles, StickyNote, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { z } from "zod/v4";
@@ -2018,13 +2018,13 @@ function Studio() {
                         (building || compileMenuOpen) && "bg-accent text-foreground"
                       )}
                       disabled={!doc || unavailable || building}
-                      aria-label={building ? "正在编译…" : "编译选项（保存源码自动增量编译）"}
+                      aria-label={building ? "正在编译…" : "重新编译"}
                     >
                       <RefreshCw className={cn("h-4 w-4", building && "animate-spin text-foreground")} strokeWidth={1.75} />
                     </Button>
                   </PopoverTrigger>
                 </TooltipTrigger>
-                <TooltipContent side="bottom">{building ? "正在后台编译…" : "编译选项（保存源码自动编译）"}</TooltipContent>
+                <TooltipContent side="bottom">{building ? "正在后台编译…" : "重新编译"}</TooltipContent>
               </Tooltip>
               <PopoverContent align="start" className="w-56 space-y-1 p-1.5 text-xs">
                 <Button size="sm" variant="ghost" className="h-auto w-full flex-col items-start gap-0.5 py-1.5 text-left font-normal" disabled={!doc || unavailable || building} onClick={() => {
@@ -2044,16 +2044,31 @@ function Studio() {
               </PopoverContent>
             </Popover>
           </div>
+
           <Tabs value={doc?.doc_mode ?? "normal"} onValueChange={value => {
             if (!doc) return;
             if (value === "diff") { setComparison(""); setFeedback(undefined); setDialog("diff"); }
             else compile({ tex_path: doc.tex_path, doc_mode: "normal" });
           }}>
             <TabsList aria-label="文档视图">
-              <TabsTrigger value="normal" disabled={!doc || unavailable || building}>预览</TabsTrigger>
-              <TabsTrigger value="diff" disabled={!doc || unavailable || building} onClick={() => {
-                if (doc?.doc_mode === "diff") { setComparison(""); setFeedback(undefined); setDialog("diff"); }
-              }}>对比</TabsTrigger>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <TabsTrigger value="normal" aria-label="预览" className="h-7 w-7 px-0" disabled={!doc || unavailable || building}>
+                    <Eye className="h-4 w-4" strokeWidth={1.75} />
+                  </TabsTrigger>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">预览</TooltipContent>
+              </Tooltip>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <TabsTrigger value="diff" aria-label="对比" className="h-7 w-7 px-0" disabled={!doc || unavailable || building} onClick={() => {
+                    if (doc?.doc_mode === "diff") { setComparison(""); setFeedback(undefined); setDialog("diff"); }
+                  }}>
+                    <GitCompare className="h-4 w-4" strokeWidth={1.75} />
+                  </TabsTrigger>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">对比</TooltipContent>
+              </Tooltip>
             </TabsList>
           </Tabs>
 
@@ -2061,46 +2076,60 @@ function Studio() {
             <TooltipTrigger asChild>
               <button
                 type="button"
+                aria-label="正文备注"
                 aria-pressed={showRemarks}
                 disabled={!doc || unavailable || building || doc.doc_mode === "diff"}
                 onClick={() => toggleRemarks(!showRemarks)}
                 className={cn(
-                  "inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-md border px-2 text-xs font-medium tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-45",
+                  "relative inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-md border transition-colors focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-45",
                   showRemarks
-                    ? "border-violet-500/40 bg-violet-500/15 text-violet-700 hover:bg-violet-500/20 dark:text-violet-300"
-                    : "border-border/70 bg-transparent text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                    ? "border-violet-500/40 bg-violet-500/15 text-violet-600 hover:bg-violet-500/20 dark:text-violet-300"
+                    : "border-transparent bg-transparent text-muted-foreground hover:bg-accent/70 hover:text-foreground"
                 )}
               >
-                <span>备注{remarksCount > 0 ? ` ${remarksCount}` : ""}</span>
+                <StickyNote className="h-4 w-4" strokeWidth={1.75} />
+                {remarksCount > 0 && (
+                  <span className="absolute -top-1 -right-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-violet-600 px-1 text-[10px] font-semibold tabular-nums text-white shadow-xs">
+                    {remarksCount > 99 ? "99+" : remarksCount}
+                  </span>
+                )}
               </button>
             </TooltipTrigger>
-            <TooltipContent side="bottom">{showRemarks ? "隐藏文内备注高亮" : "在正文中高亮显示备注"}</TooltipContent>
+            <TooltipContent side="bottom">正文备注</TooltipContent>
           </Tooltip>
 
           <Separator orientation="vertical" className="mx-0.5 hidden h-5 bg-border sm:block" />
 
           {/* Zone 2: PDF Pointer Interaction Mode & Search */}
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <div className="inline-flex">
-                <Tabs value={interactionMode} onValueChange={value => setInteractionMode(value as "text" | "box" | "edit")}>
-                  <TabsList aria-label="PDF 交互模式">
-                    <TabsTrigger value="text" className="data-[state=active]:text-brand data-[state=active]:ring-1 data-[state=active]:ring-brand/35"><MessageSquarePlus className="size-3.5 shrink-0" strokeWidth={1.75} /><span>划词批注</span></TabsTrigger>
-                    <TabsTrigger value="box" className="data-[state=active]:text-brand data-[state=active]:ring-1 data-[state=active]:ring-brand/35"><Scan className="size-3.5 shrink-0" strokeWidth={1.75} /><span>框选区域</span></TabsTrigger>
-                    <TabsTrigger value="edit" className="data-[state=active]:text-brand data-[state=active]:ring-1 data-[state=active]:ring-brand/35"><PencilLine className="size-3.5 shrink-0" strokeWidth={1.75} /><span>直接改</span></TabsTrigger>
-                  </TabsList>
-                </Tabs>
-              </div>
-            </TooltipTrigger>
-            <TooltipContent side="bottom">按住 Alt + 拖拽可框选区域 · Ctrl + 单击跳转源码</TooltipContent>
-          </Tooltip>
+          <Tabs value={interactionMode} onValueChange={value => setInteractionMode(value as "text" | "box" | "edit")}>
+            <TabsList aria-label="PDF 交互模式">
+              {([
+                ["text", "划词批注", MessageSquarePlus],
+                ["box", "框选区域", Scan],
+                ["edit", "直接改", PencilLine],
+              ] as const).map(([modeKey, label, ModeIcon]) => (
+                <Tooltip key={modeKey}>
+                  <TooltipTrigger asChild>
+                    <TabsTrigger
+                      value={modeKey}
+                      aria-label={label}
+                      className="h-7 w-7 px-0 data-[state=active]:text-brand data-[state=active]:ring-1 data-[state=active]:ring-brand/35"
+                    >
+                      <ModeIcon className="h-4 w-4 shrink-0" strokeWidth={1.75} />
+                    </TabsTrigger>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">{label}</TooltipContent>
+                </Tooltip>
+              ))}
+            </TabsList>
+          </Tabs>
 
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
                 size="icon"
                 variant="ghost"
-                aria-label="查找（Ctrl+F）"
+                aria-label="文内搜索"
                 aria-pressed={searchOpen}
                 className={cn(
                   "h-8 w-8 shrink-0 rounded-md text-muted-foreground hover:bg-accent/70 hover:text-foreground [&_svg]:size-4",
@@ -2114,20 +2143,25 @@ function Studio() {
                 <Search className="h-4 w-4" strokeWidth={1.75} />
               </Button>
             </TooltipTrigger>
-            <TooltipContent side="bottom">查找（Ctrl+F）</TooltipContent>
+            <TooltipContent side="bottom">文内搜索</TooltipContent>
           </Tooltip>
 
           {/* Zone 4: Export Action */}
-          <Button
-            variant="outline"
-            size="sm"
-            className="ml-auto h-8 gap-1.5 px-2.5 text-xs font-medium"
-            disabled={!doc || unavailable}
-            onClick={showExportDialog}
-          >
-            <Download className="size-3.5" strokeWidth={1.75} />
-            <span>导出</span>
-          </Button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="outline"
+                size="icon"
+                aria-label="导出论文"
+                className="ml-auto h-8 w-8 shrink-0 rounded-md text-muted-foreground hover:text-foreground [&_svg]:size-4"
+                disabled={!doc || unavailable}
+                onClick={showExportDialog}
+              >
+                <Download className="h-4 w-4" strokeWidth={1.75} />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom">导出论文</TooltipContent>
+          </Tooltip>
         </div>
       </header>
 
@@ -3038,7 +3072,7 @@ function Studio() {
               >
                 <div
                   className={cn(
-                    "absolute right-0 bottom-full flex flex-col items-end gap-1.5 pb-2 transition-all duration-150 ease-out",
+                    "absolute right-0 bottom-full flex flex-col items-center gap-1.5 pb-2 transition-all duration-150 ease-out",
                     dockOpen
                       ? "pointer-events-auto translate-y-0 opacity-100"
                       : "pointer-events-none translate-y-1.5 opacity-0 group-hover:pointer-events-auto group-hover:translate-y-0 group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:translate-y-0 group-focus-within:opacity-100"
@@ -3052,35 +3086,41 @@ function Studio() {
                   ] as const).map(([key, label, Icon, badgeCount, hasErr]) => {
                     const active = drawer && tab === key;
                     return (
-                      <button
-                        key={key}
-                        type="button"
-                        aria-pressed={active}
-                        onClick={() => {
-                          setTab(key);
-                          setDrawer(true);
-                          setDockOpen(false);
-                        }}
-                        className={cn(
-                          "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border bg-popover/95 px-3 text-xs font-medium whitespace-nowrap shadow-md backdrop-blur-md transition-all duration-150 hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring",
-                          active
-                            ? "border-brand/50 text-brand ring-1 ring-brand/25"
-                            : hasErr
-                              ? "border-destructive/50 text-destructive"
-                              : "border-border text-foreground"
-                        )}
-                      >
-                        <Icon className="size-3.5 shrink-0" strokeWidth={1.75} />
-                        <span>{label}</span>
-                        {badgeCount > 0 && (
-                          <span className={cn(
-                            "rounded-full px-1.5 py-0.25 text-[10px] font-semibold tabular-nums",
-                            hasErr ? "bg-destructive/15 text-destructive" : "bg-muted text-muted-foreground"
-                          )}>
-                            {badgeCount}
-                          </span>
-                        )}
-                      </button>
+                      <Tooltip key={key}>
+                        <TooltipTrigger asChild>
+                          <button
+                            type="button"
+                            aria-label={label}
+                            aria-pressed={active}
+                            onClick={() => {
+                              setTab(key);
+                              setDrawer(true);
+                              setDockOpen(false);
+                            }}
+                            className={cn(
+                              "relative inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border bg-popover/95 shadow-md backdrop-blur-md transition-all duration-150 hover:scale-105 hover:bg-accent active:scale-95 focus-visible:outline-2 focus-visible:outline-ring",
+                              active
+                                ? "border-brand/50 text-brand ring-1 ring-brand/25"
+                                : hasErr
+                                  ? "border-destructive/50 text-destructive"
+                                  : "border-border text-foreground"
+                            )}
+                          >
+                            <Icon className="h-4 w-4 shrink-0" strokeWidth={1.75} />
+                            {badgeCount > 0 && (
+                              <span className={cn(
+                                "absolute -top-1 -right-1 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-semibold tabular-nums shadow-xs",
+                                hasErr
+                                  ? "bg-destructive text-white"
+                                  : "bg-brand text-brand-foreground"
+                              )}>
+                                {badgeCount > 99 ? "99+" : badgeCount}
+                              </span>
+                            )}
+                          </button>
+                        </TooltipTrigger>
+                        <TooltipContent side="left">{label}</TooltipContent>
+                      </Tooltip>
                     );
                   })}
                 </div>
