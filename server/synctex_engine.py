@@ -2677,6 +2677,9 @@ class SyncIndex:
 _SCOPED_TEXT_CMD_RE = re.compile(
     r"\\(?P<cmd>caption|title|section|subsection|subsubsection|paragraph|subparagraph|chapter)\*?(?:\[[^\]]*\])?\s*\{"
 )
+_METADATA_CMD_RE = re.compile(
+    r"\\(?P<cmd>author|affiliation|affil|institute|address|date|thanks|corresp|email|shorttitle|shortauthor|dedicatory|preprint)\*?(?:\[[^\]]*\])?\s*\{"
+)
 _NON_PROSE_ENVS = {
     "equation", "equation*", "align", "align*", "gather", "gather*",
     "multline", "multline*", "flalign", "flalign*", "eqnarray", "eqnarray*",
@@ -2685,6 +2688,7 @@ _NON_PROSE_ENVS = {
 }
 _PARA_BOUNDARY_CMD_RE = re.compile(
     r"^\s*\\(?:section|subsection|subsubsection|chapter|paragraph|subparagraph|title|caption|"
+    r"author|affiliation|affil|institute|address|date|thanks|corresp|email|shorttitle|shortauthor|dedicatory|preprint|"
     r"maketitle|tableofcontents|label|centering|includegraphics|bibliography|bibliographystyle|"
     r"begin\{|end\{|newpage|clearpage|vspace|hspace|noindent\s*$)"
 )
@@ -2843,6 +2847,53 @@ def _find_title_command(full_text: str) -> tuple[int, int] | None:
         if close_b > open_b + 1:
             return open_b + 1, close_b - 1
     return None
+
+
+def _find_enclosing_metadata_command(full_text: str, line_start_off: int, line_end_off: int) -> tuple[int, int, str] | None:
+    """Detect clicks inside \\author{...}, \\affiliation{...}, etc. so raw macros never leak onto paper."""
+    search_from = max(0, line_start_off - 2500)
+    best = None
+    pos = search_from
+    while pos < line_end_off:
+        m = _METADATA_CMD_RE.search(full_text, pos, line_end_off)
+        if not m:
+            break
+        open_b = m.end() - 1
+        line_s = full_text.rfind("\n", 0, m.start()) + 1
+        if not re.search(r"(?<!\\)%", full_text[line_s:m.start()]):
+            close_b = _scan_balanced_group(full_text, open_b, "{", "}")
+            if open_b < line_end_off and close_b > line_start_off:
+                best = (open_b + 1, close_b - 1, m.group("cmd").lower())
+        pos = m.end()
+    return best
+
+
+def _detect_prefix_weight_style(first_line: dict, prefix_len: int) -> tuple[str, str]:
+    if prefix_len <= 0:
+        return "normal", "normal"
+    total = 0
+    bold_c = 0
+    italic_c = 0
+    seen = 0
+    for sp in first_line.get("spans") or ():
+        txt = sp.get("text", "")
+        if not txt:
+            continue
+        if seen >= prefix_len:
+            break
+        eff = txt[:max(0, prefix_len - seen)]
+        seen += len(txt)
+        n = len(eff.strip())
+        if n <= 0:
+            continue
+        total += n
+        if _span_is_bold(sp):
+            bold_c += n
+        if _span_is_italic(sp):
+            italic_c += n
+    if total == 0:
+        return "normal", "normal"
+    return ("bold" if bold_c >= total * 0.5 else "normal"), ("italic" if italic_c >= total * 0.55 else "normal")
 
 
 def _span_is_bold(span: dict) -> bool:
@@ -3154,6 +3205,8 @@ def resolve_paragraph_edit_anchor(
             "paragraph_box_bp": [round(x_bp, 2), round(y_bp, 2), round(x_bp, 2), round(y_bp, 2)],
             "font_size_bp": 10.0,
             "line_height_bp": 11.8,
+            "first_baseline_y_bp": round(y_bp, 2),
+            "font_ascent_bp": 7.2,
             "line_count": 0,
             "last_line_width_ratio": 0.0,
             "first_line_indent_bp": 0.0,
@@ -3161,6 +3214,8 @@ def resolve_paragraph_edit_anchor(
             "is_page_slice": False,
             "block_kind": "prose",
             "prefix_text": "",
+            "prefix_weight": "normal",
+            "prefix_style": "normal",
             "font_weight": "normal",
             "font_style": "normal",
             "text_align": "justify",
@@ -3242,7 +3297,7 @@ def resolve_paragraph_edit_anchor(
         anchor_s_off = line_offsets[line_no - 1]
         anchor_e_off = anchor_s_off + len(lines[line_no - 1])
 
-    # 4. Scope to \caption{}/\section{}/\title{} OR expand prose paragraph boundaries
+    # 4. Scope to \caption{}/\section{}/\title{} OR guard metadata/preamble OR expand prose paragraph
     scoped = _find_enclosing_scoped_command(full_text, anchor_s_off, anchor_e_off)
     if scoped is None and page == 1:
         title_span = _find_title_command(full_text)
@@ -3256,6 +3311,20 @@ def resolve_paragraph_edit_anchor(
                 or t_ov > cur_ov + 0.15
             ):
                 scoped = (ts, te, "title")
+
+    if scoped is None:
+        meta = _find_enclosing_metadata_command(full_text, anchor_s_off, anchor_e_off)
+        if meta is not None:
+            ms, me, _mcmd = meta
+            inner_meta = full_text[ms:me].strip()
+            if not inner_meta or re.search(r"\\[A-Za-z]+|\\\\", inner_meta):
+                return reject("作者与单位信息含模板宏，请选中具体姓名或通过批注修改", str(target_file), line_no)
+            scoped = (ms, me, "prose")
+        else:
+            doc_begin = full_text.find(r"\begin{document}")
+            if doc_begin >= 0 and anchor_s_off < doc_begin:
+                return reject("此处位于导言区元数据，请通过源码或批注修改", str(target_file), line_no)
+
     is_scoped_cmd = scoped is not None
     if scoped is not None:
         span_start, span_end, block_kind = scoped
@@ -3331,9 +3400,21 @@ def resolve_paragraph_edit_anchor(
 
     # 5. Compute rendered PDF paragraph_box_bp, typography, prefix, and cross-page slicing
     base_size = clicked_line["font_size"]
-    clicked_w, clicked_st = _line_weight_style(clicked_line)
+    prelim_prefix = _extract_auto_prefix(clicked_line["text"], tex_snippet, block_kind)
+    clicked_w, clicked_st = _line_weight_style(clicked_line, skip_chars=len(prelim_prefix))
     col_x0, col_x1 = body_x0, body_x1
+    col_w = max(1.0, col_x1 - col_x0)
+    col_center = (col_x0 + col_x1) * 0.5
     max_vgap = max(6.0, base_size * 0.72)
+
+    def _is_centered_line(ln_item: dict) -> bool:
+        lw = ln_item["bbox"][2] - ln_item["bbox"][0]
+        if lw >= col_w - 18.0:
+            return False
+        mid = (ln_item["bbox"][0] + ln_item["bbox"][2]) * 0.5
+        return abs(mid - col_center) <= 14.0 and (ln_item["bbox"][0] - col_x0) >= 18.0
+
+    clicked_is_centered = _is_centered_line(clicked_line)
 
     top_i = clicked_idx
     while top_i > 0:
@@ -3348,12 +3429,18 @@ def resolve_paragraph_edit_anchor(
         if min(cur_ln["bbox"][2], prev_ln["bbox"][2]) <= max(cur_ln["bbox"][0], prev_ln["bbox"][0]):
             break
         if block_kind == "heading":
-            prev_w, _ = _line_weight_style(prev_ln)
-            if prev_w != clicked_w or vgap > 4.0:
+            prev_pre = _extract_auto_prefix(prev_ln["text"], tex_snippet, block_kind)
+            prev_w, prev_st = _line_weight_style(prev_ln, skip_chars=len(prev_pre))
+            if prev_w != clicked_w or prev_st != clicked_st or vgap > 4.0:
+                break
+            if clicked_is_centered != _is_centered_line(prev_ln):
                 break
         elif block_kind == "prose":
-            prev_w, _ = _line_weight_style(prev_ln)
-            if prev_w == "bold" and clicked_w == "normal" and (prev_ln["bbox"][2] - prev_ln["bbox"][0]) < (col_x1 - col_x0) * 0.75:
+            if _is_centered_line(prev_ln) and not clicked_is_centered:
+                break
+            prev_w, prev_st = _line_weight_style(prev_ln)
+            prev_is_short = (prev_ln["bbox"][2] - prev_ln["bbox"][0]) < col_w * 0.75
+            if prev_is_short and ((prev_w == "bold" and clicked_w == "normal") or (prev_st == "italic" and clicked_st == "normal")):
                 break
             if (cur_ln["bbox"][0] - col_x0) > 6.0 and (col_x1 - prev_ln["bbox"][2]) > 14.0:
                 break
@@ -3372,12 +3459,17 @@ def resolve_paragraph_edit_anchor(
         if min(cur_ln["bbox"][2], nxt_ln["bbox"][2]) <= max(cur_ln["bbox"][0], nxt_ln["bbox"][0]):
             break
         if block_kind == "heading":
-            nxt_w, _ = _line_weight_style(nxt_ln)
-            if nxt_w != clicked_w or vgap > 4.0:
+            nxt_w, nxt_st = _line_weight_style(nxt_ln)
+            if nxt_w != clicked_w or nxt_st != clicked_st or vgap > 4.0:
+                break
+            if clicked_is_centered != _is_centered_line(nxt_ln):
                 break
         elif block_kind == "prose":
-            nxt_w, _ = _line_weight_style(nxt_ln)
-            if nxt_w == "bold" and clicked_w == "normal" and (nxt_ln["bbox"][2] - nxt_ln["bbox"][0]) < (col_x1 - col_x0) * 0.75:
+            if _is_centered_line(nxt_ln) and not clicked_is_centered:
+                break
+            nxt_w, nxt_st = _line_weight_style(nxt_ln)
+            nxt_is_short = (nxt_ln["bbox"][2] - nxt_ln["bbox"][0]) < col_w * 0.75
+            if nxt_is_short and ((nxt_w == "bold" and clicked_w == "normal") or (nxt_st == "italic" and clicked_st == "normal")):
                 break
             if (nxt_ln["bbox"][0] - col_x0) > 6.0 and (col_x1 - cur_ln["bbox"][2]) > 14.0:
                 break
@@ -3391,6 +3483,18 @@ def resolve_paragraph_edit_anchor(
     py1 = max(ln["bbox"][3] for ln in para_lines)
 
     font_size_bp = round(_median_float([ln["font_size"] for ln in para_lines], 10.0), 2)
+    first_baseline_y_bp = round(float(para_lines[0]["baseline_y"]), 2)
+    ascents = [
+        float(sp["ascender"]) * float(sp.get("size", font_size_bp))
+        for sp in (para_lines[0].get("spans") or ())
+        if sp.get("text", "").strip()
+        and float(sp.get("size", 0)) >= font_size_bp * 0.82
+        and 0.58 <= float(sp.get("ascender") or 0) <= 0.95
+    ]
+    font_ascent_bp = round(
+        max(ascents) if ascents else font_size_bp * 0.72,
+        2,
+    )
     deltas = [
         para_lines[k + 1]["baseline_y"] - para_lines[k]["baseline_y"]
         for k in range(len(para_lines) - 1)
@@ -3423,12 +3527,11 @@ def resolve_paragraph_edit_anchor(
                 start_line = full_text.count("\n", 0, span_start) + 1
                 is_page_slice = True
 
-    # 7. Auto-generated prefix_text, font_weight, font_style, text_align (#145, #154)
+    # 7. Auto-generated prefix_text, prefix_weight/style, font_weight/style, text_align (#145, #154, #161)
     prefix_text = _extract_auto_prefix(para_lines[0]["text"], tex_snippet, block_kind)
+    prefix_weight, prefix_style = _detect_prefix_weight_style(para_lines[0], len(prefix_text))
     font_weight, font_style = _detect_block_weight_style(para_lines, prefix_len=len(prefix_text))
 
-    col_w = max(1.0, col_x1 - col_x0)
-    col_center = (col_x0 + col_x1) * 0.5
     narrow_centered_count = 0
     centered_compatible = True
     for ln in para_lines:
@@ -3436,14 +3539,14 @@ def resolve_paragraph_edit_anchor(
         if ln_w >= col_w - 18.0:
             continue
         mid = (ln["bbox"][0] + ln["bbox"][2]) * 0.5
-        if abs(mid - col_center) <= 10.0 and (ln["bbox"][0] - col_x0) >= 8.0:
+        if abs(mid - col_center) <= 14.0 and (ln["bbox"][0] - col_x0) >= 18.0:
             narrow_centered_count += 1
         else:
             centered_compatible = False
             break
     is_centered = centered_compatible and narrow_centered_count > 0
 
-    if is_centered and (block_kind in ("title", "heading", "caption") or line_count == 1):
+    if is_centered:
         text_align = "center"
     elif block_kind in ("title", "heading"):
         non_last_flush_right = line_count >= 2 and all((col_x1 - ln["bbox"][2]) <= 12.0 for ln in para_lines[:-1])
@@ -3453,14 +3556,13 @@ def resolve_paragraph_edit_anchor(
     else:
         text_align = "justify"
 
-    # 8. Exact first_line_indent_bp, paragraph_box_bp, and last_line_width_ratio (#154)
+    # 8. Exact first_line_indent_bp, paragraph_box_bp, and last_line_width_ratio (#154, #161)
     is_continuation = is_page_slice and (span_start > para_start)
-    if text_align == "center":
+    if text_align == "center" or block_kind in ("heading", "title"):
         first_line_indent_bp = 0.0
-        if block_kind in ("title", "heading"):
-            px0 = min(px0, col_x0)
-            px1 = max(px1, col_x1)
-    elif is_continuation or block_kind in ("heading", "title", "caption"):
+        px0 = min(px0, col_x0)
+        px1 = max(px1, col_x1)
+    elif is_continuation or block_kind == "caption":
         first_line_indent_bp = 0.0
     elif line_count >= 2:
         body_left = min(ln["bbox"][0] for ln in para_lines[1:])
@@ -3514,6 +3616,8 @@ def resolve_paragraph_edit_anchor(
         "paragraph_box_bp": paragraph_box_bp,
         "font_size_bp": font_size_bp,
         "line_height_bp": line_height_bp,
+        "first_baseline_y_bp": first_baseline_y_bp,
+        "font_ascent_bp": font_ascent_bp,
         "line_count": line_count,
         "last_line_width_ratio": last_line_width_ratio,
         "first_line_indent_bp": first_line_indent_bp,
@@ -3521,6 +3625,8 @@ def resolve_paragraph_edit_anchor(
         "is_page_slice": is_page_slice,
         "block_kind": block_kind,
         "prefix_text": prefix_text,
+        "prefix_weight": prefix_weight,
+        "prefix_style": prefix_style,
         "font_weight": font_weight,
         "font_style": font_style,
         "text_align": text_align,

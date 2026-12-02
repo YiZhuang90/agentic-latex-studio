@@ -2381,8 +2381,9 @@ class PDFTests(TemporaryCase):
         tex.write_text(
             "\\documentclass{article}\n"
             "\\newcommand{\\Rey}{\\mathit{Re}}\n"
+            "\\newcommand{\\aff}[1]{$^{#1}$}\n"
             "\\title{Centered Article Title}\n"
-            "\\author{Test Author}\n"
+            "\\author{Test Author\\aff{1}}\n"
             "\\date{}\n"
             "\\begin{document}\n"
             "\\maketitle\n"
@@ -2406,15 +2407,16 @@ class PDFTests(TemporaryCase):
         studio.build(tex, wait=True, origin="app")
         snap = studio.snapshot_for(tex, "normal")
 
-        # Locate rendered coordinates of title, "turbulent", "Introduction Heading", and "Caption text"
+        # Locate rendered coordinates of title, author, "turbulent", "Introduction Heading", and "Caption text"
         with fitz.open(stream=snap.pdf, filetype="pdf") as doc:
             pg = doc[0]
             r_title = pg.search_for("Centered Article")[0]
+            r_author = pg.search_for("Test Author")[0]
             r_para = pg.search_for("turbulent")[0]
             r_sec = pg.search_for("Introduction Heading")[0]
             r_cap = pg.search_for("experimental setup")[0]
 
-        # 1. Prose paragraph resolution: expands across lines 9-10, stops at \section above and % comment below
+        # 1. Prose paragraph resolution: expands across lines 10-11, stops at \section above and % comment below
         t0 = _time.perf_counter()
         res_p = dispatch(studio, "tools/call", {
             "name": "latex_studio_app_action",
@@ -2430,7 +2432,7 @@ class PDFTests(TemporaryCase):
         self.assertFalse(res_p.get("isError"), res_p)
         pa = res_p["structuredContent"]
         self.assertTrue(pa["direct_editable"], pa)
-        self.assertEqual(pa["line"], 9)
+        self.assertEqual(pa["line"], 10)
         self.assertIn("First paragraph line one discusses turbulent puffs", pa["tex_snippet"])
         self.assertIn("Second line of the same paragraph", pa["tex_snippet"])
         self.assertNotIn("Introduction Heading", pa["tex_snippet"])
@@ -2440,6 +2442,8 @@ class PDFTests(TemporaryCase):
         self.assertGreater(pa["paragraph_box_bp"][2], pa["paragraph_box_bp"][0] + 100)
         self.assertGreater(pa["font_size_bp"], 7.0)
         self.assertGreater(pa["line_height_bp"], pa["font_size_bp"])
+        self.assertGreater(pa["first_baseline_y_bp"], pa["paragraph_box_bp"][1])
+        self.assertGreaterEqual(pa["font_ascent_bp"], pa["font_size_bp"] * 0.55)
         self.assertGreaterEqual(pa["line_count"], 2)
         self.assertGreater(pa["last_line_width_ratio"], 0.0)
         self.assertLessEqual(pa["last_line_width_ratio"], 1.0)
@@ -2448,7 +2452,7 @@ class PDFTests(TemporaryCase):
         self.assertEqual(pa["available_cites"][0]["key"], "hof2008")
         self.assertLess(elapsed_ms, 500.0)
 
-        # 2. Scoped \title{...}, \section{...}, and \caption{...} return inner content + sub-pixel typography metadata
+        # 2. Scoped \title{...}, guarded \author{...}, \section{...}, and \caption{...}
         res_title = dispatch(studio, "tools/call", {
             "name": "latex_studio_app_action",
             "arguments": {
@@ -2467,6 +2471,22 @@ class PDFTests(TemporaryCase):
         self.assertEqual(title_pa["first_line_indent_bp"], 0.0)
         self.assertEqual(title_pa["line_count"], 1)
 
+        # Author with \aff{1} template macro never leaks raw \author{...} onto paper
+        res_auth = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_action",
+            "arguments": {
+                "action": "resolve_paragraph_edit", "tex_path": str(tex),
+                "page": 1,
+                "x_bp": (r_author.x0 + r_author.x1) * 0.5,
+                "y_bp": (r_author.y0 + r_author.y1) * 0.5,
+                "clicked_word": "Test",
+            },
+        })
+        auth_pa = res_auth["structuredContent"]
+        self.assertFalse(auth_pa["direct_editable"], auth_pa)
+        self.assertNotIn(r"\author", auth_pa["tex_snippet"])
+        self.assertNotIn(r"\aff", auth_pa["tex_snippet"])
+
         res_sec = dispatch(studio, "tools/call", {
             "name": "latex_studio_app_action",
             "arguments": {
@@ -2484,6 +2504,8 @@ class PDFTests(TemporaryCase):
         self.assertFalse(sec_pa["is_page_slice"])
         self.assertEqual(sec_pa["prefix_text"].strip(), "1")
         self.assertTrue(sec_pa["prefix_text"].endswith(" "))
+        self.assertEqual(sec_pa["prefix_weight"], "bold")
+        self.assertEqual(sec_pa["prefix_style"], "normal")
         self.assertEqual(sec_pa["font_weight"], "bold")
         self.assertEqual(sec_pa["font_style"], "normal")
         self.assertIn(sec_pa["text_align"], ("left", "center"))

@@ -122,6 +122,10 @@ function formatCiteChipLabel(keys: string[], cmd: string, citeMap: Map<string, C
   return `(${joined})`;
 }
 
+function formatCiteChipHtml(keys: string[], cmd: string, citeMap: Map<string, CiteOption>): string {
+  return escapeHtml(formatCiteChipLabel(keys, cmd, citeMap)).replace(/\bet al\./g, "<em>et al.</em>");
+}
+
 function formatRefChipLabel(cmd: string, key: string, labelMap: Map<string, LabelOption>): string {
   const info = labelMap.get(key);
   if (info?.number) {
@@ -385,7 +389,7 @@ function createChipElement(
     span.className = inlinePaper
       ? paperChipCls
       : "mx-0.5 inline-flex cursor-pointer items-baseline rounded border border-brand/35 bg-brand-soft px-1.5 py-0.5 align-baseline font-sans text-[11px] leading-tight font-medium text-brand transition-colors hover:border-brand/60 hover:bg-brand/20";
-    span.textContent = formatCiteChipLabel(node.keys, node.cmd, citeMap);
+    span.innerHTML = formatCiteChipHtml(node.keys, node.cmd, citeMap);
   } else {
     span.dataset.refCmd = node.cmd;
     span.dataset.refKey = node.key;
@@ -2379,15 +2383,19 @@ export function InPlaceParagraphEditor({
   const scale = pageWidthPx / Math.max(1, pageSize[0]);
   const [x0, y0, x1, y1] = anchor.paragraph_box_bp;
   const lineHeightPx = Math.max(10, anchor.line_height_bp * scale);
+  const alignedTopBp = anchor.first_baseline_y_bp !== undefined
+    ? anchor.first_baseline_y_bp - (0.5 * anchor.line_height_bp + 0.3375 * anchor.font_size_bp)
+    : y0 - Math.max(0, (anchor.line_height_bp - anchor.font_size_bp) * 0.45);
+  const alignedHeightBp = Math.max(y1 - alignedTopBp, anchor.line_count ? anchor.line_count * anchor.line_height_bp : y1 - y0);
   const origHeightPx = Math.max(12, (y1 - y0) * scale);
-  const expectedLinesHeight = anchor.line_count && anchor.line_count > 0
-    ? Math.max(origHeightPx, anchor.line_count * lineHeightPx)
+  const targetFitLinesPx = anchor.line_count && anchor.line_count > 0
+    ? anchor.line_count * lineHeightPx
     : origHeightPx;
 
   function checkOverflow() {
     const el = editorRef.current;
     if (!el) return;
-    setOverflowing(el.scrollHeight > Math.ceil(expectedLinesHeight) + 3);
+    setOverflowing(el.scrollHeight > Math.ceil(Math.max(alignedHeightBp * scale, targetFitLinesPx)) + 3);
   }
 
   function findChipEl(chipId: string | undefined): HTMLSpanElement | null {
@@ -2423,14 +2431,16 @@ export function InPlaceParagraphEditor({
       pfx.contentEditable = "false";
       pfx.dataset.prefix = "1";
       pfx.className = "inline select-none opacity-80";
+      pfx.style.fontWeight = (anchor.prefix_weight ?? anchor.font_weight) === "bold" ? "700" : "400";
+      pfx.style.fontStyle = (anchor.prefix_style ?? "normal") === "italic" ? "italic" : "normal";
       pfx.textContent = anchor.prefix_text;
       el.appendChild(pfx);
     }
     appendProseNodesToDom(el, parsed.nodes, macros, citeMap, labelMap, true);
     lastCommittedRef.current = serializeChildNodes(el);
     let chosenSpacing = "0em";
-    const targetH = expectedLinesHeight + lineHeightPx * 0.45;
-    for (const ls of ["0em", "-0.008em", "-0.015em", "-0.022em", "-0.03em"]) {
+    const targetH = targetFitLinesPx + lineHeightPx * 0.4;
+    for (const ls of ["0em", "-0.008em", "-0.015em", "-0.022em", "-0.03em", "-0.036em", "-0.04em"]) {
       el.style.letterSpacing = ls;
       chosenSpacing = ls;
       if (el.scrollHeight <= targetH) break;
@@ -2632,9 +2642,9 @@ export function InPlaceParagraphEditor({
       onContextMenu={onContextMenu}
       style={{
         left: `${(x0 / pageSize[0]) * 100}%`,
-        top: `${(y0 / pageSize[1]) * 100}%`,
+        top: `${(alignedTopBp / pageSize[1]) * 100}%`,
         width: `${((x1 - x0) / pageSize[0]) * 100}%`,
-        minHeight: `${((y1 - y0) / pageSize[1]) * 100}%`,
+        minHeight: `${(alignedHeightBp / pageSize[1]) * 100}%`,
       }}
       className="absolute z-20"
     >

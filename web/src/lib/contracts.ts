@@ -48,6 +48,8 @@ export interface ParagraphEditAnchor {
   edit_span: [number, number] | { start: number; end: number };
   tex_snippet: string;
   paragraph_box_bp: BBox;
+  first_baseline_y_bp?: number;
+  font_ascent_bp?: number;
   font_size_bp: number;
   line_height_bp: number;
   line_count?: number;
@@ -57,6 +59,8 @@ export interface ParagraphEditAnchor {
   is_page_slice?: boolean;
   block_kind?: "prose" | "heading" | "caption" | "title";
   prefix_text?: string;
+  prefix_weight?: "bold" | "normal";
+  prefix_style?: "italic" | "normal";
   font_weight?: "bold" | "normal";
   font_style?: "italic" | "normal";
   text_align?: "center" | "left" | "justify";
