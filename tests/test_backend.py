@@ -1230,6 +1230,35 @@ class PDFTests(TemporaryCase):
         self.assertEqual(note_res["available_cites"][0]["key"], "avila2011")
         self.assertEqual(len(note_res["available_labels"]), 4)
 
+    def test_slice_focused_tex_span_preserves_short_leading_sentence_with_long_neighbor(self):
+        from server.synctex_engine import slice_focused_tex_span
+
+        para = (
+            "For curvatures below 0.01 this question is open. "
+            "The only study of this range is a linear stability analysis \\citep{lupi2024modal}, "
+            "which places the instability of the laminar flow far above the Reynolds numbers at "
+            "which turbulence is observed; neither the existence of puffs, nor their lifetimes, "
+            "nor the critical point have been measured. "
+            "If curvature merely delayed the transition, decay and splitting would both become less "
+            "likely at a given $\\Rey$, the critical point would move to higher $\\Rey$, and its time "
+            "scale would remain what it is in a straight pipe. "
+            "The classical laminar results suggest that even this should be a small effect."
+        )
+        full_text = "\\documentclass{article}\n\\begin{document}\n" + para + "\n\\end{document}\n"
+        offsets = [0] + [i + 1 for i, ch in enumerate(full_text) if ch == "\n"]
+        selected = (
+            "For curvatures below 0.01 this question is open. "
+            "The only study of this range is a linear stability analysis (Lupi et al. 2024), "
+            "which places the instability of the laminar flow far above the Reynolds numbers at "
+            "which turbulence is observed; neither the existence of puffs, nor"
+        )
+        snippet, _, _, s, e = slice_focused_tex_span(full_text, offsets, 3, 3, selected)
+        self.assertTrue(snippet.startswith("For curvatures below 0.01 this question is open."), snippet)
+        self.assertIn(r"\citep{lupi2024modal}", snippet)
+        self.assertIn("neither the existence of puffs", snippet)
+        self.assertNotIn("classical laminar results", snippet)
+        self.assertEqual(full_text[s:e], snippet)
+
     def test_direct_edit_auto_injects_ulem_and_xcolor_preserving_offsets(self):
         workspace = self.directory / "pkg_inject"
         workspace.mkdir()

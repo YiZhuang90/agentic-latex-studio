@@ -312,8 +312,12 @@ export function PdfPageSurface({
       drag.current = null;
       setBox(null);
       if (rect[2] >= 2 && rect[3] >= 2) {
-        const selectedWords = words.filter(([x, y, x1, y1]) =>
-          x < rect[0] + rect[2] && x1 > rect[0] && y < rect[1] + rect[3] && y1 > rect[1]).map(word => word[4]).join(" ");
+        const selectedWords = words.filter(([x, y, x1, y1]) => {
+          const overlapX = Math.min(x1, rect[0] + rect[2]) - Math.max(x, rect[0]);
+          const overlapY = Math.min(y1, rect[1] + rect[3]) - Math.max(y, rect[1]);
+          const wordH = y1 - y;
+          return overlapX > 0 && overlapY > 0 && (wordH <= 0 || overlapY >= wordH * 0.35);
+        }).map(word => word[4]).join(" ");
         onSelect(page, { rect, rects: [rect], anchorRect: rect, text: selectedWords, box: true, jump: false });
       }
       return;

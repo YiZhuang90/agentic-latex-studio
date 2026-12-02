@@ -1,5 +1,5 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
-import { AlertCircle, Atom, BookOpen, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, FolderOpen, FolderPlus, Info, Maximize, MessageSquarePlus, Minus, PencilLine, Plus, RefreshCw, Scan, Search, Sparkles, X } from "lucide-react";
+import { AlertCircle, Atom, BookOpen, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, FolderOpen, FolderPlus, Maximize, MessageSquarePlus, Minus, PencilLine, Plus, RefreshCw, Scan, Search, Sparkles, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { z } from "zod/v4";
@@ -288,7 +288,6 @@ function Studio() {
   const [superpowersOpen, setSuperpowersOpen] = useState(false);
   const [claim, setClaim] = useState("");
   const [targetJournal, setTargetJournal] = useState("");
-  const [activeInfo, setActiveInfo] = useState<string | null>(null);
   const [ignoredLayoutAlerts, setIgnoredLayoutAlerts] = useState<Set<string>>(() => new Set());
   const [proofread, setProofread] = useState<{ path: string; data: ProofreadResponse }>();
   const [proofreadLoading, setProofreadLoading] = useState(false);
@@ -1209,7 +1208,6 @@ function Studio() {
         setFeedback({ text: "已复制核查指令，可粘贴至项目对话区执行" });
       }
       setSuperpowersOpen(false);
-      setActiveInfo(null);
       if (fromSelection) setGrounded(undefined);
     });
   }
@@ -1222,31 +1220,15 @@ function Studio() {
   const unavailable = !ready || working;
   const building = !!state?.build_in_progress;
   const superpowersDisabled = unavailable || building || !doc;
-  function infoBtn(key: string, label: string) {
-    return <button type="button" aria-label={label} aria-expanded={activeInfo === key}
-      onClick={event => {
-        event.stopPropagation();
-        event.preventDefault();
-        setActiveInfo(previous => previous === key ? null : key);
-      }}
-      className={cn("inline-flex size-5 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground",
-        activeInfo === key && "bg-primary/15 text-primary")}><Info className="size-3.5" /></button>;
-  }
-
-  function infoCallout(...keys: string[]) {
-    if (!activeInfo || !keys.includes(activeInfo)) return null;
-    const info = superpowerInfos[activeInfo];
-    return <div className="rounded-md border border-primary/30 bg-primary/5 px-2.5 py-2 text-[11px] leading-relaxed text-foreground">
-      <strong>{info.title}：</strong>{info.desc}
-    </div>;
-  }
-
-  function splitSuperpower(key: string, label: string, onClick: () => void) {
-    return <div key={key} className="flex items-center rounded-md border border-border bg-background pr-1 hover:bg-muted/50">
-      <Button size="sm" variant="ghost" className="min-w-0 flex-1 px-1 text-xs" disabled={superpowersDisabled}
-        onClick={onClick}>{label}</Button>
-      {infoBtn(key, label + "说明")}
-    </div>;
+  function superpowerTip(key: string, trigger: ReactNode) {
+    return (
+      <Tooltip>
+        <TooltipTrigger asChild>{trigger}</TooltipTrigger>
+        <TooltipContent side="top" className="max-w-60 text-xs leading-relaxed">
+          {superpowerInfos[key].desc}
+        </TooltipContent>
+      </Tooltip>
+    );
   }
 
   const layoutAlerts = (state?.layout_alerts ?? []).filter(alert =>
@@ -1545,16 +1527,16 @@ function Studio() {
             else compile({ tex_path: doc.tex_path, doc_mode: "normal" });
           }}>
             <TabsList aria-label="文档视图">
-              <TabsTrigger value="normal" disabled={!doc || unavailable || building}>正文</TabsTrigger>
+              <TabsTrigger value="normal" disabled={!doc || unavailable || building}>预览</TabsTrigger>
               <TabsTrigger value="diff" disabled={!doc || unavailable || building} onClick={() => {
                 if (doc?.doc_mode === "diff") { setComparison(""); setFeedback(undefined); setDialog("diff"); }
-              }}>Diff 对比</TabsTrigger>
+              }}>对比</TabsTrigger>
             </TabsList>
           </Tabs>
 
           <Separator orientation="vertical" className="mx-0.5 hidden h-5 bg-border sm:block" />
 
-          {/* Zone 2: PDF Pointer Interaction Mode */}
+          {/* Zone 2: PDF Pointer Interaction Mode & Search */}
           <Tooltip>
             <TooltipTrigger asChild>
               <div className="inline-flex">
@@ -1570,102 +1552,27 @@ function Studio() {
             <TooltipContent side="bottom">按住 Alt + 拖拽可框选区域 · Ctrl + 单击跳转源码</TooltipContent>
           </Tooltip>
 
-          <Separator orientation="vertical" className="mx-0.5 hidden h-5 bg-border sm:block" />
-
-          {/* Zone 3: Page Assist Tools (Search & Superpowers) */}
-          <div className="inline-flex h-8 items-center gap-0.5 rounded-md border border-border bg-muted p-0.5">
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  aria-label="查找（Ctrl+F）"
-                  aria-pressed={searchOpen}
-                  className={cn(
-                    "size-7 px-0 text-xs transition-colors",
-                    searchOpen
-                      ? "bg-card text-foreground shadow-xs ring-1 ring-border hover:bg-card"
-                      : "text-muted-foreground hover:text-foreground"
-                  )}
-                  onClick={() => {
-                    setSearchOpen(!searchOpen);
-                    if (!searchOpen) requestAnimationFrame(() => searchField.current?.focus());
-                  }}
-                >
-                  <Search className="size-3.5" strokeWidth={1.75} />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent side="bottom">查找（Ctrl+F）</TooltipContent>
-            </Tooltip>
-            <Popover open={superpowersOpen} onOpenChange={open => {
-              if (open) setTargetJournal(doc?.target_journal ?? "");
-              else setActiveInfo(null);
-              setSuperpowersOpen(open);
-            }}>
-              <Tooltip>
-                <PopoverTrigger asChild><TooltipTrigger asChild>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    aria-label="科研增强"
-                    aria-pressed={superpowersOpen}
-                    disabled={superpowersDisabled}
-                    className={cn(
-                      "h-7 gap-1 px-2 text-xs transition-colors",
-                      superpowersOpen
-                        ? "bg-card text-foreground shadow-xs ring-1 ring-border hover:bg-card"
-                        : "text-muted-foreground hover:text-foreground"
-                    )}
-                  >
-                    <Atom className="size-3.5" strokeWidth={1.75} />
-                    <span className="hidden min-[760px]:inline">科研增强</span>
-                  </Button>
-                </TooltipTrigger></PopoverTrigger>
-                <TooltipContent side="bottom">科研增强</TooltipContent>
-              </Tooltip>
-              <PopoverContent align="end" className="w-[min(21rem,calc(100vw-1.5rem))] space-y-3 p-3 text-xs">
-                <div className="flex items-center justify-between">
-                  <h2 className="flex items-center gap-1 font-medium">深度体检 {infoBtn("checkup_all", "一键全检说明")}</h2>
-                  <Button size="sm" disabled={superpowersDisabled} onClick={() => prepareSuperpower("checkup_all")}>一键全检</Button>
-                </div>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {checkups.map(([label, mode]) => splitSuperpower(mode, label, () => prepareSuperpower(mode)))}
-                </div>
-                {infoCallout("checkup_all", ...checkups.map(([, mode]) => mode))}
-                <Separator />
-                <div className="space-y-2">
-                  <h2 className="flex items-center gap-1 font-medium">投稿门禁 {infoBtn("gatekeeper", "投稿门禁说明")}</h2>
-                  {infoCallout("gatekeeper")}
-                  <div className="flex items-center gap-2">
-                    <Label htmlFor="target-journal" className="shrink-0 text-xs">目标期刊</Label>
-                    <Input id="target-journal" className="h-8 min-w-0 flex-1 text-xs" placeholder="如 JFM Rapids、PRL、Nature（可留空）"
-                      value={targetJournal} maxLength={200} onChange={event => setTargetJournal(event.target.value)} disabled={superpowersDisabled} />
-                  </div>
-                  <Button size="sm" variant="default" className="w-full" disabled={superpowersDisabled}
-                    onClick={() => prepareSuperpower("gatekeeper", { target_journal: targetJournal })}>运行投稿前门禁核查</Button>
-                </div>
-                <Separator />
-                <div className="space-y-2">
-                  <h2 className="flex items-center gap-1 font-medium">引文检索与核验 {infoBtn("citation_claim", "论断检索说明")}</h2>
-                  {infoCallout("citation_claim", "citation_placeholders", "citation_full")}
-                  <form className="flex gap-1.5" onSubmit={event => {
-                    event.preventDefault();
-                    if (claim.trim()) prepareSuperpower("citation_claim", { claim_text: claim.trim() });
-                  }}>
-                    <Input className="h-8 min-w-0 text-xs" aria-label="科学论断" placeholder="输入科学论断，检索支撑与反驳论文…"
-                      value={claim} maxLength={6000} onChange={event => setClaim(event.target.value)} disabled={superpowersDisabled} />
-                    <Button size="sm" type="submit" disabled={superpowersDisabled || !claim.trim()}>检索</Button>
-                  </form>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    {splitSuperpower("citation_placeholders", "核验待填处引文",
-                      () => prepareSuperpower("citation_audit", { audit_scope: "placeholders" }))}
-                    {splitSuperpower("citation_full", "全文引文核验",
-                      () => prepareSuperpower("citation_audit", { audit_scope: "full" }))}
-                  </div>
-                </div>
-              </PopoverContent>
-            </Popover>
-          </div>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                size="icon"
+                variant="outline"
+                aria-label="查找（Ctrl+F）"
+                aria-pressed={searchOpen}
+                className={cn(
+                  "size-8 shrink-0 text-muted-foreground hover:text-foreground",
+                  searchOpen && "border-input bg-accent text-foreground"
+                )}
+                onClick={() => {
+                  setSearchOpen(!searchOpen);
+                  if (!searchOpen) requestAnimationFrame(() => searchField.current?.focus());
+                }}
+              >
+                <Search className="size-3.5" strokeWidth={1.75} />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom">查找（Ctrl+F）</TooltipContent>
+          </Tooltip>
 
           {/* Zone 4: Right Details Drawer (Sliding Active Pill) */}
           <div
@@ -2082,9 +1989,108 @@ function Studio() {
             })}
           </div>}
           </main>
-          {(count > 0 || hasNotice) && (
+          {(count > 0 || hasNotice || !!doc) && (
             <div className="pointer-events-none absolute inset-x-3 bottom-3 z-20 flex flex-col items-end gap-2 min-[640px]:grid min-[640px]:grid-cols-[1fr_auto_1fr] min-[640px]:items-center">
-              <div className="hidden min-[640px]:block" />
+              {doc ? (
+                <div className="pointer-events-auto self-start justify-self-start min-[640px]:self-auto">
+                  <Popover open={superpowersOpen} onOpenChange={open => {
+                    if (open) setTargetJournal(doc.target_journal ?? "");
+                    setSuperpowersOpen(open);
+                  }}>
+                    <Tooltip>
+                      <PopoverTrigger asChild><TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          aria-label="Superpowers"
+                          aria-pressed={superpowersOpen}
+                          disabled={superpowersDisabled}
+                          className="inline-flex size-9 cursor-pointer items-center justify-center rounded-full bg-gradient-to-br from-emerald-400 via-teal-400 to-cyan-400 text-zinc-950 shadow-lg shadow-emerald-500/25 ring-1 ring-emerald-200/70 transition-all duration-150 hover:scale-105 hover:brightness-105 active:scale-95 focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-45"
+                        >
+                          <Atom className="size-4.5" strokeWidth={2} />
+                        </button>
+                      </TooltipTrigger></PopoverTrigger>
+                      <TooltipContent side="top">Superpowers</TooltipContent>
+                    </Tooltip>
+                    <PopoverContent side="top" align="start" collisionPadding={10} className="w-[min(21rem,calc(100vw-1.5rem))] space-y-3 p-3 text-xs">
+                      <div className="flex items-center justify-between">
+                        {superpowerTip("checkup_all", <h2 className="w-fit cursor-default font-medium">深度体检</h2>)}
+                        {superpowerTip("checkup_all", (
+                          <Button size="sm" disabled={superpowersDisabled} onClick={() => prepareSuperpower("checkup_all")}>一键全检</Button>
+                        ))}
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {checkups.map(([label, mode]) => (
+                          <Tooltip key={mode}>
+                            <TooltipTrigger asChild>
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                className="w-full justify-center text-xs"
+                                disabled={superpowersDisabled}
+                                onClick={() => prepareSuperpower(mode)}
+                              >
+                                {label}
+                              </Button>
+                            </TooltipTrigger>
+                            <TooltipContent side="top" className="max-w-60 text-xs leading-relaxed">
+                              {superpowerInfos[mode].desc}
+                            </TooltipContent>
+                          </Tooltip>
+                        ))}
+                      </div>
+                      <Separator />
+                      <div className="space-y-2">
+                        {superpowerTip("gatekeeper", <h2 className="w-fit cursor-default font-medium">投稿门禁</h2>)}
+                        <div className="flex items-center gap-2">
+                          <Label htmlFor="target-journal" className="shrink-0 text-xs">目标期刊</Label>
+                          <Input id="target-journal" className="h-8 min-w-0 flex-1 text-xs" placeholder="如 JFM Rapids、PRL、Nature（可留空）"
+                            value={targetJournal} maxLength={200} onChange={event => setTargetJournal(event.target.value)} disabled={superpowersDisabled} />
+                        </div>
+                        {superpowerTip("gatekeeper", (
+                          <Button size="sm" variant="default" className="w-full" disabled={superpowersDisabled}
+                            onClick={() => prepareSuperpower("gatekeeper", { target_journal: targetJournal })}>运行投稿前门禁核查</Button>
+                        ))}
+                      </div>
+                      <Separator />
+                      <div className="space-y-2">
+                        {superpowerTip("citation_claim", <h2 className="w-fit cursor-default font-medium">引文检索与核验</h2>)}
+                        <form className="flex gap-1.5" onSubmit={event => {
+                          event.preventDefault();
+                          if (claim.trim()) prepareSuperpower("citation_claim", { claim_text: claim.trim() });
+                        }}>
+                          <Input className="h-8 min-w-0 text-xs" aria-label="科学论断" placeholder="输入科学论断，检索支撑与反驳论文…"
+                            value={claim} maxLength={6000} onChange={event => setClaim(event.target.value)} disabled={superpowersDisabled} />
+                          <Button size="sm" type="submit" disabled={superpowersDisabled || !claim.trim()}>检索</Button>
+                        </form>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          {superpowerTip("citation_placeholders", (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="w-full justify-center text-xs"
+                              disabled={superpowersDisabled}
+                              onClick={() => prepareSuperpower("citation_audit", { audit_scope: "placeholders" })}
+                            >
+                              核验待填处引文
+                            </Button>
+                          ))}
+                          {superpowerTip("citation_full", (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="w-full justify-center text-xs"
+                              disabled={superpowersDisabled}
+                              onClick={() => prepareSuperpower("citation_audit", { audit_scope: "full" })}
+                            >
+                              全文引文核验
+                            </Button>
+                          ))}
+                        </div>
+                      </div>
+                    </PopoverContent>
+                  </Popover>
+                </div>
+              ) : <div className="hidden min-[640px]:block" />}
               {count > 0 ? (
                 <div role="toolbar" aria-label="PDF 导航与缩放" className="pointer-events-auto flex items-center gap-0.5 self-center rounded-full border border-border/85 bg-card/90 px-2 py-1 shadow-lg backdrop-blur-md">
                   {icon("上一页", <ChevronLeft />, () => goTo(Math.max(1, page - 1)), page <= 1, undefined, true)}

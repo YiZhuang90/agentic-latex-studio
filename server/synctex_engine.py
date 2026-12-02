@@ -1224,20 +1224,34 @@ def slice_focused_tex_span(full_text, line_offsets, start, end, selected_text, *
         return whole
 
     scored = []
+    covered = []
     for _, _, sent in sentences:
         sent_score = 0.0
+        best_word_cov = 0.0
+        best_raw_bigrams = 0
         sent_expanded = _expand_refs_for_scoring(sent, label_map) if (label_map or "ref{" in sent) else sent
         s_plain = plain_text(sent_expanded, strip_numbers=True)
         s_plain_nums = plain_text(sent_expanded, strip_numbers=False)
         s_words = s_plain.split()
+        s_words_ge3 = [w for w in s_words if len(w) >= 3]
         s_bigrams = {f"{s_words[k]} {s_words[k + 1]}" for k in range(len(s_words) - 1)}
         for q_words in q_word_lists:
             q_set = set(q_words)
             q_bigrams = {f"{q_words[k]} {q_words[k + 1]}" for k in range(len(q_words) - 1)}
-            bigram_hits = len(q_bigrams & s_bigrams)
+            raw_bigram_hits = len(q_bigrams & s_bigrams)
+            bigram_hits = raw_bigram_hits
             word_hits = sum(1 for w in s_words if w in q_set and len(w) >= 3)
             if len(q_words) == 1 and q_words[0] in s_words:
                 word_hits = max(word_hits, 2)
+            if s_words:
+                w_cov = (
+                    word_hits / len(s_words_ge3)
+                    if s_words_ge3
+                    else sum(1 for w in s_words if w in q_set) / len(s_words)
+                )
+                if w_cov > best_word_cov or (w_cov == best_word_cov and raw_bigram_hits > best_raw_bigrams):
+                    best_word_cov = w_cov
+                    best_raw_bigrams = raw_bigram_hits
             # Partial edge-word credit (e.g. "gth between the" inside "length between the")
             q_joined = " ".join(q_words)
             if len(q_words) >= 2 and len(q_joined) >= 6 and q_joined in s_plain:
@@ -1296,21 +1310,27 @@ def slice_focused_tex_span(full_text, line_offsets, start, end, selected_text, *
                             best_math = max(best_math, 5.0 * ratio)
             sent_score = max(sent_score, best_math)
         scored.append(sent_score)
+        is_covered = (
+            len(s_words) >= 3
+            and best_word_cov >= 0.60
+            and (len(s_words) < 4 or best_raw_bigrams >= 1)
+        )
+        covered.append(is_covered)
 
     best_idx = max(range(len(scored)), key=lambda k: scored[k])
     if scored[best_idx] < 1.1:
         return whole
 
     threshold = max(1.2, scored[best_idx] * 0.55 if scored[best_idx] >= 3.0 else scored[best_idx] * 0.28)
-    hit_indices = [k for k, sc in enumerate(scored) if sc >= threshold]
+    hit_indices = [k for k, sc in enumerate(scored) if sc >= threshold or covered[k]]
     s_first, s_last = min(hit_indices), max(hit_indices)
     max_q_len = max((len(qw) for qw in q_word_lists), default=len(q_cite_words))
     # Prevent accidental span across distant coincidental words unless selection itself is long
     if s_last - s_first > max(2, max_q_len // 10 + 1):
         s_first = s_last = best_idx
-        while s_first > 0 and scored[s_first - 1] >= threshold:
+        while s_first > 0 and (scored[s_first - 1] >= threshold or covered[s_first - 1]):
             s_first -= 1
-        while s_last + 1 < len(scored) and scored[s_last + 1] >= threshold:
+        while s_last + 1 < len(scored) and (scored[s_last + 1] >= threshold or covered[s_last + 1]):
             s_last += 1
 
     if s_first == 0 and s_last == len(sentences) - 1 and work_offset == block_char_start:
