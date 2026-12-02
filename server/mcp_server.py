@@ -1315,7 +1315,9 @@ class Studio:
             self.build(chosen, origin="app", wait=False)
         except (ValueError, OSError, Cancelled, subprocess.TimeoutExpired) as exc:
             compile_error = str(exc) or type(exc).__name__
-        state = self.state(compact=False, workspace_dir=str(project), tex_path=str(chosen), isolated=True)
+        state = self.state(
+            compact=False, include_text_layer=True, workspace_dir=str(project), tex_path=str(chosen), isolated=True
+        )
         project_info = {
             **(manifest or {}),
             "project_dir": str(project),
@@ -1500,7 +1502,7 @@ class Studio:
         new_start = start + preamble_delta
         doc_payload["source_sha256"] = hashlib.sha256(updated).hexdigest()
         doc_payload["edit_span"] = [new_start, new_start + len(normalized)]
-        doc_payload["state"] = self.state(tex_path=main_path, override_path=True)
+        doc_payload["state"] = self.state(tex_path=main_path, override_path=True, include_text_layer=True)
         return "已保存修改并更新 PDF", doc_payload
 
     @tool("latex_studio_app_checkpoints", "Manage local versions", "List, create, preview or restore checkpoints.", {
@@ -1923,15 +1925,15 @@ class Studio:
                     self.seq += 1
                 if not self.snapshot_for(path, "normal"):
                     self.build(path, wait=True, activate=False, origin="app")
-                return "已隐藏文中备注", self.state(tex_path=path, override_path=True)
+                return "已隐藏文中备注", self.state(tex_path=path, override_path=True, include_text_layer=True)
             cur_hash = hashlib.sha256(read(path)).hexdigest()
             if has_notes_snap and cached_hash == cur_hash:
                 with self.lock:
                     record.show_remarks = True
                     self.seq += 1
-                return "已显示文中备注", self.state(tex_path=path, override_path=True)
+                return "已显示文中备注", self.state(tex_path=path, override_path=True, include_text_layer=True)
             self.build(path, wait=False, use_fmt=True, show_remarks=True, activate=False, origin="app")
-            return "已编译并显示文中备注", self.state(tex_path=path, override_path=True)
+            return "已编译并显示文中备注", self.state(tex_path=path, override_path=True, include_text_layer=True)
 
         if action == "update_remark":
             if line is None:
@@ -1949,7 +1951,7 @@ class Studio:
                     record.show_remarks = bool(show_remarks)
                 want_rem = record.show_remarks
             self.build(path, wait=False, use_fmt=True, show_remarks=want_rem, activate=False, origin="app")
-            return "备注已更新", self.state(tex_path=path, override_path=True)
+            return "备注已更新", self.state(tex_path=path, override_path=True, include_text_layer=True)
 
         if action == "delete_remark":
             if line is None:
@@ -1967,7 +1969,7 @@ class Studio:
                     record.show_remarks = bool(show_remarks)
                 want_rem = record.show_remarks
             self.build(path, wait=False, use_fmt=True, show_remarks=want_rem, activate=False, origin="app")
-            return "备注已删除", self.state(tex_path=path, override_path=True)
+            return "备注已删除", self.state(tex_path=path, override_path=True, include_text_layer=True)
 
         if action == "resolve_insert_anchor":
             if page is None or x_bp is None or y_bp is None:
@@ -2028,7 +2030,7 @@ class Studio:
                     record.show_remarks = bool(show_remarks)
                 want_rem = record.show_remarks
             self.build(path, wait=False, use_fmt=True, show_remarks=want_rem, activate=False, origin="app")
-            return "图像已更新", self.state(tex_path=path, override_path=True)
+            return "图像已更新", self.state(tex_path=path, override_path=True, include_text_layer=True)
 
         if action == "insert_at_anchor":
             if not insert_kind or line is None or payload is None:
@@ -2054,7 +2056,7 @@ class Studio:
                     record.show_remarks = False
                 want_rem = record.show_remarks
             self.build(path, wait=False, use_fmt=True, show_remarks=want_rem, activate=False, origin="app")
-            return f"已插入{labels.get(insert_kind, '内容')}", self.state(tex_path=path, override_path=True)
+            return f"已插入{labels.get(insert_kind, '内容')}", self.state(tex_path=path, override_path=True, include_text_layer=True)
 
         raise ValueError(f"未知操作：{action}")
 

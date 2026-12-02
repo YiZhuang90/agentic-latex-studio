@@ -2574,6 +2574,9 @@ class PDFTests(TemporaryCase):
             self.assertIn("source_sha256", d1)
             self.assertIn("edit_span", d1)
             self.assertIn("state", d1)
+            self.assertIsInstance(d1["state"].get("text_layer"), list)
+            self.assertGreater(len(d1["state"]["text_layer"]), 0)
+            self.assertGreater(len(d1["state"]["text_layer"][0]), 0)
             # Second sequential save right on top of first save using returned sha256 + edit_span!
             repl2 = repl1.replace("localized turbulent puffs", "decaying turbulent puffs")
             r_d2 = dispatch(studio, "tools/call", {
@@ -2587,6 +2590,9 @@ class PDFTests(TemporaryCase):
                 },
             })
             self.assertFalse(r_d2.get("isError"), r_d2)
+            d2 = r_d2["structuredContent"]
+            self.assertIsInstance(d2["state"].get("text_layer"), list)
+            self.assertGreater(len(d2["state"]["text_layer"]), 0)
             self.assertIn("decaying turbulent puffs", tex.read_text(encoding="utf-8"))
             self.assertEqual(spy_build.call_count, 2)
 

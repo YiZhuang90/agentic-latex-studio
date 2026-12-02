@@ -2,6 +2,7 @@
 // interactive overlays in the same two-dimensional PDF coordinate system.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
 import type { BBox, Rect, RenderedFigure, RenderedRemark, Selection, Size, Word } from "../lib/contracts";
+import type { Lang } from "../lib/i18n";
 import { rasterBucket, Scheduler, StaleView } from "../lib/scheduler";
 import {
   buildPageLines,
@@ -46,6 +47,7 @@ interface Props {
   onDraggingFigureChange?: (dragging: boolean) => void;
   onRenderedBuild?: (page: number, buildId: string, pageFp: string) => void;
   onContextMenu?: (info: { page: number; x_bp: number; y_bp: number; clientX: number; clientY: number }) => void;
+  lang?: Lang;
   children?: ReactNode;
 }
 
@@ -183,6 +185,7 @@ export function PdfPageSurface({
   onDraggingFigureChange,
   onRenderedBuild,
   onContextMenu,
+  lang = "zh",
   children,
 }: Props) {
   const [hoveredRemarkId, setHoveredRemarkId] = useState<string | null>(null);
@@ -572,6 +575,10 @@ export function PdfPageSurface({
             onClickProse({ page, x_bp: point[0], y_bp: point[1], clicked_word: clickedWord });
             return;
           }
+          if (lines.length === 0) {
+            onClickProse({ page, x_bp: point[0], y_bp: point[1], clicked_word: "" });
+            return;
+          }
         }
       }
     } else {
@@ -614,7 +621,7 @@ export function PdfPageSurface({
       ref={surface}
       data-page={page}
       tabIndex={0}
-      aria-label={`第 ${page} 页`}
+      aria-label={lang === "en" ? `Page ${page}` : `第 ${page} 页`}
       className={`relative shrink-0 touch-none select-none bg-card shadow-sm outline outline-border focus-visible:outline-2 focus-visible:outline-ring ${
         boxMode ? "cursor-crosshair" : overText ? "cursor-text" : "cursor-default"
       }`}
@@ -630,7 +637,7 @@ export function PdfPageSurface({
       {shouldRender && <canvas ref={canvas} className="pointer-events-none absolute inset-0 size-full" aria-hidden />}
       {activeTile && <canvas ref={tileCanvas} className="pointer-events-none absolute" style={position(activeTile.clip, size)} aria-hidden />}
       {!image && <div className="pointer-events-none absolute inset-0 grid place-items-center text-muted-foreground">
-        {failed ? "页面加载失败" : shouldRender ? "正在加载页面…" : `第 ${page} 页`}
+        {failed ? (lang === "en" ? "Failed to load page" : "页面加载失败") : shouldRender ? (lang === "en" ? "Loading page…" : "正在加载页面…") : (lang === "en" ? `Page ${page}` : `第 ${page} 页`)}
       </div>}
       {matches.map((rect, i) => <div key={i} className="pointer-events-none absolute bg-brand/22" style={position(rect, size)} />)}
       {annotations.map((rect, i) => <div key={i} className="pointer-events-none absolute border-b-2 border-brand/65" style={position(rect, size)} />)}
@@ -638,7 +645,7 @@ export function PdfPageSurface({
         <svg
           viewBox={`0 0 ${size[0]} ${size[1]}`}
           className="pointer-events-none absolute inset-0 size-full overflow-visible"
-          aria-label="页面备注高亮"
+          aria-label={lang === "en" ? "Page remark highlights" : "页面备注高亮"}
         >
           {remarks.map(remark => {
             const shapes = buildRemarkContours(remark.rects_bp?.length ? remark.rects_bp : [remark.union_box_bp]);
@@ -650,7 +657,7 @@ export function PdfPageSurface({
                 data-pdf-control=""
                 role="button"
                 tabIndex={0}
-                aria-label={`编辑备注：${remark.text}`}
+                aria-label={lang === "en" ? `Edit remark: ${remark.text}` : `编辑备注：${remark.text}`}
                 className="pointer-events-auto cursor-pointer outline-none"
                 onMouseEnter={() => setHoveredRemarkId(remark.id)}
                 onMouseLeave={() => setHoveredRemarkId(prev => (prev === remark.id ? null : prev))}
@@ -776,7 +783,7 @@ export function PdfPageSurface({
                   key={h.id}
                   type="button"
                   data-pdf-control=""
-                  aria-label="拖拽调整图像宽度"
+                  aria-label={lang === "en" ? "Drag to resize figure width" : "拖拽调整图像宽度"}
                   onPointerDown={e => startFigDrag(e, selectedFig, h.id)}
                   onPointerMove={moveFigDrag}
                   onPointerUp={endFigDrag}
@@ -802,7 +809,7 @@ export function PdfPageSurface({
                     : "pointer-events-none absolute -top-7 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-brand/45 bg-popover/96 px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap tabular-nums text-brand shadow-md"
                 }>
                   <span className="size-1.5 animate-pulse rounded-full bg-brand" />
-                  <span>{activePending.replacing ? "替换中…" : "同步中…"}</span>
+                  <span>{activePending.replacing ? (lang === "en" ? "Replacing…" : "替换中…") : (lang === "en" ? "Syncing…" : "同步中…")}</span>
                 </div>
               )}
             </div>

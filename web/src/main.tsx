@@ -20,6 +20,7 @@ import { Tabs, TabsList, TabsTrigger } from "./components/ui/tabs";
 import { Textarea } from "./components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./components/ui/tooltip";
 import type { AgentFixItem, AgyProjectItem, Anchor, Annotation, BBox, CheckpointEntry, CheckpointListResponse, ExportMode, ExportResponse, FixDiagnosticsResponse, Focus, InsertAnchor, InsertKind, LocalReplacementItem, ParagraphEditAnchor, ProjectListResponse, Projection, ProofreadCategory, ProofreadResponse, Rect, RenderedFigure, RenderedRemark, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, WarningItem, Word } from "./lib/contracts";
+import { createTranslator, loadLang, saveLang, SUPERPOWER_DESC_EN, type Lang } from "./lib/i18n";
 import { CitationEditor, VisualMathEditor } from "./lib/mathEdit";
 import { CrossRefEditor, InPlaceParagraphEditor, MixedProseEditor } from "./lib/proseEdit";
 import { Scheduler } from "./lib/scheduler";
@@ -272,6 +273,15 @@ async function copyText(text: string) {
 }
 
 function Studio() {
+  const [lang, setLang] = useState<Lang>(() => loadLang());
+  const t = useMemo(() => createTranslator(lang), [lang]);
+  const toggleLang = () => {
+    setLang(prev => {
+      const next: Lang = prev === "zh" ? "en" : "zh";
+      saveLang(next);
+      return next;
+    });
+  };
   const [state, setState] = useState<StudioState>();
   const latest = useRef<StudioState | undefined>(undefined);
   const [ready, setReady] = useState(false);
@@ -483,15 +493,17 @@ function Studio() {
   function publish(next: StudioState) {
     const prev = latest.current;
     if (prev && next.state_seq < prev.state_seq) return;
-    if (prev?.active_doc?.build_id !== next.active_doc?.build_id) {
-      scheduler.setView(next.active_doc?.build_id ?? null, motion.current);
+    const prevBuildId = prev?.active_doc?.build_id;
+    const nextBuildId = next.active_doc?.build_id;
+    if (prevBuildId !== nextBuildId) {
+      scheduler.setView(nextBuildId ?? null, motion.current);
     }
     if (isCompilingState(prev) && !isCompilingState(next) && !operation.current) {
       if ((next.diagnostics?.error_count ?? 0) > 0) {
         setBubbleOpen(false);
         const msg = next.diagnostics?.first_error?.message;
         setFeedback({ text: msg ? `自动编译报错：${msg}` : "自动编译存在错误，可打开诊断查看。", error: true });
-      } else if (next.active_doc && prev?.active_doc?.build_id !== next.active_doc.build_id) {
+      } else if (next.active_doc && prevBuildId !== nextBuildId) {
         const prevFps = prev?.active_doc?.page_fps ?? [];
         const nextFps = next.active_doc.page_fps ?? [];
         const pagesChanged = prevFps.length !== nextFps.length || nextFps.some((fp, i) => fp !== prevFps[i]);
@@ -500,8 +512,18 @@ function Studio() {
         }
       }
     }
-    latest.current = next;
-    setState(next);
+    const merged: StudioState = (
+      next.text_layer == null
+      && prev?.text_layer
+      && prev.active_doc?.tex_path === next.active_doc?.tex_path
+    )
+      ? { ...next, text_layer: prev.text_layer }
+      : next;
+    latest.current = merged;
+    setState(merged);
+    if (next.text_layer == null && nextBuildId && prevBuildId !== nextBuildId) {
+      void refresh("poll").catch(() => {});
+    }
   }
 
   async function refresh(lane: "poll" | "interactive" = "interactive", workspace?: string) {
@@ -1332,7 +1354,7 @@ function Studio() {
       <Tooltip>
         <TooltipTrigger asChild>{trigger}</TooltipTrigger>
         <TooltipContent side="top" className="max-w-60 text-xs leading-relaxed">
-          {superpowerInfos[key].desc}
+          {lang === "en" ? (SUPERPOWER_DESC_EN[key] ?? superpowerInfos[key].desc) : superpowerInfos[key].desc}
         </TooltipContent>
       </Tooltip>
     );
@@ -1348,14 +1370,35 @@ function Studio() {
   const isErrorNotice = !!feedback?.error;
   const isWarningNotice = !isErrorNotice && !!feedback?.warning;
   const noticeSummary = feedback?.error
-    ? "报错提示"
+    ? t("报错提示")
     : feedback?.warning
-      ? "编译提示"
+      ? t("编译提示")
       : loadingSelection
-        ? "定位源码…"
+        ? t("定位源码…")
         : feedback
           ? feedback.text.replace(/[。！!]+$/, "")
-          : "Agent 定位";
+          : t("Agent 定位");
+  const [noticePhase, setNoticePhase] = useState<"visible" | "fading" | "hidden">("visible");
+  const [noticeHover, setNoticeHover] = useState(false);
+  const [noticeEpoch, setNoticeEpoch] = useState(0);
+  useEffect(() => {
+    if (hasNotice) {
+      setNoticePhase("visible");
+      setNoticeEpoch(n => n + 1);
+    } else {
+      setNoticeHover(false);
+    }
+  }, [hasNotice, feedback, agentNote, loadingSelection, doc?.build_id]);
+  useEffect(() => {
+    if (!hasNotice || noticePhase === "hidden" || noticeHover || bubbleOpen || loadingSelection) return;
+    if (noticePhase === "visible") {
+      const timer = window.setTimeout(() => setNoticePhase("fading"), 10_000);
+      return () => window.clearTimeout(timer);
+    }
+    const hideTimer = window.setTimeout(() => setNoticePhase("hidden"), 300);
+    return () => window.clearTimeout(hideTimer);
+  }, [hasNotice, noticePhase, noticeHover, bubbleOpen, loadingSelection, noticeEpoch]);
+  const showNoticePill = hasNotice && noticePhase !== "hidden";
   const canInitEmptyOpenDir = Boolean(
     feedback?.error
     && /documentclass|未找到.*主文件/i.test(feedback.text)
@@ -1943,10 +1986,10 @@ function Studio() {
         variant="outline"
         className="h-6 shrink-0 px-2 text-[11px]"
         disabled={!capabilities.message || working || !doc}
-        title={capabilities.message ? "交由 Agent 定位并修复" : "当前宿主不支持直接发给 Agent"}
+        title={capabilities.message ? t("交由 Agent 定位并修复", "Send to Agent to locate & fix") : t("当前宿主不支持直接发给 Agent", "Host does not support messaging Agent")}
         onClick={() => applyDiagnosticFixes({ agentItems: [item] })}
       >
-        AI 修复
+        {t("AI 修复")}
       </Button>
     );
   }
@@ -1955,12 +1998,12 @@ function Studio() {
     const content = <>
       <span className="break-words text-xs">{label}</span>
       {location?.file && <span className="block break-all text-[11px] text-muted-foreground" title={location.file}>
-        {filename(location.file)}{location.line ? ` · 第 ${location.line} 行` : ""}
+        {filename(location.file)}{location.line ? (lang === "en" ? ` · Line ${location.line}` : ` · 第 ${location.line} 行`) : ""}
       </span>}
     </>;
     if (first) return <Alert variant="error">
       <div className="mb-1 flex items-center justify-between gap-2">
-        <span className="font-semibold">首个错误</span>
+        <span className="font-semibold">{t("首个错误")}</span>
         {action}
       </div>
       {location?.line ? <Button variant="danger" className="h-auto w-full justify-start whitespace-normal px-0 text-left" disabled={working || !doc?.build_id} onClick={() => forward(location)}><span>{content}</span></Button> : content}
@@ -1997,13 +2040,13 @@ function Studio() {
               else if (value === "__create_project__") showCreateProject();
               else compile({ tex_path: value, doc_mode: "normal" });
             }}>
-              <SelectTrigger aria-label="选择 LaTeX 文件" className="w-40 min-w-0 flex-1 sm:w-48 sm:flex-none"><SelectValue placeholder="选择项目 .tex 文件" /></SelectTrigger>
+              <SelectTrigger aria-label={t("选择项目 .tex 文件")} className="w-40 min-w-0 flex-1 sm:w-48 sm:flex-none"><SelectValue placeholder={t("选择项目 .tex 文件")} /></SelectTrigger>
               <SelectContent>
                 {[...new Set([...files, ...(doc ? [doc.tex_path] : [])])].map(file =>
                   <SelectItem key={file} value={file}><span title={file}>{projectLabel(file)}</span></SelectItem>)}
-                <SelectItem value="__open_project__">打开其他项目…</SelectItem>
-                <SelectItem value="__create_project__">新建论文项目…</SelectItem>
-                <SelectItem value={manualOption}>手动输入 .tex 路径…</SelectItem>
+                <SelectItem value="__open_project__">{t("打开其他项目…")}</SelectItem>
+                <SelectItem value="__create_project__">{t("新建论文项目…")}</SelectItem>
+                <SelectItem value={manualOption}>{t("手动输入 .tex 路径…")}</SelectItem>
               </SelectContent>
             </Select>
             <Popover open={compileMenuOpen} onOpenChange={setCompileMenuOpen}>
@@ -2018,28 +2061,28 @@ function Studio() {
                         (building || compileMenuOpen) && "bg-accent text-foreground"
                       )}
                       disabled={!doc || unavailable || building}
-                      aria-label={building ? "正在编译…" : "重新编译"}
+                      aria-label={building ? t("正在编译…") : t("重新编译")}
                     >
                       <RefreshCw className={cn("h-4 w-4", building && "animate-spin text-foreground")} strokeWidth={1.75} />
                     </Button>
                   </PopoverTrigger>
                 </TooltipTrigger>
-                <TooltipContent side="bottom">{building ? "正在后台编译…" : "重新编译"}</TooltipContent>
+                <TooltipContent side="bottom">{building ? t("正在后台编译…") : t("重新编译")}</TooltipContent>
               </Tooltip>
               <PopoverContent align="start" className="w-56 space-y-1 p-1.5 text-xs">
                 <Button size="sm" variant="ghost" className="h-auto w-full flex-col items-start gap-0.5 py-1.5 text-left font-normal" disabled={!doc || unavailable || building} onClick={() => {
                   setCompileMenuOpen(false);
                   compileCurrent(false);
                 }}>
-                  <span className="font-medium text-foreground">立即增量重编</span>
-                  <span className="text-[11px] text-muted-foreground">复用缓存快速刷新 PDF（日常自动触发）</span>
+                  <span className="font-medium text-foreground">{t("立即增量重编")}</span>
+                  <span className="text-[11px] text-muted-foreground">{t("复用缓存快速刷新 PDF（日常自动触发）")}</span>
                 </Button>
                 <Button size="sm" variant="ghost" className="h-auto w-full flex-col items-start gap-0.5 py-1.5 text-left font-normal" disabled={!doc || unavailable || building} onClick={() => {
                   setCompileMenuOpen(false);
                   compileCurrent(true);
                 }}>
-                  <span className="font-medium text-foreground">清理缓存并全量重编</span>
-                  <span className="text-[11px] text-muted-foreground">清空 .aux / .bbl 从零重跑，修复缓存报错</span>
+                  <span className="font-medium text-foreground">{t("清理缓存并全量重编")}</span>
+                  <span className="text-[11px] text-muted-foreground">{t("清空 .aux / .bbl 从零重跑，修复缓存报错")}</span>
                 </Button>
               </PopoverContent>
             </Popover>
@@ -2050,24 +2093,24 @@ function Studio() {
             if (value === "diff") { setComparison(""); setFeedback(undefined); setDialog("diff"); }
             else compile({ tex_path: doc.tex_path, doc_mode: "normal" });
           }}>
-            <TabsList aria-label="文档视图">
+            <TabsList aria-label={t("文档视图", "Document View")}>
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <TabsTrigger value="normal" aria-label="预览" className="h-7 w-7 px-0" disabled={!doc || unavailable || building}>
+                  <TabsTrigger value="normal" aria-label={t("预览")} className="h-7 w-7 px-0" disabled={!doc || unavailable || building}>
                     <Eye className="h-4 w-4" strokeWidth={1.75} />
                   </TabsTrigger>
                 </TooltipTrigger>
-                <TooltipContent side="bottom">预览</TooltipContent>
+                <TooltipContent side="bottom">{t("预览")}</TooltipContent>
               </Tooltip>
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <TabsTrigger value="diff" aria-label="对比" className="h-7 w-7 px-0" disabled={!doc || unavailable || building} onClick={() => {
+                  <TabsTrigger value="diff" aria-label={t("对比")} className="h-7 w-7 px-0" disabled={!doc || unavailable || building} onClick={() => {
                     if (doc?.doc_mode === "diff") { setComparison(""); setFeedback(undefined); setDialog("diff"); }
                   }}>
                     <GitCompare className="h-4 w-4" strokeWidth={1.75} />
                   </TabsTrigger>
                 </TooltipTrigger>
-                <TooltipContent side="bottom">对比</TooltipContent>
+                <TooltipContent side="bottom">{t("对比")}</TooltipContent>
               </Tooltip>
             </TabsList>
           </Tabs>
@@ -2076,7 +2119,7 @@ function Studio() {
             <TooltipTrigger asChild>
               <button
                 type="button"
-                aria-label="正文备注"
+                aria-label={t("正文备注")}
                 aria-pressed={showRemarks}
                 disabled={!doc || unavailable || building || doc.doc_mode === "diff"}
                 onClick={() => toggleRemarks(!showRemarks)}
@@ -2095,14 +2138,14 @@ function Studio() {
                 )}
               </button>
             </TooltipTrigger>
-            <TooltipContent side="bottom">正文备注</TooltipContent>
+            <TooltipContent side="bottom">{t("正文备注")}</TooltipContent>
           </Tooltip>
 
           <Separator orientation="vertical" className="mx-0.5 hidden h-5 bg-border sm:block" />
 
           {/* Zone 2: PDF Pointer Interaction Mode & Search */}
           <Tabs value={interactionMode} onValueChange={value => setInteractionMode(value as "text" | "box" | "edit")}>
-            <TabsList aria-label="PDF 交互模式">
+            <TabsList aria-label={t("PDF 交互模式", "PDF Interaction Mode")}>
               {([
                 ["text", "划词批注", MessageSquarePlus],
                 ["box", "框选区域", Scan],
@@ -2112,13 +2155,13 @@ function Studio() {
                   <TooltipTrigger asChild>
                     <TabsTrigger
                       value={modeKey}
-                      aria-label={label}
+                      aria-label={t(label)}
                       className="h-7 w-7 px-0 data-[state=active]:text-brand data-[state=active]:ring-1 data-[state=active]:ring-brand/35"
                     >
                       <ModeIcon className="h-4 w-4 shrink-0" strokeWidth={1.75} />
                     </TabsTrigger>
                   </TooltipTrigger>
-                  <TooltipContent side="bottom">{label}</TooltipContent>
+                  <TooltipContent side="bottom">{t(label)}</TooltipContent>
                 </Tooltip>
               ))}
             </TabsList>
@@ -2129,7 +2172,7 @@ function Studio() {
               <Button
                 size="icon"
                 variant="ghost"
-                aria-label="文内搜索"
+                aria-label={t("文内搜索")}
                 aria-pressed={searchOpen}
                 className={cn(
                   "h-8 w-8 shrink-0 rounded-md text-muted-foreground hover:bg-accent/70 hover:text-foreground [&_svg]:size-4",
@@ -2143,40 +2186,67 @@ function Studio() {
                 <Search className="h-4 w-4" strokeWidth={1.75} />
               </Button>
             </TooltipTrigger>
-            <TooltipContent side="bottom">文内搜索</TooltipContent>
+            <TooltipContent side="bottom">{t("文内搜索")}</TooltipContent>
           </Tooltip>
 
-          {/* Zone 4: Export Action */}
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                variant="outline"
-                size="icon"
-                aria-label="导出论文"
-                className="ml-auto h-8 w-8 shrink-0 rounded-md text-muted-foreground hover:text-foreground [&_svg]:size-4"
-                disabled={!doc || unavailable}
-                onClick={showExportDialog}
-              >
-                <Download className="h-4 w-4" strokeWidth={1.75} />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent side="bottom">导出论文</TooltipContent>
-          </Tooltip>
+          {/* Zone 4: Language & Export Actions */}
+          <div className="ml-auto flex shrink-0 items-center gap-1">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-label={lang === "zh" ? "Switch to English" : "切换为中文"}
+                  className="h-8 shrink-0 rounded-md px-1.5 text-[11px] font-medium text-muted-foreground hover:bg-accent/70 hover:text-foreground"
+                  onClick={toggleLang}
+                >
+                  {lang === "zh" ? "EN" : "中"}
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">{lang === "zh" ? "Switch to English" : "切换为中文"}</TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="outline"
+                  size="icon"
+                  aria-label={t("导出论文")}
+                  className="h-8 w-8 shrink-0 rounded-md text-muted-foreground hover:text-foreground [&_svg]:size-4"
+                  disabled={!doc || unavailable}
+                  onClick={showExportDialog}
+                >
+                  <Download className="h-4 w-4" strokeWidth={1.75} />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">{t("导出论文")}</TooltipContent>
+            </Tooltip>
+          </div>
         </div>
       </header>
 
       <div ref={bodyFrame} className="flex min-h-0 flex-1 flex-col min-[850px]:flex-row">
         <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-          {hasNotice && (
+          {showNoticePill && (
             <div className="pointer-events-none absolute inset-x-4 top-4 z-20 flex justify-center">
-              <div className="pointer-events-auto">
+              <div
+                className={cn(
+                  "pointer-events-auto transition-all duration-300",
+                  noticePhase === "fading" ? "-translate-y-1 opacity-0" : "translate-y-0 opacity-100"
+                )}
+                onMouseEnter={() => {
+                  setNoticeHover(true);
+                  if (noticePhase === "fading") setNoticePhase("visible");
+                }}
+                onMouseLeave={() => setNoticeHover(false)}
+              >
                 <Popover open={bubbleOpen} onOpenChange={setBubbleOpen}>
                   <PopoverTrigger asChild>
                     <button
                       type="button"
-                      aria-label={isErrorNotice ? "查看报错详情" : isWarningNotice ? "查看编译提示" : "查看通知详情"}
+                      aria-label={isErrorNotice ? t("报错提示") : isWarningNotice ? t("编译提示") : t("状态提示")}
                       className={cn(
                         "inline-flex max-w-64 cursor-pointer items-center gap-1.5 rounded-full border bg-popover/96 px-3 py-1 text-xs font-medium shadow-lg ring-1 ring-black/15 backdrop-blur-md transition-colors hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring dark:ring-white/10",
+                        noticePhase === "fading" && "pointer-events-none",
                         isErrorNotice
                           ? "border-destructive/75 text-destructive"
                           : isWarningNotice
@@ -2193,9 +2263,9 @@ function Studio() {
                   <PopoverContent side="bottom" align="center" collisionPadding={10} className="w-72 space-y-2.5 p-3 text-xs">
                     <div className="flex items-center justify-between gap-2">
                       <span className={cn("font-semibold", isErrorNotice ? "text-destructive" : isWarningNotice ? "text-warning" : agentNote ? "text-primary" : "text-foreground")}>
-                        {isErrorNotice ? "操作 / 定位报错" : isWarningNotice ? "编译提示" : agentNote ? "Agent 定位说明" : "状态提示"}
+                        {isErrorNotice ? t("操作 / 定位报错") : isWarningNotice ? t("编译提示") : agentNote ? t("Agent 定位说明") : t("状态提示")}
                       </span>
-                      <Button size="icon" variant="ghost" className="size-6" aria-label="清除通知" onClick={() => {
+                      <Button size="icon" variant="ghost" className="size-6" aria-label={t("清除通知")} onClick={() => {
                         setFeedback(undefined);
                         setAgentNote("");
                         setBubbleOpen(false);
@@ -2203,13 +2273,13 @@ function Studio() {
                     </div>
                     {feedback && <p className={cn("leading-relaxed break-words", feedback.error ? "text-destructive" : feedback.warning ? "text-warning" : "text-muted-foreground")}>{feedback.text}</p>}
                     {agentNote && <p className="leading-relaxed break-words text-muted-foreground">{agentNote}</p>}
-                    {loadingSelection && <p className="text-muted-foreground">正在定位对应 LaTeX 源码…</p>}
+                    {loadingSelection && <p className="text-muted-foreground">{t("正在定位对应 LaTeX 源码…")}</p>}
                     {(isErrorNotice || isWarningNotice) && (diagnostics?.error_count ?? 0) > 0 && (
                       <div className="flex justify-end pt-0.5">
                         <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => {
                           setBubbleOpen(false);
                           openDrawer("diagnostics");
-                        }}>查看编译诊断</Button>
+                        }}>{t("查看编译诊断")}</Button>
                       </div>
                     )}
                   </PopoverContent>
@@ -2224,11 +2294,11 @@ function Studio() {
             if (event.key === "Escape") setSearchOpen(false);
             if (event.key === "Enter" && event.shiftKey) { event.preventDefault(); stepMatch(-1); }
           }}>
-            <Input ref={searchField} className="h-7 w-44 text-xs sm:w-52" aria-label="搜索 PDF 文本" placeholder="搜索 PDF 文本…" value={query} onChange={event => setQuery(event.target.value)} />
-            <span className="px-1 text-xs tabular-nums text-muted-foreground" aria-live="polite">{matches.length ? `${selectedMatch + 1}/${matches.length}` : query.trim() ? "无匹配" : ""}</span>
-            {icon("上一处匹配", <ChevronLeft />, () => stepMatch(-1), !matches.length, undefined, true)}
-            {icon("下一处匹配", <ChevronRight />, () => stepMatch(1), !matches.length, undefined, true)}
-            {icon("关闭查找", <X />, () => setSearchOpen(false), false, undefined, true)}
+            <Input ref={searchField} className="h-7 w-44 text-xs sm:w-52" aria-label={t("搜索 PDF 文本…")} placeholder={t("搜索 PDF 文本…")} value={query} onChange={event => setQuery(event.target.value)} />
+            <span className="px-1 text-xs tabular-nums text-muted-foreground" aria-live="polite">{matches.length ? `${selectedMatch + 1}/${matches.length}` : query.trim() ? t("无匹配") : ""}</span>
+            {icon(t("上一处匹配"), <ChevronLeft />, () => stepMatch(-1), !matches.length, undefined, true)}
+            {icon(t("下一处匹配"), <ChevronRight />, () => stepMatch(1), !matches.length, undefined, true)}
+            {icon(t("关闭查找"), <X />, () => setSearchOpen(false), false, undefined, true)}
           </form>}
           <main ref={viewport} onScroll={onScroll} aria-label="PDF 预览" className="min-h-0 min-w-0 flex-1 overflow-auto bg-background">
             {!doc?.build_id || !Array.isArray(doc.page_sizes_bp) ? <div className="grid min-h-full place-items-center px-5 py-6">
@@ -2238,62 +2308,64 @@ function Studio() {
                     <BookOpen aria-hidden className="size-5 text-foreground" strokeWidth={1.5} />
                   </div>
                   <span className="font-display text-lg font-semibold tracking-tight text-foreground">
-                    {building ? "正在编译项目 PDF…" : doc ? projectLabel(doc.tex_path) : "Agentic LaTeX Studio"}
+                    {building ? t("正在编译项目 PDF…") : doc ? projectLabel(doc.tex_path) : "Agentic LaTeX Studio"}
                   </span>
                 </CardHeader>
                 <CardContent className="space-y-3 text-sm text-muted-foreground">
-                  {!ready ? <p className="text-center">{feedback?.error ? "无法连接宿主" : "正在连接 Agentic LaTeX Studio…"}</p>
-                    : building || doc?.build_id ? <p className="text-center">正在生成 PDF 预览，请稍候。</p>
+                  {!ready ? <p className="text-center">{feedback?.error ? t("无法连接宿主") : t("正在连接 Agentic LaTeX Studio…")}</p>
+                    : building || doc?.build_id ? <p className="text-center">{t("正在生成 PDF 预览，请稍候。")}</p>
                     : doc ? <>
                       <p className="break-all text-center text-xs" title={doc.tex_path}>
-                        已绑定项目：{workspaceDir ? `${filename(workspaceDir)} · ` : ""}{filename(doc.tex_path)}
+                        {t("已绑定项目：", "Bound project: ")}{workspaceDir ? `${filename(workspaceDir)} · ` : ""}{filename(doc.tex_path)}
                       </p>
                       {diagnostics?.first_error?.message ? (
                         <Alert variant="error">{diagnostics.first_error.message}</Alert>
                       ) : (feedback?.error || feedback?.warning) ? (
                         <Alert variant={feedback.error ? "error" : "warning"}>{feedback.text}</Alert>
                       ) : (
-                        <p className="text-center">项目已绑定，尚未生成 PDF 预览，可立即编译查看。</p>
+                        <p className="text-center">{t("项目已绑定，尚未生成 PDF 预览，可立即编译查看。")}</p>
                       )}
                       <div className="flex flex-wrap justify-center gap-2">
-                        <Button disabled={unavailable || building} onClick={() => compileCurrent(false)}>立即编译</Button>
+                        <Button disabled={unavailable || building} onClick={() => compileCurrent(false)}>{t("立即编译")}</Button>
                         {(diagnostics?.error_count ?? 0) > 0 && (
-                          <Button variant="outline" onClick={() => openDrawer("diagnostics")}>查看诊断</Button>
+                          <Button variant="outline" onClick={() => openDrawer("diagnostics")}>{t("查看诊断")}</Button>
                         )}
-                        <Button variant="outline" disabled={unavailable} onClick={showOpenProject}>打开项目</Button>
+                        <Button variant="outline" disabled={unavailable} onClick={showOpenProject}>{t("打开项目")}</Button>
                       </div>
                     </> : workspaceDir && files.length > 0 ? <>
-                      <p>{state?.has_project_file ? "选择要打开的主文档" :
-                        `选择「${filename(workspaceDir)}」的主文档（将创建 .latex-studio.json 供后续会话自动挂载）：`}</p>
+                      <p>{state?.has_project_file ? t("选择要打开的主文档") :
+                        (lang === "en"
+                          ? `Select the main .tex for "${filename(workspaceDir)}" (creates .latex-studio.json for future sessions):`
+                          : `选择「${filename(workspaceDir)}」的主文档（将创建 .latex-studio.json 供后续会话自动挂载）：`)}</p>
                       <div className="max-h-56 space-y-1 overflow-auto rounded-md border border-border bg-background p-1.5">
                         {files.map(file => (
                           <Button key={file} variant="ghost" size="sm" disabled={unavailable || building}
                             className="h-auto w-full justify-between py-2 text-left font-normal"
                             onClick={() => openProject(workspaceDir, file)}>
                             <span className="truncate font-medium text-foreground" title={file}>{filename(file)}</span>
-                            <span className="ml-2 shrink-0 text-xs text-muted-foreground">打开</span>
+                            <span className="ml-2 shrink-0 text-xs text-muted-foreground">{t("打开")}</span>
                           </Button>
                         ))}
                       </div>
                       <div className="flex flex-wrap justify-center gap-2">
-                        <Button variant="outline" disabled={unavailable} onClick={showOpenProject}>打开其他项目…</Button>
-                        <Button variant="outline" disabled={unavailable} onClick={() => showCreateProject()}>新建项目…</Button>
+                        <Button variant="outline" disabled={unavailable} onClick={showOpenProject}>{t("打开其他项目…")}</Button>
+                        <Button variant="outline" disabled={unavailable} onClick={() => showCreateProject()}>{t("新建项目…")}</Button>
                       </div>
                     </> : <>
                     {workspaceDir && !state?.has_project_file ? <div className="space-y-2 rounded-md border border-border bg-muted/50 p-3">
-                      <p>当前会话目录（{filename(workspaceDir)}）未关联 Agentic LaTeX Studio 项目</p>
-                      <Button size="sm" variant="outline" disabled={unavailable} onClick={() => showCreateProject(true)}>在此目录初始化新论文</Button>
+                      <p>{lang === "en" ? `Current workspace (${filename(workspaceDir)}) is not bound to an Agentic LaTeX Studio project` : `当前会话目录（${filename(workspaceDir)}）未关联 Agentic LaTeX Studio 项目`}</p>
+                      <Button size="sm" variant="outline" disabled={unavailable} onClick={() => showCreateProject(true)}>{t("在此目录初始化新论文")}</Button>
                     </div> : !workspaceDir && (
-                      <p className="text-center text-xs">尚未绑定当前会话的项目目录，可一键选择 Antigravity 已有项目或指定路径。</p>
+                      <p className="text-center text-xs">{t("尚未绑定当前会话的项目目录，可一键选择 Antigravity 已有项目或指定路径。")}</p>
                     )}
                     <div className="grid grid-cols-1 gap-2 min-[380px]:grid-cols-2">
-                      <Button disabled={unavailable} onClick={showOpenProject}><FolderOpen className="size-4" />{workspaceDir ? "打开项目" : "选择已有项目…"}</Button>
-                      <Button variant="outline" disabled={unavailable} onClick={() => showCreateProject()}><FolderPlus className="size-4" />新建项目</Button>
+                      <Button disabled={unavailable} onClick={showOpenProject}><FolderOpen className="size-4" />{workspaceDir ? t("打开项目") : t("选择已有项目…")}</Button>
+                      <Button variant="outline" disabled={unavailable} onClick={() => showCreateProject()}><FolderPlus className="size-4" />{t("新建项目")}</Button>
                     </div>
                     {!workspaceDir && boundHubProjects.length > 0 && (
                       <div className="space-y-1.5 border-t border-border pt-3">
-                        <p className="text-xs font-medium text-foreground">已绑定的项目（一键进入）</p>
-                        <div role="list" aria-label="已绑定的项目" className="max-h-52 divide-y divide-border/60 overflow-y-auto rounded-md border border-border bg-background/60">
+                        <p className="text-xs font-medium text-foreground">{t("已绑定的项目（一键进入）")}</p>
+                        <div role="list" aria-label={t("已绑定的项目（一键进入）")} className="max-h-52 divide-y divide-border/60 overflow-y-auto rounded-md border border-border bg-background/60">
                           {boundHubProjects.map(project => (
                             <div
                               key={project.project_dir}
@@ -2318,7 +2390,7 @@ function Studio() {
                                     {project.project_name}
                                   </span>
                                   <Badge variant="accent" className="max-w-36 shrink-0">
-                                    <span className="truncate" title={project.main_rel || "已绑定"}>{project.main_rel || "已绑定"}</span>
+                                    <span className="truncate" title={project.main_rel || t("已绑定")}>{project.main_rel || t("已绑定")}</span>
                                   </Badge>
                                   {project.target_journal && (
                                     <Badge variant="default" className="max-w-24 shrink-0">
@@ -2337,7 +2409,7 @@ function Studio() {
                                 disabled={unavailable}
                                 onClick={() => openProject(project.project_dir)}
                               >
-                                进入
+                                {t("进入")}
                               </Button>
                             </div>
                           ))}
@@ -2345,7 +2417,7 @@ function Studio() {
                       </div>
                     )}
                     {!!matchingProjects.length && <div className="space-y-2 border-t border-border pt-3">
-                      <p className="text-xs font-medium">当前工作区已关联项目</p>
+                      <p className="text-xs font-medium">{t("当前工作区已关联项目")}</p>
                       <div className="max-h-56 divide-y divide-border overflow-auto">
                         {matchingProjects.map(project => (
                           <div key={project.project_dir} className="flex items-center justify-between gap-3 py-2">
@@ -2357,7 +2429,7 @@ function Studio() {
                               <p className="truncate text-xs" title={project.project_dir}>{project.project_dir}</p>
                             </div>
                             <Button variant="outline" size="sm" disabled={unavailable}
-                              onClick={() => openProject(project.project_dir, project.main_tex)}>挂载</Button>
+                              onClick={() => openProject(project.project_dir, project.main_tex)}>{t("挂载")}</Button>
                           </div>
                         ))}
                       </div>
@@ -2365,7 +2437,7 @@ function Studio() {
                     {!workspaceDir && capabilities.message && <div className="text-center">
                       <Button size="sm" variant="ghost" disabled={unavailable}
                         onClick={() => send("请调用 open_latex_studio 并传入当前会话的 workspace_dir（不要跨项目传其他目录的 tex_path）：若该目录下已有 .latex-studio.json 则自动挂载，否则保持未关联状态。")}>
-                        检测当前对话所在工作区
+                        {t("检测当前对话所在工作区")}
                       </Button>
                     </div>}
                   </>}
@@ -2433,6 +2505,7 @@ function Studio() {
                   setRemarkDraft(remark.text);
                 }}
                 onContextMenu={openContextMenu}
+                lang={lang}
                 pulse={pulse?.page === target && pulse.build === doc.build_id ? pulse : undefined} onSelect={selectPdf}>
                 {currentAnchor && (() => {
                   const { anchor, status, error, selection } = currentAnchor;
@@ -2499,13 +2572,13 @@ function Studio() {
                           status === "resolving" ? (
                             <div className="flex items-center gap-1.5 px-1.5 py-1 text-xs text-muted-foreground">
                               <RefreshCw className="size-3.5 animate-spin text-primary" />
-                              <span>正在定位…</span>
+                              <span>{t("正在定位…")}</span>
                             </div>
                           ) : status === "error" || (status === "ready" && !canEdit) ? (
                             <p className="px-1 py-0.5 text-xs leading-relaxed text-muted-foreground" title={error}>
                               {status === "error"
-                                ? "未定位到对应源码"
-                                : (anchor?.direct_edit_reason || "此处由模板自动生成，无法直接替换")}
+                                ? t("未定位到对应源码")
+                                : (anchor?.direct_edit_reason || t("此处由模板自动生成，无法直接替换"))}
                             </p>
                           ) : isMathEdit && anchor ? (
                             <VisualMathEditor
@@ -2541,27 +2614,29 @@ function Studio() {
                             />
                           ) : null
                         ) : <>
-                        {anchor?.crop_data_uri && <img src={anchor.crop_data_uri} alt="PDF 选区预览" className="max-h-24 max-w-full rounded border border-border object-contain" />}
-                        {status === "resolving" && <p className="text-xs text-muted-foreground">正在匹配对应 TeX 源码…</p>}
+                        {anchor?.crop_data_uri && <img src={anchor.crop_data_uri} alt="PDF preview" className="max-h-24 max-w-full rounded border border-border object-contain" />}
+                        {status === "resolving" && <p className="text-xs text-muted-foreground">{t("正在匹配对应 TeX 源码…")}</p>}
                         {status === "error" && <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-                          <span title={error}>未匹配到精确源码句（仍可直接按选文改稿）</span>
+                          <span title={error}>{t("未匹配到精确源码句（仍可直接按选文改稿）")}</span>
                           <Button size="sm" variant="ghost" className="h-6 px-2 text-xs" onClick={() => {
                             if (!doc?.build_id) return;
                             const reqId = ++lookupSeq.current;
                             setGrounded(prev => prev ? { ...prev, id: reqId, status: "resolving", error: undefined } : prev);
                             void lookupAnchor(reqId, doc.build_id, currentAnchor.document, target, selection, false);
-                          }}>重试</Button>
+                          }}>{t("重试")}</Button>
                         </div>}
                         {anchor?.tex_snippet ? <details className="text-xs" open={selection.box || undefined}>
                           <summary className="cursor-pointer rounded text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring">
-                            查看对应 TeX 源码（{filename(anchor.file)}）{state?.stale_source ? " · 源码已改动" : ""}
+                            {lang === "en"
+                              ? `View TeX source (${filename(anchor.file)})${state?.stale_source ? " · modified" : ""}`
+                              : `查看对应 TeX 源码（${filename(anchor.file)}）${state?.stale_source ? " · 源码已改动" : ""}`}
                           </summary>
                           <pre className="mt-1.5 max-h-32 overflow-auto rounded bg-muted p-2 text-foreground whitespace-pre-wrap">{anchor.tex_snippet}</pre>
                         </details> : (selection.text && <p className="line-clamp-2 rounded bg-muted px-2 py-1.5 text-xs text-muted-foreground">{selection.text}</p>)}
                         <div className="relative">
                           <Textarea
                             id="annotation"
-                            aria-label="修改要求"
+                            aria-label={t("修改要求", "Revision instruction")}
                             value={comment}
                             onChange={event => setComment(event.target.value)}
                             onCompositionStart={() => setComposing(true)}
@@ -2575,7 +2650,7 @@ function Studio() {
                                 })();
                               }
                             }}
-                            placeholder="直接输入修改意见，或点击下方快捷词…"
+                            placeholder={t("直接输入修改意见，或点击下方快捷词…")}
                             className={!comment && !composing ? "min-h-24 pb-11" : "min-h-22"}
                           />
                           {!comment && !composing && (
@@ -2591,12 +2666,12 @@ function Studio() {
                                       prepareSuperpower("citation_claim", {}, currentAnchor);
                                       return;
                                     }
-                                    setComment(preset);
+                                    setComment(t(preset));
                                     document.getElementById("annotation")?.focus();
                                   }}
                                   className="cursor-pointer rounded bg-muted/75 px-1.5 py-0.5 text-[11px] text-muted-foreground/85 transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
                                 >
-                                  {preset}
+                                  {t(preset)}
                                 </button>
                               ))}
                             </div>
@@ -2607,7 +2682,7 @@ function Studio() {
                           {capabilities.message && <Button variant="brand" size="sm" disabled={working || !comment.trim()} onClick={() => void (async () => {
                             const { markdown } = await resolveCurrentPayload(currentAnchor, comment.trim());
                             send(`请根据以下批注修改 LaTeX 源码。\n\n${markdown}`);
-                          })()}>直发 Agent</Button>}
+                          })()}>{t("直发 Agent")}</Button>}
                           <Button size="sm" variant={capabilities.message ? "outline" : "default"} disabled={working || !comment.trim()}
                             onClick={() => void (async () => {
                               const { anchor: resolved } = await resolveCurrentPayload(currentAnchor, comment.trim());
@@ -2620,11 +2695,11 @@ function Studio() {
                                   rects_bp: [selection.rect], selected_text: selection.text, comment: comment.trim(), status: "open",
                                 });
                               }
-                            })()}>加入批注</Button>
+                            })()}>{t("加入批注")}</Button>
                           {capabilities.context && <Button size="sm" variant="ghost" className="ml-auto text-xs text-muted-foreground hover:text-foreground" disabled={working} onClick={() => void (async () => {
                             const { markdown } = await resolveCurrentPayload(currentAnchor, comment.trim());
                             send(markdown, true);
-                          })()}>引用到聊天框</Button>}
+                          })()}>{t("引用到聊天框")}</Button>}
                         </div>
                         </>}
                       </PopoverContent>
@@ -2637,21 +2712,21 @@ function Studio() {
                     <Popover open onOpenChange={open => { if (!open && !operation.current) setActiveRemark(undefined); }}>
                       <PopoverAnchor data-pdf-control="" className="pointer-events-none absolute"
                         style={{ left: `${x0 / size[0] * 100}%`, top: `${y0 / size[1] * 100}%`, width: `${Math.max(8, x1 - x0) / size[0] * 100}%`, height: `${Math.max(8, y1 - y0) / size[1] * 100}%` }} />
-                      <PopoverContent align="start" collisionPadding={10} aria-label="编辑备注" className="w-80 space-y-2.5 p-3 text-xs">
+                      <PopoverContent align="start" collisionPadding={10} aria-label={t("文内备注")} className="w-80 space-y-2.5 p-3 text-xs">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="font-medium text-violet-700 dark:text-violet-300">文内备注</span>
-                          <Button size="icon" variant="ghost" className="size-6" aria-label="关闭" onClick={() => setActiveRemark(undefined)}><X className="size-3.5" /></Button>
+                          <span className="font-medium text-violet-700 dark:text-violet-300">{t("文内备注")}</span>
+                          <Button size="icon" variant="ghost" className="size-6" aria-label={t("关闭查找", "Close")} onClick={() => setActiveRemark(undefined)}><X className="size-3.5" /></Button>
                         </div>
                         <Textarea
                           value={remarkDraft}
                           onChange={e => setRemarkDraft(e.target.value)}
-                          placeholder="输入备注内容…"
+                          placeholder={t("输入备注内容…")}
                           className="min-h-20 text-xs"
                           disabled={working}
                         />
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <Button variant="brand" size="sm" disabled={working || !remarkDraft.trim()} onClick={saveRemarkEdit}>保存</Button>
-                          <Button variant="danger" size="sm" disabled={working} onClick={deleteActiveRemark}>删除</Button>
+                          <Button variant="brand" size="sm" disabled={working || !remarkDraft.trim()} onClick={saveRemarkEdit}>{t("保存")}</Button>
+                          <Button variant="danger" size="sm" disabled={working} onClick={deleteActiveRemark}>{t("删除")}</Button>
                           {capabilities.message && (
                             <Button
                               variant="outline"
@@ -2665,7 +2740,7 @@ function Studio() {
                                 send(`请落实以下文内备注要求，修改对应段落并在完成后移除该备注注释：\n- 文件：\`${r.file}\` 第 ${r.line} 行\n- 备注内容：${content}`);
                               }}
                             >
-                              交由 Agent 落实
+                              {t("交由 Agent 落实")}
                             </Button>
                           )}
                         </div>
@@ -2677,14 +2752,14 @@ function Studio() {
                   <Popover open onOpenChange={open => { if (!open && !operation.current) setInsertPopup(undefined); }}>
                     <PopoverAnchor data-pdf-control="" className="pointer-events-none absolute"
                       style={{ left: `${pageInsert.x_bp / size[0] * 100}%`, top: `${pageInsert.y_bp / size[1] * 100}%`, width: 2, height: 2 }} />
-                    <PopoverContent align="start" collisionPadding={10} aria-label="插入内容" className="w-[min(25rem,calc(100vw-1.5rem))] max-h-[var(--radix-popover-content-available-height)] overflow-auto space-y-2.5 p-3 text-xs">
+                    <PopoverContent align="start" collisionPadding={10} aria-label={t("确认插入")} className="w-[min(25rem,calc(100vw-1.5rem))] max-h-[var(--radix-popover-content-available-height)] overflow-auto space-y-2.5 p-3 text-xs">
                       <div className="flex items-center justify-between gap-2">
                         <span className="truncate font-medium text-foreground">
-                          {pageInsert.kind === "cite" ? "插入引文"
-                            : pageInsert.kind === "ref" ? "插入交叉引用"
-                              : pageInsert.kind === "formula" ? "插入公式"
-                                : pageInsert.kind === "figure" ? "插入独立图像"
-                                  : "添加文内备注"}
+                          {pageInsert.kind === "cite" ? t("插入引文")
+                            : pageInsert.kind === "ref" ? t("插入交叉引用")
+                              : pageInsert.kind === "formula" ? t("插入公式")
+                                : pageInsert.kind === "figure" ? t("插入独立图像")
+                                  : t("添加文内备注")}
                         </span>
                         {pageInsert.kind === "formula" && (
                           <div className="inline-flex h-7 items-center gap-0.5 rounded-md border border-border bg-muted p-0.5 text-[11px]">
@@ -2696,7 +2771,7 @@ function Studio() {
                                 !formulaDisplay ? "bg-card text-brand shadow-xs ring-1 ring-brand/30" : "text-muted-foreground hover:text-foreground"
                               )}
                             >
-                              行内
+                              {t("行内")}
                             </button>
                             <button
                               type="button"
@@ -2706,7 +2781,7 @@ function Studio() {
                                 formulaDisplay ? "bg-card text-brand shadow-xs ring-1 ring-brand/30" : "text-muted-foreground hover:text-foreground"
                               )}
                             >
-                              独立
+                              {t("独立")}
                             </button>
                           </div>
                         )}
@@ -2730,8 +2805,8 @@ function Studio() {
                         <div className="space-y-2">
                           {formulaDisplay && (
                             <div className="flex items-center gap-2">
-                              <Label htmlFor="insert-eq-label" className="shrink-0 text-[11px] text-muted-foreground">标签 (\label)</Label>
-                              <Input id="insert-eq-label" className="h-7 min-w-0 flex-1 font-mono text-xs" placeholder="可选，如 eq:energy"
+                              <Label htmlFor="insert-eq-label" className="shrink-0 text-[11px] text-muted-foreground">{t("标签 (\\label)", "Label (\\label)")}</Label>
+                              <Input id="insert-eq-label" className="h-7 min-w-0 flex-1 font-mono text-xs" placeholder={t("可选，如 eq:energy")}
                                 value={insertEqLabel} onChange={e => setInsertEqLabel(e.target.value)} disabled={working} />
                             </div>
                           )}
@@ -2760,7 +2835,7 @@ function Studio() {
                         }}>
                           <div className="flex items-center gap-1.5">
                             <select
-                              aria-label="选择图像文件"
+                              aria-label={t("选择图像文件", "Choose figure file")}
                               value={insertFigPath}
                               disabled={working || importingFig}
                               onChange={e => {
@@ -2773,15 +2848,15 @@ function Studio() {
                               }}
                               className="h-8 min-w-0 flex-1 rounded-md border border-input bg-card px-2 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-ring"
                             >
-                              {!(pageInsert.anchor.available_figures?.length) && <option value="">暂无项目图像，请从电脑导入</option>}
+                              {!(pageInsert.anchor.available_figures?.length) && <option value="">{t("暂无项目图像，请从电脑导入")}</option>}
                               {(pageInsert.anchor.available_figures ?? []).map(fig => <option key={fig} value={fig}>{fig}</option>)}
                             </select>
                             <Button type="button" variant="outline" size="sm" className="h-8 shrink-0" disabled={working || importingFig} onClick={() => void importFigureFromDisk()}>
-                              {importingFig ? "导入中…" : "从电脑导入…"}
+                              {importingFig ? t("导入中…") : t("从电脑导入…")}
                             </Button>
                           </div>
                           <div className="flex items-center gap-1.5">
-                            <span className="shrink-0 text-[11px] text-muted-foreground">宽度</span>
+                            <span className="shrink-0 text-[11px] text-muted-foreground">{t("宽度")}</span>
                             {(["0.5\\textwidth", "0.8\\textwidth", "\\textwidth"] as const).map(w => (
                               <button
                                 key={w}
@@ -2798,10 +2873,10 @@ function Studio() {
                               </button>
                             ))}
                           </div>
-                          <Input aria-label="图注" className="h-8 text-xs" placeholder="图注（可选）" value={insertFigCaption} onChange={e => setInsertFigCaption(e.target.value)} disabled={working} />
-                          <Input aria-label="图像标签" className="h-8 font-mono text-xs" placeholder="标签 (fig:...)" value={insertFigLabel} onChange={e => setInsertFigLabel(e.target.value)} disabled={working} />
+                          <Input aria-label={t("图注（可选）")} className="h-8 text-xs" placeholder={t("图注（可选）")} value={insertFigCaption} onChange={e => setInsertFigCaption(e.target.value)} disabled={working} />
+                          <Input aria-label={t("标签 (fig:...)")} className="h-8 font-mono text-xs" placeholder={t("标签 (fig:...)")} value={insertFigLabel} onChange={e => setInsertFigLabel(e.target.value)} disabled={working} />
                           <div className="flex justify-end">
-                            <Button type="submit" variant="brand" size="sm" disabled={working || !insertFigPath}>确认插入</Button>
+                            <Button type="submit" variant="brand" size="sm" disabled={working || !insertFigPath}>{t("确认插入")}</Button>
                           </div>
                         </form>
                       )}
@@ -2811,15 +2886,15 @@ function Studio() {
                           if (insertRemarkText.trim()) submitInsert("remark", { text: insertRemarkText.trim() }, true);
                         }}>
                           <Textarea
-                            aria-label="备注内容"
+                            aria-label={t("备注")}
                             value={insertRemarkText}
                             onChange={e => setInsertRemarkText(e.target.value)}
-                            placeholder="输入备注内容（将立即在正文中以紫色高亮显示）…"
+                            placeholder={t("输入备注内容（将立即在正文中以紫色高亮显示）…")}
                             className="min-h-20 text-xs"
                             disabled={working}
                           />
                           <div className="flex justify-end">
-                            <Button type="submit" variant="brand" size="sm" disabled={working || !insertRemarkText.trim()}>添加备注</Button>
+                            <Button type="submit" variant="brand" size="sm" disabled={working || !insertRemarkText.trim()}>{t("添加备注")}</Button>
                           </div>
                         </form>
                       )}
@@ -2862,21 +2937,21 @@ function Studio() {
                             disabled={working}
                             className="h-6 cursor-pointer rounded px-2 text-xs font-medium whitespace-nowrap text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-45"
                           >
-                            替换图片
+                            {t("替换图片")}
                           </button>
                         </PopoverTrigger>
                         <PopoverContent side="bottom" align="center" collisionPadding={10} className="w-64 space-y-2 p-2.5 text-xs">
                           <div className="flex items-center justify-between gap-2">
-                            <span className="font-medium text-foreground">替换图像</span>
+                            <span className="font-medium text-foreground">{t("替换图像")}</span>
                             <Button type="button" size="sm" variant="outline" className="h-6 px-2 text-[11px]" disabled={working || importingFig}
                               onClick={() => void importAndReplaceFigure(pageSelectedFig)}>
-                              {importingFig ? "导入中…" : "从电脑导入…"}
+                              {importingFig ? t("导入中…") : t("从电脑导入…")}
                             </Button>
                           </div>
                           {loadingReplaceFigs ? (
-                            <p className="py-2 text-center text-[11px] text-muted-foreground">正在读取项目图像…</p>
+                            <p className="py-2 text-center text-[11px] text-muted-foreground">{t("正在读取项目图像…")}</p>
                           ) : replaceFigures.length === 0 ? (
-                            <p className="py-2 text-center text-[11px] text-muted-foreground">项目内暂无可选图像，请从电脑导入。</p>
+                            <p className="py-2 text-center text-[11px] text-muted-foreground">{t("项目内暂无可选图像，请从电脑导入。")}</p>
                           ) : (
                             <div className="max-h-44 space-y-0.5 overflow-y-auto">
                               {replaceFigures.map(figPath => {
@@ -2965,9 +3040,9 @@ function Studio() {
                     </Tooltip>
                     <PopoverContent side="top" align="start" collisionPadding={10} className="w-[min(21rem,calc(100vw-1.5rem))] space-y-3 p-3 text-xs">
                       <div className="flex items-center justify-between">
-                        {superpowerTip("checkup_all", <h2 className="w-fit cursor-default font-medium">深度体检</h2>)}
+                        {superpowerTip("checkup_all", <h2 className="w-fit cursor-default font-medium">{t("深度体检")}</h2>)}
                         {superpowerTip("checkup_all", (
-                          <Button variant="brand" size="sm" disabled={superpowersDisabled} onClick={() => prepareSuperpower("checkup_all")}>一键全检</Button>
+                          <Button variant="brand" size="sm" disabled={superpowersDisabled} onClick={() => prepareSuperpower("checkup_all")}>{t("一键全检")}</Button>
                         ))}
                       </div>
                       <div className="grid grid-cols-2 gap-1.5">
@@ -2981,38 +3056,38 @@ function Studio() {
                                 disabled={superpowersDisabled}
                                 onClick={() => prepareSuperpower(mode)}
                               >
-                                {label}
+                                {t(label)}
                               </Button>
                             </TooltipTrigger>
                             <TooltipContent side="top" className="max-w-60 text-xs leading-relaxed">
-                              {superpowerInfos[mode].desc}
+                              {lang === "en" ? (SUPERPOWER_DESC_EN[mode] ?? superpowerInfos[mode].desc) : superpowerInfos[mode].desc}
                             </TooltipContent>
                           </Tooltip>
                         ))}
                       </div>
                       <Separator />
                       <div className="space-y-2">
-                        {superpowerTip("gatekeeper", <h2 className="w-fit cursor-default font-medium">投稿门禁</h2>)}
+                        {superpowerTip("gatekeeper", <h2 className="w-fit cursor-default font-medium">{t("投稿门禁")}</h2>)}
                         <div className="flex items-center gap-2">
-                          <Label htmlFor="target-journal" className="shrink-0 text-xs">目标期刊</Label>
-                          <Input id="target-journal" className="h-8 min-w-0 flex-1 text-xs" placeholder="如 JFM Rapids、PRL、Nature（可留空）"
+                          <Label htmlFor="target-journal" className="shrink-0 text-xs">{t("目标期刊")}</Label>
+                          <Input id="target-journal" className="h-8 min-w-0 flex-1 text-xs" placeholder={t("如 JFM Rapids、PRL、Nature（可留空）")}
                             value={targetJournal} maxLength={200} onChange={event => setTargetJournal(event.target.value)} disabled={superpowersDisabled} />
                         </div>
                         {superpowerTip("gatekeeper", (
                           <Button size="sm" variant="brand" className="w-full" disabled={superpowersDisabled}
-                            onClick={() => prepareSuperpower("gatekeeper", { target_journal: targetJournal })}>运行投稿前门禁核查</Button>
+                            onClick={() => prepareSuperpower("gatekeeper", { target_journal: targetJournal })}>{t("运行投稿前门禁核查")}</Button>
                         ))}
                       </div>
                       <Separator />
                       <div className="space-y-2">
-                        {superpowerTip("citation_claim", <h2 className="w-fit cursor-default font-medium">引文检索与核验</h2>)}
+                        {superpowerTip("citation_claim", <h2 className="w-fit cursor-default font-medium">{t("引文检索与核验")}</h2>)}
                         <form className="flex gap-1.5" onSubmit={event => {
                           event.preventDefault();
                           if (claim.trim()) prepareSuperpower("citation_claim", { claim_text: claim.trim() });
                         }}>
-                          <Input className="h-8 min-w-0 text-xs" aria-label="科学论断" placeholder="输入科学论断，检索支撑与反驳论文…"
+                          <Input className="h-8 min-w-0 text-xs" aria-label={t("引文检索与核验")} placeholder={t("输入科学论断，检索支撑与反驳论文…")}
                             value={claim} maxLength={6000} onChange={event => setClaim(event.target.value)} disabled={superpowersDisabled} />
-                          <Button size="sm" type="submit" disabled={superpowersDisabled || !claim.trim()}>检索</Button>
+                          <Button size="sm" type="submit" disabled={superpowersDisabled || !claim.trim()}>{t("检索")}</Button>
                         </form>
                         <div className="grid grid-cols-2 gap-1.5">
                           {superpowerTip("citation_placeholders", (
@@ -3023,7 +3098,7 @@ function Studio() {
                               disabled={superpowersDisabled}
                               onClick={() => prepareSuperpower("citation_audit", { audit_scope: "placeholders" })}
                             >
-                              核验待填处引文
+                              {t("核验待填处引文")}
                             </Button>
                           ))}
                           {superpowerTip("citation_full", (
@@ -3034,7 +3109,7 @@ function Studio() {
                               disabled={superpowersDisabled}
                               onClick={() => prepareSuperpower("citation_audit", { audit_scope: "full" })}
                             >
-                              全文引文核验
+                              {t("全文引文核验")}
                             </Button>
                           ))}
                         </div>
@@ -3044,8 +3119,8 @@ function Studio() {
                 </div>
               ) : <div className="hidden min-[640px]:block" />}
               {count > 0 ? (
-                <div role="toolbar" aria-label="PDF 导航与缩放" className="pointer-events-auto flex items-center gap-0.5 self-center rounded-full border border-border/85 bg-card/90 px-2 py-1 shadow-lg backdrop-blur-md">
-                  {icon("上一页", <ChevronLeft />, () => goTo(Math.max(1, page - 1)), page <= 1, undefined, true)}
+                <div role="toolbar" aria-label={t("PDF 导航与缩放", "PDF Navigation & Zoom")} className="pointer-events-auto flex items-center gap-0.5 self-center rounded-full border border-border/85 bg-card/90 px-2 py-1 shadow-lg backdrop-blur-md">
+                  {icon(t("上一页"), <ChevronLeft />, () => goTo(Math.max(1, page - 1)), page <= 1, undefined, true)}
                   <form className="flex items-center gap-1 px-0.5 text-xs tabular-nums text-muted-foreground" onSubmit={event => {
                     event.preventDefault();
                     const next = Number(pageInput);
@@ -3055,15 +3130,15 @@ function Studio() {
                       goTo(target);
                     } else setPageInput(String(page));
                   }}>
-                    <Input className="h-6 w-10 rounded-md px-1 text-center text-xs" aria-label="页码" inputMode="numeric" value={count ? pageInput : ""} disabled={!count} onChange={event => setPageInput(event.target.value)} onBlur={() => setPageInput(String(page))} />
+                    <Input className="h-6 w-10 rounded-md px-1 text-center text-xs" aria-label={t("页码", "Page")} inputMode="numeric" value={count ? pageInput : ""} disabled={!count} onChange={event => setPageInput(event.target.value)} onBlur={() => setPageInput(String(page))} />
                     <span>/ {count}</span>
                   </form>
-                  {icon("下一页", <ChevronRight />, () => goTo(Math.min(count, page + 1)), page >= count, undefined, true)}
+                  {icon(t("下一页"), <ChevronRight />, () => goTo(Math.min(count, page + 1)), page >= count, undefined, true)}
                   <Separator orientation="vertical" className="mx-1 h-4" />
-                  {icon("适应宽度", <Maximize />, () => changeZoom(1), !count, undefined, true)}
-                  {icon("缩小", <Minus />, () => changeZoom(zoom - 0.25), !count || zoom <= 0.5, undefined, true)}
+                  {icon(t("适应宽度"), <Maximize />, () => changeZoom(1), !count, undefined, true)}
+                  {icon(t("缩小"), <Minus />, () => changeZoom(zoom - 0.25), !count || zoom <= 0.5, undefined, true)}
                   <span className="min-w-10 text-center text-xs tabular-nums text-foreground">{Math.round(zoom * 100)}%</span>
-                  {icon("放大", <Plus />, () => changeZoom(zoom + 0.25), !count || zoom >= 4, undefined, true)}
+                  {icon(t("放大"), <Plus />, () => changeZoom(zoom + 0.25), !count || zoom >= 4, undefined, true)}
                 </div>
               ) : <div className="hidden min-[640px]:block" />}
               <div
@@ -3090,7 +3165,7 @@ function Studio() {
                         <TooltipTrigger asChild>
                           <button
                             type="button"
-                            aria-label={label}
+                            aria-label={t(label)}
                             aria-pressed={active}
                             onClick={() => {
                               setTab(key);
@@ -3119,14 +3194,14 @@ function Studio() {
                             )}
                           </button>
                         </TooltipTrigger>
-                        <TooltipContent side="left">{label}</TooltipContent>
+                        <TooltipContent side="left">{t(label)}</TooltipContent>
                       </Tooltip>
                     );
                   })}
                 </div>
                 <button
                   type="button"
-                  aria-label="文档面板（批注、诊断、大纲、版本）"
+                  aria-label={t("文档面板（批注、诊断、大纲、版本）", "Document Panels (Annotations, Diagnostics, Outline, Versions)")}
                   aria-expanded={dockOpen}
                   onClick={() => setDockOpen(v => !v)}
                   className={cn(
@@ -3158,20 +3233,20 @@ function Studio() {
             max={isSideLayout ? maxDrawerWidth : maxDrawerHeight}
             defaultValue={isSideLayout ? 336 : 260}
             onChange={isSideLayout ? setDrawerWidth : setDrawerHeight}
-            label={isSideLayout ? "调整详情栏宽度（双击重置）" : "调整详情栏高度（双击重置）"}
+            label={isSideLayout ? t("调整详情栏宽度（双击重置）", "Resize panel width (double-click to reset)") : t("调整详情栏高度（双击重置）", "Resize panel height (double-click to reset)")}
           />
           <aside
-            aria-label="文档详情"
+            aria-label={t("文档详情", "Document Details")}
             style={isSideLayout ? { width: effectiveDrawerWidth } : { height: effectiveDrawerHeight }}
             className="flex shrink-0 flex-col overflow-hidden bg-card"
           >
             <div className="flex h-9 shrink-0 items-center justify-between gap-1 border-b border-border bg-card px-2">
               <div className="flex min-w-0 items-center gap-0.5">
                 {([
-                  ["annotations", pending.length ? `批注 ${pending.length}` : "批注", false],
-                  ["diagnostics", actionableDiagCount > 0 ? `诊断 ${actionableDiagCount}` : "诊断", (diagnostics?.error_count ?? 0) > 0],
-                  ["outline", "大纲", false],
-                  ["history", "版本", false],
+                  ["annotations", pending.length ? `${t("批注")} ${pending.length}` : t("批注"), false],
+                  ["diagnostics", actionableDiagCount > 0 ? `${t("诊断")} ${actionableDiagCount}` : t("诊断"), (diagnostics?.error_count ?? 0) > 0],
+                  ["outline", t("大纲"), false],
+                  ["history", t("版本"), false],
                 ] as const).map(([key, label, hasErr]) => {
                   const active = tab === key;
                   return (
@@ -3196,7 +3271,7 @@ function Studio() {
                   );
                 })}
               </div>
-              <Button size="icon" variant="ghost" className="size-7 shrink-0 text-muted-foreground hover:text-foreground" aria-label="关闭详情栏" onClick={() => setDrawer(false)}>
+              <Button size="icon" variant="ghost" className="size-7 shrink-0 text-muted-foreground hover:text-foreground" aria-label={t("关闭详情栏")} onClick={() => setDrawer(false)}>
                 <X className="size-3.5" />
               </Button>
             </div>
@@ -3204,28 +3279,28 @@ function Studio() {
               {capabilities.message && !!pending.length && <Button size="sm" className="w-full" disabled={working} onClick={() => send(
                 "请处理以下 LaTeX 待办批注。\n\n" + pending.map((entry, i) =>
                   `### 批注 ${i + 1}\n${anchorMarkdown(entry, entry.comment ?? entry.instruction ?? "")}`).join("\n\n")
-              )}>汇总全部待办批注发给 Agent</Button>}
-              {!annotations.length && <p className="py-4 text-center text-sm text-muted-foreground">在 PDF 中选择文字或框选区域，即可添加批注。</p>}
+              )}>{t("汇总全部待办批注发给 Agent")}</Button>}
+              {!annotations.length && <p className="py-4 text-center text-sm text-muted-foreground">{t("在 PDF 中选择文字或框选区域，即可添加批注。")}</p>}
               {annotations.map(entry => <Card key={entry.id}>
                 <CardContent className="space-y-2 p-3">
                   <div className="flex flex-wrap items-center justify-between gap-1">
-                    <Badge variant={unresolved(entry) ? "accent" : "default"}>{unresolved(entry) ? "待处理" : "已解决"}</Badge>
-                    <span className="min-w-0 break-all text-xs text-muted-foreground" title={entry.file ?? entry.tex_file}>{filename(entry.file ?? entry.tex_file ?? "")}{entry.line_start || entry.line ? ` · 第 ${entry.line_start ?? entry.line} 行` : ""}</span>
+                    <Badge variant={unresolved(entry) ? "accent" : "default"}>{unresolved(entry) ? t("待处理") : t("已解决")}</Badge>
+                    <span className="min-w-0 break-all text-xs text-muted-foreground" title={entry.file ?? entry.tex_file}>{filename(entry.file ?? entry.tex_file ?? "")}{entry.line_start || entry.line ? (lang === "en" ? ` · Line ${entry.line_start ?? entry.line}` : ` · 第 ${entry.line_start ?? entry.line} 行`) : ""}</span>
                   </div>
                   <Button variant="ghost" className="h-auto w-full justify-start whitespace-pre-wrap break-all px-0 text-left" disabled={working || !doc?.build_id || (!entry.page && !entry.line && !entry.line_start && !entry.selected_text)} onClick={() => {
                     if (entry.page && entry.build_id && entry.build_id === doc?.build_id) highlight(entry.build_id, entry.page, entry.rects_bp ?? []);
                     else forward({ file: entry.file ?? entry.tex_file ?? null, line: entry.line_start ?? entry.line ?? null }, entry.selected_text);
-                  }}>{entry.comment || entry.instruction || entry.selected_text || "查看批注位置"}</Button>
+                  }}>{entry.comment || entry.instruction || entry.selected_text || t("查看批注位置")}</Button>
                   <div className="flex gap-1">
-                    <Button variant="outline" size="sm" disabled={working || !doc} onClick={() => doc && mutate("update", doc.tex_path, { status: unresolved(entry) ? "resolved" : "open", resolved: unresolved(entry) }, entry.id)}>{unresolved(entry) ? "标为已解决" : "重新打开"}</Button>
-                    <Button variant="danger" size="sm" disabled={working || !doc} onClick={() => doc && mutate("delete", doc.tex_path, undefined, entry.id)}>删除</Button>
+                    <Button variant="outline" size="sm" disabled={working || !doc} onClick={() => doc && mutate("update", doc.tex_path, { status: unresolved(entry) ? "resolved" : "open", resolved: unresolved(entry) }, entry.id)}>{unresolved(entry) ? t("标为已解决") : t("重新打开")}</Button>
+                    <Button variant="danger" size="sm" disabled={working || !doc} onClick={() => doc && mutate("delete", doc.tex_path, undefined, entry.id)}>{t("删除")}</Button>
                   </div>
                 </CardContent>
               </Card>)}
             </div>}
             {tab === "diagnostics" && <div className="flex min-h-0 flex-1 flex-col">
               <div className="min-h-0 flex-1 space-y-2.5 overflow-auto p-3">
-                {doc?.workshop_conflict_warning && <Alert variant="warning"><strong>检测到 LaTeX Workshop 编译冲突</strong><p className="mt-1 break-words">{doc.workshop_conflict_warning}</p></Alert>}
+                {doc?.workshop_conflict_warning && <Alert variant="warning"><strong>{t("检测到 LaTeX Workshop 编译冲突")}</strong><p className="mt-1 break-words">{doc.workshop_conflict_warning}</p></Alert>}
 
                 {diagnostics?.first_error && diagnosticRow(
                   diagnostics.first_error.message,
@@ -3239,26 +3314,28 @@ function Studio() {
                   </div>
                 ))}
                 {overfullBoxes.map((item, i) => {
-                  const msg = `排版溢出 Overfull \\hbox · 超出 ${item.excess_pt} pt`;
+                  const msg = lang === "en" ? `Overfull \\hbox · ${item.excess_pt} pt too wide` : `排版溢出 Overfull \\hbox · 超出 ${item.excess_pt} pt`;
                   return <div key={`of-${i}`}>{diagnosticRow(msg, item, false, aiFixButton(toAgentItem("overfull", msg, item)))}</div>;
                 })}
                 {diagnostics?.undefined_citations.map(item => {
-                  const msg = `未定义文献引用：${item}`;
+                  const msg = lang === "en" ? `Undefined citation: ${item}` : `未定义文献引用：${item}`;
                   return <div key={`uc-${item}`}>{diagnosticRow(msg, undefined, false, aiFixButton(toAgentItem("undefined_citation", msg)))}</div>;
                 })}
                 {diagnostics?.undefined_refs.map(item => {
-                  const msg = `未定义交叉引用：${item}`;
+                  const msg = lang === "en" ? `Undefined cross-ref: ${item}` : `未定义交叉引用：${item}`;
                   return <div key={`ur-${item}`}>{diagnosticRow(msg, undefined, false, aiFixButton(toAgentItem("undefined_ref", msg)))}</div>;
                 })}
 
                 {autoWarnings.length > 0 && (
                   <div className="space-y-1.5">
-                    <p className="text-[11px] font-medium tabular-nums text-muted-foreground">可一键本地修复的编译警告 ({autoWarnings.length})</p>
+                    <p className="text-[11px] font-medium tabular-nums text-muted-foreground">
+                      {lang === "en" ? `Quick-fixable warnings (${autoWarnings.length})` : `可一键本地修复的编译警告 (${autoWarnings.length})`}
+                    </p>
                     {autoWarnings.map(({ id, item, count: occurrences }) => (
                       <div key={id} className="flex items-start justify-between gap-2 rounded-lg border border-success/35 bg-success-soft/60 px-2.5 py-2 text-xs">
                         <div className="min-w-0 flex-1 space-y-0.5">
                           <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="font-medium text-foreground">{autoFixLabels[id] ?? item.message}</span>
+                            <span className="font-medium text-foreground">{autoFixLabels[id] ? t(autoFixLabels[id]) : item.message}</span>
                             {occurrences > 1 && <Badge variant="success" className="px-1.5 py-0 text-[10px] tabular-nums">×{occurrences}</Badge>}
                           </div>
                           <p className="break-words text-[11px] text-muted-foreground">{item.message}</p>
@@ -3269,7 +3346,7 @@ function Studio() {
                           disabled={working || !doc}
                           onClick={() => applyDiagnosticFixes({ autoFixIds: [id] })}
                         >
-                          秒修
+                          {t("秒修")}
                         </Button>
                       </div>
                     ))}
@@ -3286,12 +3363,12 @@ function Studio() {
                   <div className="flex items-start gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs" key={`${alert.fingerprint}-${index}`}>
                     <button className="min-w-0 flex-1 py-0.5 text-left hover:underline" type="button"
                       disabled={!doc?.build_id} onClick={() => doc?.build_id && highlight(doc.build_id, alert.page, [alert.crop_box_bp])}>
-                      <span className="mr-1 text-muted-foreground">{alert.severity === "warning" ? "提醒" : "信息"}</span>{alert.message}
+                      <span className="mr-1 text-muted-foreground">{alert.severity === "warning" ? t("提醒") : t("信息")}</span>{alert.message}
                     </button>
                     <div className="flex shrink-0 items-center gap-1">
                       {aiFixButton(toAgentItem("layout_alert", `第 ${alert.page} 页：${alert.message}`))}
                       <Button size="sm" variant="ghost" className="h-6 px-1.5 text-[11px] text-muted-foreground" onClick={() =>
-                        setIgnoredLayoutAlerts(previous => new Set([...previous, JSON.stringify([doc?.tex_path, alert.fingerprint])]))}>忽略</Button>
+                        setIgnoredLayoutAlerts(previous => new Set([...previous, JSON.stringify([doc?.tex_path, alert.fingerprint])]))}>{t("忽略")}</Button>
                     </div>
                   </div>
                 ))}
@@ -3306,7 +3383,7 @@ function Studio() {
                       <div className="flex items-center justify-between gap-1.5">
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
-                            <span className="text-xs font-medium text-foreground">拼写与语法轻检</span>
+                            <span className="text-xs font-medium text-foreground">{t("拼写与语法轻检")}</span>
                             <Badge variant="outline" className="shrink-0 px-1.5 py-0 font-mono text-[10px] text-muted-foreground">
                               flash_lite
                             </Badge>
@@ -3314,15 +3391,15 @@ function Studio() {
                           <p className="text-[11px] text-muted-foreground">
                             {proofreadRunning ? (
                               <span className="inline-flex items-center gap-1 text-primary">
-                                <RefreshCw className="size-3 animate-spin" />正在后台调用 flash_lite 轻检并解析…
+                                <RefreshCw className="size-3 animate-spin" />{t("正在后台调用 flash_lite 轻检并解析…")}
                               </span>
                             ) : proofreadLoading && !proofreadData
-                              ? "正在读取缓存与本地规则…"
+                              ? t("正在读取缓存与本地规则…")
                               : uncachedCount > 0
-                                ? `${uncachedCount} 段新增/未检文本`
+                                ? (lang === "en" ? `${uncachedCount} new/unchecked paragraphs` : `${uncachedCount} 段新增/未检文本`)
                                 : cachedChunks > 0
-                                  ? `全文已轻检缓存（${cachedChunks} 段）`
-                                  : "尚未执行子代理轻检"}
+                                  ? (lang === "en" ? `All scanned & cached (${cachedChunks} sections)` : `全文已轻检缓存（${cachedChunks} 段）`)
+                                  : t("尚未执行子代理轻检")}
                           </p>
                         </div>
                         <div className="flex shrink-0 items-center gap-1">
@@ -3331,17 +3408,17 @@ function Studio() {
                             variant={needsIncremental ? "default" : "outline"}
                             className="h-6 px-2 text-[11px]"
                             disabled={!capabilities.message || proofreadRunning || building}
-                            title={capabilities.message ? "在后台静默调用 flash_lite 子代理轻检并自动解析（不占用当前对话）" : "当前宿主不支持启动后台轻检"}
+                            title={capabilities.message ? t("在后台静默调用 flash_lite 子代理轻检并自动解析（不占用当前对话）", "Run silent flash_lite background proofread") : t("当前宿主不支持启动后台轻检", "Host does not support background proofread")}
                             onClick={() => startBackgroundProofread(doc.tex_path, !needsIncremental)}
                           >
-                            {proofreadRunning ? "轻检中…" : needsIncremental ? "轻检拼写语法" : "全量重检"}
+                            {proofreadRunning ? t("轻检中…") : needsIncremental ? t("轻检拼写语法") : t("全量重检")}
                           </Button>
                           <Tooltip>
                             <TooltipTrigger asChild>
                               <Button
                                 size="icon"
                                 variant="ghost"
-                                aria-label="刷新轻检缓存结果"
+                                aria-label={t("刷新缓存与本地规则")}
                                 className="size-6 text-muted-foreground hover:text-foreground"
                                 disabled={proofreadLoading || proofreadRunning || building}
                                 onClick={() => runProofread(doc.tex_path)}
@@ -3349,7 +3426,7 @@ function Studio() {
                                 <RefreshCw className={cn("size-3.5", proofreadLoading && "animate-spin text-primary")} />
                               </Button>
                             </TooltipTrigger>
-                            <TooltipContent side="left">刷新缓存与本地规则</TooltipContent>
+                            <TooltipContent side="left">{t("刷新缓存与本地规则")}</TooltipContent>
                           </Tooltip>
                         </div>
                       </div>
@@ -3361,7 +3438,7 @@ function Studio() {
                               <div className="flex items-center justify-between gap-1.5">
                                 <div className="flex min-w-0 items-center gap-1.5">
                                   <Badge variant="accent" className="shrink-0 px-1.5 py-0 text-[10px]">
-                                    {proofreadCategoryLabels[issue.category] ?? issue.category}
+                                    {t(proofreadCategoryLabels[issue.category] ?? issue.category)}
                                   </Badge>
                                   <button
                                     type="button"
@@ -3370,7 +3447,7 @@ function Studio() {
                                     className="min-w-0 truncate text-[11px] text-muted-foreground hover:text-primary hover:underline"
                                     title={`${issue.file}:${issue.line}`}
                                   >
-                                    {filename(issue.file)} · 第 {issue.line} 行
+                                    {filename(issue.file)}{lang === "en" ? ` · Line ${issue.line}` : ` · 第 ${issue.line} 行`}
                                   </button>
                                 </div>
                                 <div className="flex shrink-0 items-center gap-1">
@@ -3389,7 +3466,7 @@ function Studio() {
                                       appliedProofreadIds: [issue.id],
                                     })}
                                   >
-                                    秒修
+                                    {t("秒修")}
                                   </Button>
                                   <Button
                                     size="sm"
@@ -3397,7 +3474,7 @@ function Studio() {
                                     className="h-6 px-1.5 text-[11px] text-muted-foreground"
                                     onClick={() => setIgnoredProofreadIds(prev => new Set([...prev, JSON.stringify([doc.tex_path, issue.id])]))}
                                   >
-                                    忽略
+                                    {t("忽略")}
                                   </Button>
                                 </div>
                               </div>
@@ -3412,7 +3489,7 @@ function Studio() {
                         </div>
                       ) : proofreadData && uncachedCount === 0 && cachedChunks > 0 && (
                         <p className="py-1 text-[11px] text-muted-foreground">
-                          未发现明显拼写或语法硬伤。
+                          {t("未发现明显拼写或语法硬伤。")}
                         </p>
                       )}
                     </div>
@@ -3420,7 +3497,7 @@ function Studio() {
                 })()}
 
                 {!doc?.workshop_conflict_warning && actionableDiagCount === 0 && !layoutAlerts.length && !proofreadLoading && (
-                  <p className="py-2 text-center text-xs text-muted-foreground">正文无语法错误、排版溢出或缺失引用。</p>
+                  <p className="py-2 text-center text-xs text-muted-foreground">{t("正文无语法错误、排版溢出或缺失引用。")}</p>
                 )}
 
                 {readonlyNotices.length > 0 && (
@@ -3431,7 +3508,9 @@ function Studio() {
                       onClick={() => setReadonlyNoticesOpen(open => !open)}
                       className="flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left font-medium text-muted-foreground transition-colors hover:text-foreground"
                     >
-                      <span className="tabular-nums">模板底层提示 · 无需修改 ({readonlyNotices.length})</span>
+                      <span className="tabular-nums">
+                        {lang === "en" ? `Template notices · read-only (${readonlyNotices.length})` : `模板底层提示 · 无需修改 (${readonlyNotices.length})`}
+                      </span>
                       <ChevronDown className={cn("size-3.5 shrink-0 transition-transform duration-200", readonlyNoticesOpen && "rotate-180")} strokeWidth={1.75} />
                     </button>
                     <div className="ui-accordion" data-open={readonlyNoticesOpen ? "true" : "false"}>
@@ -3456,14 +3535,14 @@ function Studio() {
                     disabled={working || !doc}
                     onClick={fixAllDiagnostics}
                   >
-                    一键全部修复 ({totalFixableCount})
+                    {lang === "en" ? `Fix All (${totalFixableCount})` : `一键全部修复 (${totalFixableCount})`}
                   </Button>
                   <p className="mt-1 text-center text-[11px] tabular-nums text-muted-foreground">
                     {localFixCount > 0 && capabilities.message && agentFixCount > 0
-                      ? `含 ${localFixCount} 项本地秒修 + ${agentFixCount} 项交由 Agent 修复`
+                      ? (lang === "en" ? `${localFixCount} instant local + ${agentFixCount} via Agent` : `含 ${localFixCount} 项本地秒修 + ${agentFixCount} 项交由 Agent 修复`)
                       : localFixCount > 0
-                        ? `共 ${localFixCount} 项本地直接秒修并重编`
-                        : `共 ${agentFixCount} 项汇总交由 Agent 修复`}
+                        ? (lang === "en" ? `${localFixCount} instant local fixes & recompile` : `共 ${localFixCount} 项本地直接秒修并重编`)
+                        : (lang === "en" ? `${agentFixCount} items sent to Agent` : `共 ${agentFixCount} 项汇总交由 Agent 修复`)}
                   </p>
                 </div>
               )}
@@ -3473,7 +3552,7 @@ function Studio() {
                 event.preventDefault();
                 if (historyPath) createCheckpoint(historyPath);
               }}>
-                <Input className="h-8 min-w-0 text-xs" placeholder="存档备注（可选）" aria-label="存档备注" value={checkpointLabel}
+                <Input className="h-8 min-w-0 text-xs" placeholder={t("存档备注（可选）")} aria-label={t("存档备注（可选）")} value={checkpointLabel}
                   onChange={event => setCheckpointLabel(event.target.value)} disabled={!historyPath || working} />
                 <Button
                   size="sm"
@@ -3485,7 +3564,7 @@ function Studio() {
                   type="submit"
                   disabled={!historyPath || working}
                 >
-                  {checkpointSavedFlash ? <><Check className="size-3.5" strokeWidth={2} />已存档</> : "存档"}
+                  {checkpointSavedFlash ? <><Check className="size-3.5" strokeWidth={2} />{t("已存档")}</> : t("存档")}
                 </Button>
               </form>
               {historyData?.entries.map(entry => {
@@ -3496,27 +3575,27 @@ function Studio() {
                 return <Card key={entry.id}>
                   <CardContent className="space-y-2 p-2.5">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <Badge variant={variant}>{kind}</Badge>
-                      {current && <Badge variant="brand">当前</Badge>}
+                      <Badge variant={variant}>{t(kind)}</Badge>
+                      {current && <Badge variant="brand">{t("当前")}</Badge>}
                       <time className="ml-auto text-xs tabular-nums text-muted-foreground">{entry.created_at.slice(5)}</time>
                     </div>
                     <p className="break-words text-sm">{entry.label}</p>
                     {!!(added || removed) && <p className="text-xs tabular-nums text-muted-foreground">+{added} / -{removed}</p>}
                     <div className="flex flex-wrap gap-1">
                       {entry.kind === "agent" && historyData.entries.some(previous => previous.id === entry.prev_id) && <Button variant="outline" size="sm" className="h-7 px-2 text-xs" disabled={working}
-                        onClick={() => compile({ tex_path: historyPath, doc_mode: "diff", old_target: "checkpoint:" + entry.prev_id + ".." + entry.id })}>本次改动</Button>}
+                        onClick={() => compile({ tex_path: historyPath, doc_mode: "diff", old_target: "checkpoint:" + entry.prev_id + ".." + entry.id })}>{t("本次改动")}</Button>}
                       <Button variant="outline" size="sm" className="h-7 px-2 text-xs" disabled={working || matchesDisk}
-                        onClick={() => compile({ tex_path: historyPath, doc_mode: "diff", old_target: "checkpoint:" + entry.id })}>与当前对比</Button>
+                        onClick={() => compile({ tex_path: historyPath, doc_mode: "diff", old_target: "checkpoint:" + entry.id })}>{t("与当前对比")}</Button>
                       <Button variant="outline" size="sm" className="h-7 px-2 text-xs" disabled={working || matchesDisk || !historyPath}
-                        onClick={() => historyPath && previewCheckpoint(historyPath, entry.id)}>回退</Button>
+                        onClick={() => historyPath && previewCheckpoint(historyPath, entry.id)}>{t("回退")}</Button>
                     </div>
                   </CardContent>
                 </Card>;
               })}
-              {(!historyPath || historyData?.entries.length === 0) && <p className="py-3 text-center text-xs text-muted-foreground">暂无版本记录。</p>}
+              {(!historyPath || historyData?.entries.length === 0) && <p className="py-3 text-center text-xs text-muted-foreground">{t("暂无版本记录。")}</p>}
             </div>}
             {tab === "outline" && <div className="min-h-0 flex-1 space-y-1 overflow-auto p-3">
-              {!(state?.outline?.length) && <p className="py-4 text-center text-muted-foreground">当前 PDF 没有大纲。</p>}
+              {!(state?.outline?.length) && <p className="py-4 text-center text-muted-foreground">{t("当前 PDF 没有大纲。")}</p>}
               {formatOutline(state?.outline ?? []).map((item, i) =>
                 <Button key={i} variant="ghost" className="h-auto w-full justify-start gap-2 whitespace-normal py-2 text-left"
                   style={{ paddingInlineStart: 8 + item.level * 12 }}
@@ -3531,16 +3610,16 @@ function Studio() {
 
       <Dialog open={!!restorePreview} onOpenChange={open => { if (!open && !operation.current) setRestorePreview(undefined); }}>
         <DialogContent>
-          <DialogTitle>确认回退到此版本</DialogTitle>
-          <DialogDescription>请先保存外部编辑器中尚未保存的标签页，再确认回退。</DialogDescription>
+          <DialogTitle>{t("确认回退到此版本")}</DialogTitle>
+          <DialogDescription>{t("请先保存外部编辑器中尚未保存的标签页，再确认回退。")}</DialogDescription>
           {restorePreview && <>
             <p className="break-words text-sm">{restorePreview.preview.checkpoint.label}</p>
             {restorePreview.preview.overwrite_files.length > 0 && <ul className="max-h-48 space-y-1 overflow-auto rounded-md border p-2 text-xs">
               {restorePreview.preview.overwrite_files.map(file => <li key={file} className="break-all">{file}</li>)}
             </ul>}
             <div className="flex flex-wrap justify-end gap-2">
-              <Button size="sm" variant="outline" disabled={working} onClick={() => setRestorePreview(undefined)}>取消</Button>
-              <Button size="sm" disabled={working} onClick={restoreCheckpoint}>确认回退到此版本</Button>
+              <Button size="sm" variant="outline" disabled={working} onClick={() => setRestorePreview(undefined)}>{t("取消")}</Button>
+              <Button size="sm" disabled={working} onClick={restoreCheckpoint}>{t("确认回退到此版本")}</Button>
             </div>
           </>}
         </DialogContent>
@@ -3570,43 +3649,47 @@ function Studio() {
         >
           {dialog === "open_project" ? <>
             <div className="space-y-1">
-              <DialogTitle>打开项目</DialogTitle>
+              <DialogTitle>{t("打开项目")}</DialogTitle>
               <DialogDescription>
-                一键绑定 Antigravity 已有项目，或指定论文文件夹 / 主 .tex 路径。
+                {t("一键绑定 Antigravity 已有项目，或指定论文文件夹 / 主 .tex 路径。")}
               </DialogDescription>
             </div>
             {mainChoices && <div className="space-y-2 rounded-md border border-primary/35 bg-primary/5 p-2.5 text-sm">
               <div className="flex items-center justify-between gap-2">
                 <p className="text-xs font-medium text-foreground">
-                  「{filename(mainChoices.directory)}」包含多个主文档，请选择默认挂载的 .tex：
+                  {lang === "en"
+                    ? `"${filename(mainChoices.directory)}" has multiple .tex files. Choose the main document:`
+                    : `「${filename(mainChoices.directory)}」包含多个主文档，请选择默认挂载的 .tex：`}
                 </p>
                 <Button type="button" size="sm" variant="ghost" className="h-6 shrink-0 px-2 text-xs text-muted-foreground"
-                  disabled={working} onClick={() => setMainChoices(undefined)}>收起</Button>
+                  disabled={working} onClick={() => setMainChoices(undefined)}>{t("收起")}</Button>
               </div>
               <div className="max-h-40 overflow-y-auto rounded-md border border-border bg-card p-1">
                 {mainChoices.files.map(file => <Button key={file} type="button" variant="ghost" size="sm" disabled={working}
                   className="w-full justify-between font-normal" title={file} onClick={() => openProject(mainChoices.directory, file)}>
                   <span className="truncate font-medium text-foreground">{projectLabel(file)}</span>
-                  <span className="ml-2 shrink-0 text-xs text-primary">选为主文档</span>
+                  <span className="ml-2 shrink-0 text-xs text-primary">{t("选为主文档")}</span>
                 </Button>)}
               </div>
             </div>}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-medium text-foreground">Antigravity 已有项目</span>
+                <span className="text-xs font-medium text-foreground">{t("Antigravity 已有项目")}</span>
                 {loadingProjects ? (
                   <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
-                    <RefreshCw className="size-3 animate-spin" />正在读取…
+                    <RefreshCw className="size-3 animate-spin" />{t("正在读取…")}
                   </span>
                 ) : agyProjects.length > 0 && (
                   <span className="text-[11px] tabular-nums text-muted-foreground">
-                    {projectFilter.trim() ? `${filteredAgyProjects.length} / ${agyProjects.length}` : `共 ${agyProjects.length} 个`}
+                    {projectFilter.trim()
+                      ? `${filteredAgyProjects.length} / ${agyProjects.length}`
+                      : (lang === "en" ? `${agyProjects.length} total` : `共 ${agyProjects.length} 个`)}
                   </span>
                 )}
               </div>
               {agyProjects.length > 5 && (
                 <Input
-                  aria-label="筛选项目名称或路径"
+                  aria-label={t("筛选项目名称或路径…")}
                   value={projectFilter}
                   onChange={event => setProjectFilter(event.target.value)}
                   onKeyDown={event => {
@@ -3618,24 +3701,24 @@ function Studio() {
                       }
                     }
                   }}
-                  placeholder="筛选项目名称或路径…"
+                  placeholder={t("筛选项目名称或路径…")}
                   className="h-8 text-xs"
                 />
               )}
               {loadingProjects && agyProjects.length === 0 ? (
                 <div className="rounded-md border border-border bg-muted/35 px-3 py-4 text-center text-xs text-muted-foreground">
-                  正在扫描本机 Antigravity 项目…
+                  {t("正在扫描本机 Antigravity 项目…")}
                 </div>
               ) : agyProjects.length === 0 ? (
                 <div className="rounded-md border border-dashed border-border px-3 py-2.5 text-center text-xs text-muted-foreground">
-                  暂未发现已记录的 Antigravity 项目，可在下方输入或浏览文件夹路径。
+                  {t("暂未发现已记录的 Antigravity 项目，可在下方输入或浏览文件夹路径。")}
                 </div>
               ) : filteredAgyProjects.length === 0 ? (
                 <div className="rounded-md border border-border px-3 py-4 text-center text-xs text-muted-foreground">
-                  未找到匹配「{projectFilter.trim()}」的项目
+                  {lang === "en" ? `No projects matching "${projectFilter.trim()}"` : `未找到匹配「${projectFilter.trim()}」的项目`}
                 </div>
               ) : (
-                <div role="list" aria-label="Antigravity 已有项目列表" className="max-h-56 divide-y divide-border/60 overflow-y-auto rounded-md border border-border bg-background/50">
+                <div role="list" aria-label={t("Antigravity 已有项目")} className="max-h-56 divide-y divide-border/60 overflow-y-auto rounded-md border border-border bg-background/50">
                   {filteredAgyProjects.map(item => {
                     const canOpen = item.has_manifest || item.tex_count > 0;
                     const isCurrent = Boolean(workspaceDir && samePath(item.project_dir, workspaceDir) && doc);
@@ -3679,7 +3762,7 @@ function Studio() {
                             </span>
                             {item.has_manifest ? <>
                               <Badge variant="accent" className="max-w-36 shrink-0">
-                                <span className="truncate" title={item.main_rel || "已绑定"}>{item.main_rel || "已绑定"}</span>
+                                <span className="truncate" title={item.main_rel || t("已绑定")}>{item.main_rel || t("已绑定")}</span>
                               </Badge>
                               {item.target_journal && (
                                 <Badge variant="default" className="max-w-24 shrink-0">
@@ -3687,9 +3770,9 @@ function Studio() {
                                 </Badge>
                               )}
                             </> : item.tex_count > 0 ? (
-                              <Badge variant="outline" className="shrink-0">{item.tex_count} 个 .tex</Badge>
+                              <Badge variant="outline" className="shrink-0">{lang === "en" ? `${item.tex_count} .tex` : `${item.tex_count} 个 .tex`}</Badge>
                             ) : (
-                              <Badge variant="outline" className="shrink-0 text-muted-foreground">无 .tex</Badge>
+                              <Badge variant="outline" className="shrink-0 text-muted-foreground">{t("无 .tex")}</Badge>
                             )}
                           </div>
                           <p className="mt-0.5 truncate text-xs text-muted-foreground" title={item.project_dir}>
@@ -3705,7 +3788,7 @@ function Studio() {
                             disabled={working}
                             onClick={() => openProject(item.project_dir)}
                           >
-                            绑定并打开
+                            {t("绑定并打开")}
                           </Button>
                         ) : (
                           <Button
@@ -3716,7 +3799,7 @@ function Studio() {
                             disabled={working}
                             onClick={() => showCreateProject(true, item.project_dir)}
                           >
-                            新建论文
+                            {t("新建论文")}
                           </Button>
                         )}
                       </div>
@@ -3731,9 +3814,9 @@ function Studio() {
               const cleaned = cleanPathInput(projectPath);
               if (cleaned) openProject(cleaned);
             }}>
-              <Label htmlFor="project-folder" className="text-xs">项目文件夹</Label>
+              <Label htmlFor="project-folder" className="text-xs">{t("项目文件夹")}</Label>
               <div className="flex gap-2">
-                <Input id="project-folder" value={projectPath} placeholder="输入项目文件夹或主 .tex 文件路径" disabled={working}
+                <Input id="project-folder" value={projectPath} placeholder={t("输入项目文件夹或主 .tex 文件路径")} disabled={working}
                   onChange={event => {
                     browseSeq.current++;
                     setBrowsing(false);
@@ -3746,26 +3829,26 @@ function Studio() {
                     setProjectPath(path);
                     setMainChoices(undefined);
                     setFeedback(undefined);
-                  })}>{browsing ? "选择中…" : "浏览…"}</Button>
+                  })}>{browsing ? t("选择中…") : t("浏览…")}</Button>
               </div>
               {feedback && <Alert variant={feedback.error ? "error" : feedback.warning ? "warning" : "default"}>{feedback.text}</Alert>}
               {canInitEmptyOpenDir && (
                 <Button type="button" variant="outline" disabled={working} onClick={() => {
                   const targetDir = resolveBrowseDir(projectPath, workspaceDir) || cleanPathInput(projectPath);
                   showCreateProject(true, targetDir);
-                }}>在此目录初始化新论文</Button>
+                }}>{t("在此目录初始化新论文")}</Button>
               )}
-              {!mainChoices && <Button type="submit" variant={cleanPathInput(projectPath) ? "brand" : "outline"} disabled={working || !cleanPathInput(projectPath)}>打开并绑定项目</Button>}
+              {!mainChoices && <Button type="submit" variant={cleanPathInput(projectPath) ? "brand" : "outline"} disabled={working || !cleanPathInput(projectPath)}>{t("打开并绑定项目")}</Button>}
               {!workspaceDir && capabilities.message && (
                 <Button type="button" size="sm" variant="ghost" className="justify-self-start px-2 text-xs text-muted-foreground" disabled={working}
                   onClick={() => send("请调用 open_latex_studio 并传入当前会话的 workspace_dir（不要跨项目传其他目录的 tex_path）：若该目录下已有 .latex-studio.json 则自动挂载，否则保持未关联状态。")}>
-                  检测当前对话所在工作区
+                  {t("检测当前对话所在工作区")}
                 </Button>
               )}
             </form>
           </> : dialog === "create_project" ? <>
-            <DialogTitle>新建论文项目</DialogTitle>
-            <DialogDescription>选择存放目录和排版模板，创建后即可预览 PDF。</DialogDescription>
+            <DialogTitle>{t("新建论文项目")}</DialogTitle>
+            <DialogDescription>{t("选择存放目录和排版模板，创建后即可预览 PDF。")}</DialogDescription>
             <form className="grid gap-3" onSubmit={event => {
               event.preventDefault();
               const resolvedParent = resolveWorkspacePath(parentDir, workspaceDir);
@@ -3777,14 +3860,14 @@ function Studio() {
               }, "创建项目失败");
             }}>
               {useExistingDir ? <div className="space-y-2 rounded-md border border-border bg-muted/50 p-3">
-                <p className="text-sm">目标目录 <span className="break-all font-medium">{parentDir}</span></p>
+                <p className="text-sm">{t("存放目录")} <span className="break-all font-medium">{parentDir}</span></p>
                 <Button type="button" variant="outline" size="sm" disabled={working}
-                  onClick={() => setUseExistingDir(false)}>改为创建子文件夹</Button>
+                  onClick={() => setUseExistingDir(false)}>{t("改为创建子文件夹")}</Button>
               </div> : <>
-                <Label htmlFor="project-name">项目文件夹名称</Label>
+                <Label htmlFor="project-name">{t("项目文件夹名称")}</Label>
                 <Input id="project-name" value={projectName} onChange={event => { setProjectName(event.target.value); setFeedback(undefined); }}
-                  placeholder="例如：CurvedPipe-2027" disabled={working} />
-                <Label htmlFor="project-parent">存放目录</Label>
+                  placeholder="CurvedPipe-2027" disabled={working} />
+                <Label htmlFor="project-parent">{t("存放目录")}</Label>
                 <div className="flex gap-2">
                   <Input id="project-parent" value={parentDir} onChange={event => {
                     browseSeq.current++;
@@ -3796,35 +3879,35 @@ function Studio() {
                     onClick={() => browseFolder(resolveBrowseDir(parentDir, workspaceDir), path => {
                       setParentDir(path);
                       setFeedback(undefined);
-                    })}>{browsing ? "选择中…" : "浏览…"}</Button>
+                    })}>{browsing ? t("选择中…") : t("浏览…")}</Button>
                 </div>
               </>}
-              <Label htmlFor="paper-title">论文标题（可选）</Label>
+              <Label htmlFor="paper-title">{t("论文标题（可选）")}</Label>
               <Input id="paper-title" value={paperTitle} onChange={event => setPaperTitle(event.target.value)}
                 placeholder="Manipulation of Pipe Flow Transition..." disabled={working} />
-              <Label htmlFor="project-template">排版模板</Label>
+              <Label htmlFor="project-template">{t("排版模板")}</Label>
               <Select value={template} onValueChange={value => setTemplate(value as ProjectTemplate)} disabled={working}>
                 <SelectTrigger id="project-template"><SelectValue /></SelectTrigger>
                 <SelectContent>{Object.entries(projectTemplates).map(([key, label]) =>
-                  <SelectItem key={key} value={key}>{label}</SelectItem>)}
+                  <SelectItem key={key} value={key}>{t(label)}</SelectItem>)}
                 </SelectContent>
               </Select>
-              <Label htmlFor="project-journal">目标期刊（可选）</Label>
+              <Label htmlFor="project-journal">{t("目标期刊（可选）")}</Label>
               <Input id="project-journal" value={projectJournal} onChange={event => setProjectJournal(event.target.value)}
-                placeholder="如 JFM、PRL、IEEE…" disabled={working} />
+                placeholder={t("如 JFM、PRL、IEEE…")} disabled={working} />
               {feedback?.error && <Alert variant="error">{feedback.text}</Alert>}
-              <Button variant="brand" type="submit" disabled={working || !cleanPathInput(parentDir) || (!useExistingDir && !projectName.trim())}>创建项目并编译</Button>
+              <Button variant="brand" type="submit" disabled={working || !cleanPathInput(parentDir) || (!useExistingDir && !projectName.trim())}>{t("创建项目并编译")}</Button>
             </form>
           </> : dialog === "export" ? <>
             <div className="space-y-1">
-              <DialogTitle>导出论文</DialogTitle>
-              <DialogDescription>只读导出成品 PDF 或投稿压缩包，不会改动原始源码。</DialogDescription>
+              <DialogTitle>{t("导出论文")}</DialogTitle>
+              <DialogDescription>{t("只读导出成品 PDF 或投稿压缩包，不会改动原始源码。")}</DialogDescription>
             </div>
             <form className="grid gap-3" onSubmit={event => {
               event.preventDefault();
               void runExport();
             }}>
-              <div role="radiogroup" aria-label="导出模式" className="grid grid-cols-2 gap-2">
+              <div role="radiogroup" aria-label={t("导出论文")} className="grid grid-cols-2 gap-2">
                 {exportModes.map(([modeKey, title, desc, ModeIcon]) => {
                   const selected = exportMode === modeKey;
                   return (
@@ -3849,9 +3932,9 @@ function Studio() {
                       {selected && <Check className="absolute top-2.5 right-2.5 size-3.5 text-brand" strokeWidth={2.25} />}
                       <div className="flex items-center gap-1.5">
                         <ModeIcon className={cn("size-3.5 shrink-0", selected ? "text-brand" : "text-muted-foreground")} strokeWidth={1.75} />
-                        <span className="text-xs font-medium text-foreground">{title}</span>
+                        <span className="text-xs font-medium text-foreground">{t(title)}</span>
                       </div>
-                      <span className="text-[11px] leading-snug text-muted-foreground">{desc}</span>
+                      <span className="text-[11px] leading-snug text-muted-foreground">{t(desc)}</span>
                     </button>
                   );
                 })}
@@ -3861,15 +3944,15 @@ function Studio() {
                 <div className="divide-y divide-border/60 rounded-lg border border-border/80 bg-muted/25 px-3">
                   <label className="flex cursor-pointer items-center justify-between gap-3 py-2">
                     <div className="min-w-0">
-                      <span className="block text-xs font-medium text-foreground">隐藏草稿批注</span>
-                      <span className="block text-[11px] text-muted-foreground">导出时不输出文内红字草稿批注</span>
+                      <span className="block text-xs font-medium text-foreground">{t("隐藏草稿批注")}</span>
+                      <span className="block text-[11px] text-muted-foreground">{t("导出时不输出文内红字草稿批注")}</span>
                     </div>
                     <Switch checked={exportPdfStripNotes} disabled={exporting} onCheckedChange={setExportPdfStripNotes} />
                   </label>
                   <label className="flex cursor-pointer items-center justify-between gap-3 py-2">
                     <div className="min-w-0">
-                      <span className="block text-xs font-medium text-foreground">隐藏行号</span>
-                      <span className="block text-[11px] text-muted-foreground">移除投稿审稿用的页边行号</span>
+                      <span className="block text-xs font-medium text-foreground">{t("隐藏行号")}</span>
+                      <span className="block text-[11px] text-muted-foreground">{t("移除投稿审稿用的页边行号")}</span>
                     </div>
                     <Switch checked={exportStripLineno} disabled={exporting} onCheckedChange={setExportStripLineno} />
                   </label>
@@ -3880,22 +3963,22 @@ function Studio() {
                 <div className="divide-y divide-border/60 rounded-lg border border-border/80 bg-muted/25 px-3">
                   <label className="flex cursor-pointer items-center justify-between gap-3 py-2">
                     <div className="min-w-0">
-                      <span className="block text-xs font-medium text-foreground">清理内部备注与批注</span>
-                      <span className="block text-[11px] text-muted-foreground">自动剔除内部注释与红字批注，仅留洁净正文</span>
+                      <span className="block text-xs font-medium text-foreground">{t("清理内部备注与批注")}</span>
+                      <span className="block text-[11px] text-muted-foreground">{t("自动剔除内部注释与红字批注，仅留洁净正文")}</span>
                     </div>
                     <Switch checked={exportArxivClean} disabled={exporting} onCheckedChange={setExportArxivClean} />
                   </label>
                   <label className="flex cursor-pointer items-center justify-between gap-3 py-2">
                     <div className="min-w-0">
-                      <span className="block text-xs font-medium text-foreground">隐藏行号</span>
-                      <span className="block text-[11px] text-muted-foreground">移除投稿审稿用的页边行号</span>
+                      <span className="block text-xs font-medium text-foreground">{t("隐藏行号")}</span>
+                      <span className="block text-[11px] text-muted-foreground">{t("移除投稿审稿用的页边行号")}</span>
                     </div>
                     <Switch checked={exportStripLineno} disabled={exporting} onCheckedChange={setExportStripLineno} />
                   </label>
                   <label className="flex cursor-pointer items-center justify-between gap-3 py-2">
                     <div className="min-w-0">
-                      <span className="block text-xs font-medium text-foreground">合并分章为单文件</span>
-                      <span className="block text-[11px] text-muted-foreground">将引用的子文档内联到主文件中便于上传</span>
+                      <span className="block text-xs font-medium text-foreground">{t("合并分章为单文件")}</span>
+                      <span className="block text-[11px] text-muted-foreground">{t("将引用的子文档内联到主文件中便于上传")}</span>
                     </div>
                     <Switch checked={exportFlatten} disabled={exporting} onCheckedChange={setExportFlatten} />
                   </label>
@@ -3903,20 +3986,20 @@ function Studio() {
               )}
 
               <div className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-muted/25 px-3 py-2">
-                <span className="shrink-0 text-xs text-muted-foreground">保存位置</span>
+                <span className="shrink-0 text-xs text-muted-foreground">{t("保存位置")}</span>
                 <span
                   className="min-w-0 flex-1 truncate text-right text-xs font-medium text-foreground"
-                  title={exportOutPath || "默认保存到项目 exports/ 目录"}
+                  title={exportOutPath || t("项目 exports/ 目录")}
                 >
-                  {exportOutPath ? exportOutPath : "项目 exports/ 目录"}
+                  {exportOutPath ? exportOutPath : t("项目 exports/ 目录")}
                 </span>
                 {exportOutPath && (
-                  <Button type="button" variant="ghost" size="icon" className="size-6 shrink-0 text-muted-foreground hover:text-foreground" aria-label="恢复默认路径" disabled={exporting} onClick={() => setExportOutPath("")}>
+                  <Button type="button" variant="ghost" size="icon" className="size-6 shrink-0 text-muted-foreground hover:text-foreground" aria-label={t("清除通知")} disabled={exporting} onClick={() => setExportOutPath("")}>
                     <X className="size-3" />
                   </Button>
                 )}
                 <Button type="button" variant="outline" size="sm" className="h-7 shrink-0 px-2.5 text-xs" disabled={exporting || exportPicking || !doc} onClick={() => void pickExportPath()}>
-                  {exportPicking ? "选择中…" : "更改…"}
+                  {exportPicking ? t("选择中…") : t("更改…")}
                 </Button>
               </div>
 
@@ -3924,7 +4007,7 @@ function Studio() {
 
               <Button variant="brand" type="submit" className="w-full" disabled={exporting || !doc}>
                 {exporting && <RefreshCw className="size-3.5 animate-spin" />}
-                {exporting ? "正在导出…" : "立即导出"}
+                {exporting ? t("正在导出…") : t("立即导出")}
               </Button>
 
               {exportResult && (
@@ -3937,9 +4020,9 @@ function Studio() {
                     <span className="shrink-0 font-medium tabular-nums text-muted-foreground">{formatBytes(exportResult.size_bytes)}</span>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums text-muted-foreground">
-                    <span>共 {exportResult.file_count} 个文件</span>
-                    {exportResult.figure_count > 0 && <span>· 含 {exportResult.figure_count} 张图</span>}
-                    {exportResult.has_bbl && <Badge variant="brand" className="px-1.5 py-0 text-[10px]">已包含 .bbl</Badge>}
+                    <span>{lang === "en" ? `${exportResult.file_count} files` : `共 ${exportResult.file_count} 个文件`}</span>
+                    {exportResult.figure_count > 0 && <span>{lang === "en" ? `· ${exportResult.figure_count} figures` : `· 含 ${exportResult.figure_count} 张图`}</span>}
+                    {exportResult.has_bbl && <Badge variant="brand" className="px-1.5 py-0 text-[10px]">{t("已包含 .bbl")}</Badge>}
                   </div>
                   {exportResult.warnings.length > 0 && (
                     <Alert variant="warning">
@@ -3951,7 +4034,7 @@ function Studio() {
                   {exportResult.included_files.length > 0 && (
                     <details className="text-[11px]">
                       <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
-                        查看包含文件（{exportResult.included_files.length}）
+                        {lang === "en" ? `View included files (${exportResult.included_files.length})` : `查看包含文件（${exportResult.included_files.length}）`}
                       </summary>
                       <ul className="mt-1.5 max-h-28 space-y-0.5 overflow-auto rounded bg-card/85 p-1.5 font-mono text-[11px] text-muted-foreground">
                         {exportResult.included_files.map(item => <li key={item} className="truncate" title={item}>{item}</li>)}
@@ -3961,40 +4044,40 @@ function Studio() {
                   <div className="flex justify-end pt-0.5">
                     <Button type="button" variant="outline" size="sm" className="h-7 gap-1 text-xs" onClick={() => revealExportFile(exportResult.output_path)}>
                       <FolderOpen className="size-3.5" />
-                      <span>打开所在文件夹</span>
+                      <span>{t("打开所在文件夹")}</span>
                     </Button>
                   </div>
                 </div>
               )}
             </form>
           </> : dialog === "diff" ? <>
-            <DialogTitle>Diff 对比</DialogTitle>
-            <DialogDescription>以当前文件为新版本，指定要对比的旧版本。</DialogDescription>
+            <DialogTitle>{t("Diff 对比")}</DialogTitle>
+            <DialogDescription>{t("以当前文件为新版本，指定要对比的旧版本。")}</DialogDescription>
             <form className="grid gap-3" onSubmit={event => {
               event.preventDefault();
               if (doc && comparison.trim()) compile({ tex_path: doc.tex_path, doc_mode: "diff", old_target: comparison.trim(), full_clean: false });
             }}>
               <Select disabled={working || !files.some(file => file !== doc?.tex_path)} onValueChange={value => { setComparison(value); setFeedback(undefined); }}>
-                <SelectTrigger aria-label="选择对比文件"><SelectValue placeholder="从工作区选择对比文件" /></SelectTrigger>
+                <SelectTrigger aria-label={t("从工作区选择对比文件")}><SelectValue placeholder={t("从工作区选择对比文件")} /></SelectTrigger>
                 <SelectContent>{files.filter(file => file !== doc?.tex_path).map(file => <SelectItem key={file} value={file}>{filename(file)}</SelectItem>)}</SelectContent>
               </Select>
-              <Label htmlFor="comparison">文件路径或 Git 修订版本</Label>
+              <Label htmlFor="comparison">{t("文件路径或 Git 修订版本")}</Label>
               <Input id="comparison" placeholder="HEAD:main_v2.tex" value={comparison} onChange={event => { setComparison(event.target.value); setFeedback(undefined); }} disabled={working} />
               {feedback?.error && <Alert variant="error">{feedback.text}</Alert>}
-              <Button type="submit" disabled={working || !comparison.trim()}>{working ? "正在生成…" : "生成对比"}</Button>
+              <Button type="submit" disabled={working || !comparison.trim()}>{working ? t("正在生成…") : t("生成对比")}</Button>
             </form>
           </> : <>
-            <DialogTitle>打开 LaTeX 文件</DialogTitle>
-            <DialogDescription>输入工作区相对路径或完整路径。</DialogDescription>
+            <DialogTitle>{t("打开 LaTeX 文件")}</DialogTitle>
+            <DialogDescription>{t("输入工作区相对路径或完整路径。")}</DialogDescription>
             <form className="grid gap-3" onSubmit={event => {
               event.preventDefault();
               const cleaned = cleanPathInput(pathInput);
               if (cleaned) compile({ tex_path: cleaned, doc_mode: "normal" });
             }}>
-              <Label htmlFor="tex-path">.tex 文件路径</Label>
+              <Label htmlFor="tex-path">{t(".tex 文件路径")}</Label>
               <Input id="tex-path" value={pathInput} onChange={event => { setPathInput(event.target.value); setFeedback(undefined); }} placeholder="main.tex" disabled={working} />
               {feedback?.error && <Alert variant="error">{feedback.text}</Alert>}
-              <Button type="submit" disabled={working || !cleanPathInput(pathInput)}>{working ? "正在打开…" : "打开文件"}</Button>
+              <Button type="submit" disabled={working || !cleanPathInput(pathInput)}>{working ? t("正在打开…") : t("打开文件")}</Button>
             </form>
           </>}
         </DialogContent>
@@ -4008,7 +4091,7 @@ function Studio() {
           <div
             data-pdf-ctxmenu=""
             role="menu"
-            aria-label="插入工具栏"
+            aria-label={t("插入工具栏", "Insert toolbar")}
             style={{
               left: Math.max(8, Math.min(ctxMenu.clientX, window.innerWidth - barW)),
               top: Math.max(8, Math.min(ctxMenu.clientY, window.innerHeight - 52)),
@@ -4028,7 +4111,7 @@ function Studio() {
                   <button
                     type="button"
                     role="menuitem"
-                    aria-label={label}
+                    aria-label={t(label)}
                     disabled={!readyToInsert}
                     onClick={() => openInsertKind(kind)}
                     className={cn(
@@ -4041,7 +4124,7 @@ function Studio() {
                     <Icon className="size-4" strokeWidth={1.75} />
                   </button>
                 </TooltipTrigger>
-                <TooltipContent side="top">{label}</TooltipContent>
+                <TooltipContent side="top">{t(label)}</TooltipContent>
               </Tooltip>
             ))}
             {hasCopy && (
@@ -4052,18 +4135,18 @@ function Studio() {
                     <button
                       type="button"
                       role="menuitem"
-                      aria-label="复制"
+                      aria-label={t("复制")}
                       onClick={() => {
                         const text = ctxMenu.selectedText;
                         setCtxMenu(undefined);
-                        void copyText(text).then(() => setFeedback({ text: "已复制选中文本。" }));
+                        void copyText(text).then(() => setFeedback({ text: t("已复制选中文本。", "Copied selection.") }));
                       }}
                       className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
                     >
                       <Copy className="size-4" strokeWidth={1.75} />
                     </button>
                   </TooltipTrigger>
-                  <TooltipContent side="top">复制</TooltipContent>
+                  <TooltipContent side="top">{t("复制")}</TooltipContent>
                 </Tooltip>
               </>
             )}
