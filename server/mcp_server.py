@@ -8,11 +8,13 @@ import math
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
-from threading import Lock, RLock
+from threading import Event, Lock, RLock
 import time
 import traceback
+import urllib.parse
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -142,6 +144,67 @@ def discover_projects(extra_dirs=()):
     return [name for _, name in candidates[:40]]
 
 
+def _clean_path_arg(value):
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    while len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
+        text = text[1:-1].strip()
+    return text
+
+
+def _is_excluded_workspace(path):
+    try:
+        resolved = Path(path).expanduser().resolve()
+    except OSError:
+        return True
+    if resolved == ROOT.resolve() or resolved == Path(__file__).resolve().parent:
+        return True
+    parts = [part.lower() for part in resolved.parts]
+    if ".gemini" in parts:
+        idx = parts.index(".gemini")
+        if "plugins" in parts[idx + 1:]:
+            return True
+    return False
+
+
+def _uri_or_path_to_dir(value):
+    text = _clean_path_arg(value)
+    if not text:
+        return None
+    if text.lower().startswith("file://"):
+        parsed = urllib.parse.urlparse(text)
+        if parsed.scheme.lower() != "file":
+            return None
+        path_part = urllib.parse.unquote(parsed.path or "")
+        netloc = urllib.parse.unquote(parsed.netloc or "")
+        if netloc and netloc.lower() != "localhost":
+            if os.name == "nt":
+                candidate = f"//{netloc}{path_part}"
+            else:
+                return None
+        else:
+            if re.match(r"^/[A-Za-z]:(?:[\\/]|$)", path_part):
+                path_part = path_part[1:]
+            candidate = path_part
+        path = Path(candidate)
+    else:
+        path = Path(text).expanduser()
+    try:
+        resolved = path.resolve()
+        return resolved if resolved.is_dir() else None
+    except OSError:
+        return None
+
+
+def _is_rpc_response(message):
+    return (isinstance(message, dict)
+            and message.get("jsonrpc") == "2.0"
+            and "method" not in message
+            and type(message.get("id")) in (str, int)
+            and ("result" in message or "error" in message))
+
+
 def source_path(value, workspace=None, *, allow_missing=False):
     path = Path(value).expanduser()
     if workspace and not path.is_absolute():
@@ -173,7 +236,7 @@ class Document:
 
 
 class Studio:
-    def __init__(self, directory):
+    def __init__(self, directory, rpc_sender=None):
         self.directory = Path(directory)
         self.renderer = Renderer(directory)
         self.compiler = Compiler(directory)
@@ -191,7 +254,98 @@ class Studio:
         self.focus_anchor = None
         self.workspace = Path.cwd()
         self.available = []
+        self.client_capabilities = {}
+        self.client_meta = {}
+        self._rpc_sender = rpc_sender
+        self._rpc_lock = Lock()
+        self._rpc_seq = 0
+        self._pending_rpc = {}
+        self._roots_cache = None
+        self._roots_cache_time = 0.0
+        self._roots_fetch_lock = Lock()
         self._load_session()
+
+    def set_client_info(self, capabilities=None, meta=None):
+        with self._rpc_lock:
+            self.client_capabilities = dict(capabilities) if isinstance(capabilities, dict) else {}
+            self.client_meta = dict(meta) if isinstance(meta, dict) else {}
+            self._roots_cache = None
+            self._roots_cache_time = 0.0
+
+    def invalidate_roots(self):
+        with self._rpc_lock:
+            self._roots_cache = None
+            self._roots_cache_time = 0.0
+
+    def resolve_client_response(self, message):
+        req_id = message.get("id")
+        with self._rpc_lock:
+            slot = self._pending_rpc.get(req_id)
+            if slot is None:
+                return False
+            slot["response"] = message
+            slot["event"].set()
+            return True
+
+    def _request_client(self, method, params, timeout=0.35):
+        sender = self._rpc_sender
+        if sender is None:
+            return None
+        with self._rpc_lock:
+            self._rpc_seq += 1
+            req_id = f"latex-studio-{self._rpc_seq}"
+            event = Event()
+            slot = {"event": event, "response": None}
+            self._pending_rpc[req_id] = slot
+        try:
+            sender({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+            if not event.wait(timeout):
+                return None
+            response = slot["response"]
+        finally:
+            with self._rpc_lock:
+                self._pending_rpc.pop(req_id, None)
+        if not isinstance(response, dict) or "error" in response:
+            return None
+        return response.get("result")
+
+    def query_client_roots(self):
+        roots_cap = self.client_capabilities.get("roots")
+        if roots_cap is None or roots_cap is False or self._rpc_sender is None:
+            return ()
+        with self._rpc_lock:
+            if self._roots_cache is not None and (time.monotonic() - self._roots_cache_time) < 30.0:
+                return self._roots_cache
+        with self._roots_fetch_lock:
+            with self._rpc_lock:
+                if self._roots_cache is not None and (time.monotonic() - self._roots_cache_time) < 30.0:
+                    return self._roots_cache
+            result = self._request_client("roots/list", {}, timeout=0.35)
+            valid_dirs = []
+            if isinstance(result, dict) and isinstance(result.get("roots"), list):
+                for entry in result["roots"]:
+                    if not isinstance(entry, dict):
+                        continue
+                    directory = _uri_or_path_to_dir(entry.get("uri"))
+                    if directory is not None and not _is_excluded_workspace(directory) and directory not in valid_dirs:
+                        valid_dirs.append(directory)
+            cached = tuple(valid_dirs)
+            with self._rpc_lock:
+                self._roots_cache = cached
+                self._roots_cache_time = time.monotonic()
+            return cached
+
+    def resolve_session_workspace(self, meta=None):
+        for candidate_meta in (meta, self.client_meta):
+            if isinstance(candidate_meta, dict):
+                for key in ("workspace_dir", "workspaceDir", "cwd"):
+                    directory = _uri_or_path_to_dir(candidate_meta.get(key))
+                    if directory is not None and not _is_excluded_workspace(directory):
+                        return str(directory)
+        roots = self.query_client_roots()
+        if len(roots) == 1:
+            return str(roots[0])
+        return None
 
     def _session_file(self):
         return self.directory / "session.json"
@@ -243,14 +397,15 @@ class Studio:
         except ValueError:
             pass
         # Fallback 1: active or specified document's current snapshot on disk/memory
-        candidate_path = None
         if tex_path:
             try:
-                candidate_path = source_path(tex_path, self.workspace)
+                target_path = source_path(tex_path, self.workspace)
             except ValueError:
-                candidate_path = None
+                target_path = None
+        else:
+            with self.lock:
+                target_path = self.active
         with self.lock:
-            target_path = candidate_path or self.active
             target_mode = self.mode if target_path == self.active else "normal"
         if target_path:
             snap = self.snapshot_for(target_path, target_mode)
@@ -260,19 +415,13 @@ class Studio:
             outcome = self.build(target_path, wait=False, activate=(self.active is None))
             if outcome.get("build_id"):
                 return self.renderer.get(outcome["build_id"])
-        # Fallback 3: most recent snapshot directory on disk
-        snap_root = self.renderer.root
-        if snap_root.is_dir():
-            dirs = sorted(
-                (d for d in snap_root.iterdir() if d.is_dir() and re.fullmatch(r"[0-9a-f]{32}", d.name) and (d / "doc.pdf").is_file()),
-                key=lambda d: d.stat().st_mtime_ns,
-                reverse=True,
-            )
-            if dirs:
-                return self.renderer.get(dirs[0].name)
         raise ValueError("Build snapshot is unavailable. Compile the document again.")
 
     def close(self):
+        with self._rpc_lock:
+            for slot in self._pending_rpc.values():
+                slot["event"].set()
+            self._pending_rpc.clear()
         self.compiler.close()
         self.renderer.close()
 
@@ -345,13 +494,17 @@ class Studio:
                     record.target_journal = manifest.get("target_journal", "")
 
     def state(self, since_seq=None, include_text_layer=False, workspace_dir=None, tex_path=None, doc_mode=None,
-              isolated=False, auto_compile=False, *, compact=False, override_path=False, since_checkpoints_seq=None):
+              isolated=False, auto_compile=False, *, compact=False, override_path=False, since_checkpoints_seq=None,
+              _meta=None, _fallback_available=None):
         scoped_files = None
         bound_workspace = None
         trigger_auto = None
         mounted = None
-        if workspace_dir:
-            directory = Path(workspace_dir).expanduser().resolve()
+        cleaned_ws = _clean_path_arg(workspace_dir) if workspace_dir else ""
+        if not cleaned_ws and not tex_path and not override_path:
+            cleaned_ws = self.resolve_session_workspace(_meta) or ""
+        if cleaned_ws:
+            directory = Path(cleaned_ws).expanduser().resolve()
             bound_workspace = str(directory)
             if since_seq is None or include_text_layer:
                 scoped_files = discover(directory)
@@ -411,13 +564,21 @@ class Studio:
             elif bound_workspace:
                 files = discover(Path(bound_workspace))
             elif isolated:
-                files = []
+                files = list(_fallback_available) if _fallback_available else []
             else:
                 files = self.available
             recent_files = [str(p) for p in self.documents if p.is_file()] if not isolated and not bound_workspace else []
         if trigger_auto is not None:
             self.build(trigger_auto, activate=False, background=True, origin="auto", expected_sig=sig)
-        projects = self.projects.list_projects()
+        if isolated:
+            if bound_workspace:
+                bound_resolved = Path(bound_workspace).resolve()
+                projects = [p for p in self.projects.list_projects()
+                            if Path(p["project_dir"]).resolve() == bound_resolved]
+            else:
+                projects = []
+        else:
+            projects = self.projects.list_projects()
         state.update(has_project_file=bool(bound_workspace and read_manifest(Path(bound_workspace))),
                      projects=projects[:10] if compact else projects)
         if compact:
@@ -638,25 +799,31 @@ class Studio:
         "line": INDEX, "highlight_note": STRING, "compile_if_needed": prop("boolean", default=True),
     }, meta=OPEN_META)
     def open(self, tex_path=None, workspace_dir=None, page=None, search_text=None, line=None,
-             highlight_note=None, compile_if_needed=True):
-        base_ws = Path(workspace_dir).expanduser().resolve() if workspace_dir else self.workspace
-        manifest = read_manifest(base_ws) if workspace_dir else None
+             highlight_note=None, compile_if_needed=True, *, _meta=None):
+        cleaned_ws = _clean_path_arg(workspace_dir) if workspace_dir else ""
+        cleaned_tex = _clean_path_arg(tex_path) if tex_path else ""
+        if not cleaned_ws:
+            cleaned_ws = self.resolve_session_workspace(_meta) or ""
+        base_ws = Path(cleaned_ws).expanduser().resolve() if cleaned_ws else self.workspace
+        manifest = read_manifest(base_ws) if cleaned_ws else None
         path = None
-        effective_ws = str(base_ws) if workspace_dir else None
-        if tex_path:
-            path = source_path(tex_path, base_ws)
+        effective_ws = str(base_ws) if cleaned_ws else None
+        fallback_available = None
+        if cleaned_tex:
+            path = source_path(cleaned_tex, base_ws)
             root = base_ws if manifest and path.is_relative_to(base_ws) else find_project_root(path)
             if root:
                 manifest = self.projects.write_manifest(root, path)
                 effective_ws = str(root)
             else:
                 manifest = None
-                if not workspace_dir or not path.is_relative_to(base_ws):
+                if not cleaned_ws or not path.is_relative_to(base_ws):
                     effective_ws = str(path.parent)
         elif manifest and (base_ws / manifest["main_tex"]).is_file():
             path = (base_ws / manifest["main_tex"]).resolve()
-        elif not workspace_dir:
+        elif not cleaned_ws and not _is_excluded_workspace(self.workspace):
             self.scan(self.workspace)
+            fallback_available = list(self.available)
         if path:
             self.project_journal(path, manifest)
             self.select(path, "normal")
@@ -665,7 +832,8 @@ class Studio:
             self.ensure(path, compile_if_needed, highlight_note)
         if path and (page or line or search_text):
             self.focus_at(path, page, line, search_text, highlight_note)
-        state = self.state(compact=True, workspace_dir=effective_ws, tex_path=path, override_path=True, isolated=bool(effective_ws))
+        state = self.state(compact=True, workspace_dir=effective_ws, tex_path=path, override_path=True,
+                           isolated=True, _meta=_meta, _fallback_available=fallback_available)
         return ("Opened LaTeX Studio" if path else "LaTeX Studio is ready to select a document"), state
 
     @tool("latex_compile", "Compile LaTeX", "Compile a document and publish its PDF and diagnostics.", {
@@ -841,39 +1009,58 @@ class Studio:
         "project_dir": STRING, "main_tex": STRING, "parent_dir": STRING, "project_name": STRING,
         "template": choice("article", "twocolumn", "report", default="article"),
         "paper_title": STRING, "target_journal": STRING, "use_existing_dir": prop("boolean", default=False),
+        "workspace_dir": STRING,
     }, ("action",), app=True)
     def app_project(self, action, project_dir=None, main_tex=None, parent_dir=None, project_name="",
-                    template="article", paper_title="", target_journal=None, use_existing_dir=False):
+                    template="article", paper_title="", target_journal=None, use_existing_dir=False,
+                    workspace_dir=None):
         if action == "list":
             default_parent = Path("D:/Projects")
             return "LaTeX projects", {"projects": self.projects.list_projects(),
                                       "default_parent": str(default_parent if default_parent.is_dir() else Path.home())}
         if action == "pick_folder":
-            return "Project folder", self.projects.pick_folder(project_dir or parent_dir)
+            initial = _clean_path_arg(project_dir) or _clean_path_arg(parent_dir) or _clean_path_arg(workspace_dir)
+            return "Project folder", self.projects.pick_folder(initial or None)
         if action == "create_project":
-            if not parent_dir:
+            cleaned_parent = _clean_path_arg(parent_dir) or _clean_path_arg(workspace_dir)
+            if not cleaned_parent:
                 raise ValueError("请选择项目的存放目录")
             project, chosen = self.projects.create_project(
-                parent_dir, project_name, template=template, paper_title=paper_title,
+                cleaned_parent, project_name, template=template, paper_title=paper_title,
                 target_journal=target_journal or "", use_existing_dir=use_existing_dir)
             manifest = read_manifest(project)
         elif action == "open_project":
-            if not project_dir:
+            cleaned_dir = _clean_path_arg(project_dir)
+            cleaned_main = _clean_path_arg(main_tex)
+            cleaned_ws = _clean_path_arg(workspace_dir)
+            base_ws = Path(cleaned_ws).expanduser().resolve() if cleaned_ws else None
+            if not cleaned_dir:
                 raise ValueError("请选择项目文件夹")
-            project = Path(project_dir).expanduser().resolve()
+            raw_project = Path(cleaned_dir).expanduser()
+            if base_ws is not None and not raw_project.is_absolute() and not raw_project.anchor:
+                project = (base_ws / raw_project).resolve()
+            else:
+                project = raw_project.resolve()
             if project.is_file() and project.suffix.lower() == ".tex":
-                main_tex, project = str(project), project.parent
+                tex_file = project
+                existing_root = find_project_root(tex_file.parent)
+                if existing_root and tex_file.is_relative_to(existing_root):
+                    project = existing_root
+                elif base_ws is not None and base_ws.is_dir() and tex_file.is_relative_to(base_ws):
+                    project = base_ws
+                else:
+                    project = tex_file.parent
+                if not cleaned_main:
+                    cleaned_main = str(tex_file)
             if not project.is_dir():
                 raise ValueError("所选项目文件夹不存在")
             manifest = read_manifest(project)
-            if main_tex:
-                chosen = source_path(main_tex, project)
+            if cleaned_main:
+                chosen = source_path(cleaned_main, project)
                 if not chosen.is_relative_to(project):
                     raise ValueError("主文档必须是项目内的 .tex 文件")
-                if Path(main_tex).is_absolute():
-                    raw_main = Path(main_tex)
-                else:
-                    raw_main = project / main_tex
+                expanded_main = Path(cleaned_main).expanduser()
+                raw_main = expanded_main if expanded_main.is_absolute() else (project / expanded_main)
                 manifest = self.projects.write_manifest(project, raw_main, target_journal=target_journal)
             elif manifest and (project / manifest["main_tex"]).is_file():
                 chosen = (project / manifest["main_tex"]).resolve()
@@ -890,9 +1077,31 @@ class Studio:
         else:
             raise ValueError(f"Unknown project action: {action}")
         self.project_journal(chosen, manifest, overwrite=True)
-        self.build(chosen, origin="app", wait=False)
-        return "Opened project", {"status": "opened", "workspace_dir": str(project), "tex_path": str(chosen),
-                                  "projects": self.projects.list_projects()}
+        self.select(chosen, "normal")
+        if chosen.is_file():
+            self.checkpoints.record(chosen, origin="auto")
+        compile_error = None
+        try:
+            self.build(chosen, origin="app", wait=False)
+        except (ValueError, OSError, Cancelled, subprocess.TimeoutExpired) as exc:
+            compile_error = str(exc) or type(exc).__name__
+        state = self.state(compact=False, workspace_dir=str(project), tex_path=str(chosen), isolated=True)
+        project_info = {
+            **(manifest or {}),
+            "project_dir": str(project),
+            "main_tex_abs": str(chosen),
+        }
+        payload = {
+            "status": "opened",
+            "workspace_dir": str(project),
+            "tex_path": str(chosen),
+            "project": project_info,
+            "projects": state["projects"],
+            "state": state,
+        }
+        if compile_error:
+            payload["compile_error"] = compile_error
+        return "Opened project", payload
 
     @tool("latex_studio_app_render_page", "Render PDF page", "Render a page or viewport tile as WebP.", {
         "build_id": STRING, "page": INDEX, "width_px": prop("integer", minimum=1, maximum=6000, default=1200),
@@ -1098,6 +1307,7 @@ class RPCError(Exception):
 
 def dispatch(studio, method, params):
     if method == "initialize":
+        studio.set_client_info(params.get("capabilities"), params.get("_meta"))
         return {"protocolVersion": params.get("protocolVersion", "2025-03-26"),
                 "capabilities": {"tools": {"listChanged": False},
                                  "resources": {"subscribe": False, "listChanged": False}},
@@ -1121,7 +1331,11 @@ def dispatch(studio, method, params):
             definition, function = TOOLS[name]
             args = params.get("arguments", {})
             validate(args, definition["inputSchema"])
-            summary, payload = function(studio, **args)
+            meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else None
+            if name in ("open_latex_studio", "latex_studio_app_get_state") and meta is not None:
+                summary, payload = function(studio, **args, _meta=meta)
+            else:
+                summary, payload = function(studio, **args)
             return {"content": [{"type": "text", "text": summary}], "structuredContent": payload}
         except Exception as exc:
             return {"content": [{"type": "text", "text": str(exc) or type(exc).__name__}], "isError": True}
@@ -1133,6 +1347,9 @@ def error_response(request_id, code, message):
 
 
 def handle(studio, request):
+    if _is_rpc_response(request):
+        studio.resolve_client_response(request)
+        return None
     if not isinstance(request, dict):
         return error_response(None, -32600, "Invalid request")
     request_id = request.get("id")
@@ -1141,7 +1358,11 @@ def handle(studio, request):
         return error_response(None, -32600, "Invalid request ID")
     if request.get("jsonrpc") != "2.0" or not isinstance(method, str):
         return error_response(request_id, -32600, "Invalid request")
-    if "id" not in request or method == "notifications/initialized":
+    if "id" not in request:
+        if method == "notifications/roots/list_changed":
+            studio.invalidate_roots()
+        return None
+    if method == "notifications/initialized":
         return None
     try:
         params = request.get("params", {})
@@ -1169,7 +1390,7 @@ def main():
                 output.flush()
 
     with redirect_stdout(sys.stderr):
-        studio = Studio(data_dir())
+        studio = Studio(data_dir(), rpc_sender=write)
 
         def invalid_number(value):
             raise ValueError(f"Invalid JSON number: {value}")
@@ -1178,12 +1399,7 @@ def main():
             parsed = float(value)
             return parsed if math.isfinite(parsed) else invalid_number(value)
 
-        def process(row):
-            try:
-                request = json.loads(row.decode("utf-8"), parse_constant=invalid_number, parse_float=finite_float)
-            except (ValueError, UnicodeError):
-                write(error_response(None, -32700, "Parse error"))
-                return
+        def process_message(request):
             if isinstance(request, list) and request:
                 responses = [response for item in request if (response := handle(studio, item)) is not None]
                 write(responses or None)
@@ -1193,8 +1409,22 @@ def main():
         try:
             with ThreadPoolExecutor(max_workers=6) as executor:
                 for row in sys.stdin.buffer:
-                    if row.strip():
-                        executor.submit(process, row)
+                    if not row.strip():
+                        continue
+                    try:
+                        parsed = json.loads(row.decode("utf-8"), parse_constant=invalid_number, parse_float=finite_float)
+                    except (ValueError, UnicodeError):
+                        executor.submit(write, error_response(None, -32700, "Parse error"))
+                        continue
+                    if _is_rpc_response(parsed):
+                        studio.resolve_client_response(parsed)
+                        continue
+                    if (isinstance(parsed, dict) and parsed.get("jsonrpc") == "2.0"
+                            and parsed.get("method") == "notifications/roots/list_changed"
+                            and "id" not in parsed):
+                        studio.invalidate_roots()
+                        continue
+                    executor.submit(process_message, parsed)
         finally:
             studio.close()
 

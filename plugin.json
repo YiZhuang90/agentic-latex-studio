@@ -5,8 +5,8 @@
   "version": "1.0.0",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Open main_v2.tex in LaTeX Studio and check compilation diagnostics.",
+    "Open the current LaTeX paper in LaTeX Studio and check compilation diagnostics.",
     "Compile the paper and jump to the section we just edited.",
-    "Generate a visual LaTeX diff between main.tex and main_v2.tex."
+    "Generate a visual LaTeX diff against an earlier revision."
   ]
 }

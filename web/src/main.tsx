@@ -42,8 +42,22 @@ const projectTemplates = {
   report: "长篇报告 / 学位论文 (Report)",
 };
 type ProjectTemplate = keyof typeof projectTemplates;
+type OpenedProjectInfo = {
+  project_dir?: string;
+  project_name?: string;
+  main_tex?: string;
+  main_tex_abs?: string;
+  main_rel?: string;
+};
 type ProjectResult =
-  | { status: "opened"; workspace_dir: string; tex_path: string }
+  | {
+      status: "opened";
+      workspace_dir?: string;
+      tex_path?: string;
+      project?: OpenedProjectInfo;
+      compile_error?: string | null;
+      state?: StudioState;
+    }
   | { status: "choose_main"; workspace_dir: string; candidates: string[] };
 const checkpointKinds = {
   agent: ["Agent 改稿", "accent"],
@@ -72,6 +86,123 @@ const superpowerInfos: Record<string, { title: string; desc: string }> = {
 };
 const manualOption = "__manual_path__";
 const unresolved = (entry: Annotation) => entry.status !== "resolved" && !entry.resolved;
+
+function cleanPathInput(raw: string): string {
+  let value = raw.trim();
+  while (
+    value.length >= 2 &&
+    ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))
+  ) {
+    value = value.slice(1, -1).trim();
+  }
+  return value;
+}
+
+function isAbsolutePath(value: string): boolean {
+  return /^([A-Za-z]:|\\\\|\/\/|\/|~(?:$|[\\/]))/.test(value);
+}
+
+function joinPath(base: string, rel: string): string {
+  const sep = base.includes("\\") && !base.includes("/") ? "\\" : "/";
+  const cleanBase = base.replace(/[\\/]+$/, "");
+  const cleanRel = rel.replace(/^(?:\.[\\/])+/, "").replace(/[\\/]+/g, sep);
+  if (!cleanRel || cleanRel === ".") return cleanBase || base;
+  return `${cleanBase}${sep}${cleanRel}`;
+}
+
+function resolveWorkspacePath(raw: string, base?: string): string {
+  const cleaned = cleanPathInput(raw);
+  if (!cleaned) return "";
+  if (!base || isAbsolutePath(cleaned)) return cleaned;
+  return joinPath(base, cleaned);
+}
+
+function parentDirOf(path: string): string {
+  const cleaned = cleanPathInput(path).replace(/[\\/]+$/, "");
+  const idx = Math.max(cleaned.lastIndexOf("\\"), cleaned.lastIndexOf("/"));
+  if (idx < 0) return "";
+  if (idx === 2 && /^[A-Za-z]:/.test(cleaned)) return cleaned.slice(0, 3);
+  return idx === 0 ? cleaned[0] : cleaned.slice(0, idx);
+}
+
+function resolveBrowseDir(raw: string, fallback?: string): string {
+  const resolved = resolveWorkspacePath(raw, fallback);
+  if (!resolved) return fallback ?? "";
+  if (/\.tex$/i.test(resolved)) return parentDirOf(resolved) || fallback || "";
+  return resolved;
+}
+
+function normalizeCmpPath(path: string): string {
+  return cleanPathInput(path).replace(/[\\/]+$/, "").replace(/\\/g, "/").toLowerCase();
+}
+
+function samePath(a?: string | null, b?: string | null): boolean {
+  return Boolean(a && b && normalizeCmpPath(a) === normalizeCmpPath(b));
+}
+
+function isSubPath(child?: string | null, parent?: string | null): boolean {
+  if (!child || !parent) return false;
+  const c = normalizeCmpPath(child);
+  const p = normalizeCmpPath(parent);
+  return c === p || c.startsWith(`${p}/`);
+}
+
+function normalizeHostPath(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const cleaned = cleanPathInput(raw);
+  if (!cleaned) return undefined;
+  if (cleaned.startsWith("file://")) {
+    try {
+      const url = new URL(cleaned);
+      if (url.protocol !== "file:") return undefined;
+      let path = decodeURIComponent(url.pathname);
+      if (/^\/[A-Za-z]:/.test(path)) path = path.slice(1).replace(/\//g, "\\");
+      return path || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return cleaned;
+}
+
+function isExcludedHostWorkspace(path?: string): boolean {
+  if (!path) return false;
+  const normalized = normalizeCmpPath(path);
+  if (!normalized) return false;
+  return (
+    /\/\.gemini\/(?:[^/]+\/)*plugins(?:\/|$)/.test(normalized)
+    || /\/latex-studio(?:\/server)?$/.test(normalized)
+  );
+}
+
+function extractHostWorkspace(context: unknown): string | undefined {
+  if (!context || typeof context !== "object") return undefined;
+  const keys = ["workspaceDir", "workspace_dir", "projectDir", "project_dir", "workspaceRoot", "workspace_root", "cwd", "rootUri", "workspaceUri", "uri", "path"];
+  const readObj = (obj: unknown, allowGenericKeys = false): string | undefined => {
+    if (!obj || typeof obj !== "object") return undefined;
+    const rec = obj as Record<string, unknown>;
+    const activeKeys = allowGenericKeys ? keys : keys.slice(0, -2);
+    for (const key of activeKeys) {
+      const resolved = normalizeHostPath(rec[key]);
+      if (resolved && !isExcludedHostWorkspace(resolved)) return resolved;
+    }
+    return undefined;
+  };
+  const record = context as Record<string, unknown>;
+  const direct = readObj(record)
+    ?? readObj(record.workspace, true)
+    ?? readObj(record.project, true)
+    ?? readObj(record.toolInfo);
+  if (direct) return direct;
+  if (Array.isArray(record.roots) && record.roots.length === 1) {
+    const root = record.roots[0];
+    const resolved = typeof root === "string"
+      ? normalizeHostPath(root)
+      : readObj(root, true);
+    if (resolved && !isExcludedHostWorkspace(resolved)) return resolved;
+  }
+  return undefined;
+}
 
 function syncTheme() {
   const context = app.getHostContext();
@@ -103,9 +234,11 @@ function Studio() {
   const latest = useRef<StudioState | undefined>(undefined);
   const [ready, setReady] = useState(false);
   const [capabilities, setCapabilities] = useState({ message: false, context: false, links: false });
-  const [feedback, setFeedback] = useState<{ text: string; error?: boolean }>();
+  const [feedback, setFeedback] = useState<{ text: string; error?: boolean; warning?: boolean }>();
   const [bubbleOpen, setBubbleOpen] = useState(false);
   const [working, setWorking] = useState(false);
+  const [browsing, setBrowsing] = useState(false);
+  const browseSeq = useRef(0);
   const [compileMenuOpen, setCompileMenuOpen] = useState(false);
   const [dialog, setDialog] = useState<"open_project" | "create_project" | "path" | "diff">();
   const [pathInput, setPathInput] = useState("");
@@ -177,6 +310,12 @@ function Studio() {
   const pending = annotations.filter(unresolved);
   const workspaceDir = state?.workspace_dir ?? selectedDoc.current.workspace;
   const files = workspaceDir ? (state?.available_tex_files ?? []) : [];
+  const matchingProjects = useMemo(() => {
+    if (!workspaceDir) return [];
+    return (state?.projects ?? []).filter(project =>
+      samePath(project.project_dir, workspaceDir) || isSubPath(project.project_dir, workspaceDir)
+    );
+  }, [state?.projects, workspaceDir]);
 
   function report(error: unknown, prefix: string) {
     setBubbleOpen(false);
@@ -222,9 +361,10 @@ function Studio() {
     let fallback: number | undefined;
     let polling = false;
     app.ontoolinput = ({ arguments: args }) => {
-      workspace = typeof args?.workspace_dir === "string" ? args.workspace_dir : undefined;
-      if (typeof args?.tex_path === "string" && args.tex_path.trim()) {
-        selectedDoc.current = { path: args.tex_path.trim(), mode: "normal", workspace };
+      const nextWs = typeof args?.workspace_dir === "string" ? cleanPathInput(args.workspace_dir) : "";
+      workspace = nextWs || undefined;
+      if (typeof args?.tex_path === "string" && cleanPathInput(args.tex_path)) {
+        selectedDoc.current = { path: cleanPathInput(args.tex_path), mode: "normal", workspace };
       } else if (workspace) {
         selectedDoc.current = { mode: "normal", workspace };
       }
@@ -234,7 +374,8 @@ function Studio() {
       if (isError) setFeedback({ text: "Agent 发起的操作失败，请检查诊断或重试。", error: true });
       const compact = structuredContent as Partial<StudioState> | undefined;
       if (compact && "workspace_dir" in compact) {
-        workspace = compact.workspace_dir ?? undefined;
+        const nextWs = typeof compact.workspace_dir === "string" ? cleanPathInput(compact.workspace_dir) : "";
+        workspace = nextWs || undefined;
         selectedDoc.current = {
           path: compact.active_doc?.tex_path,
           mode: compact.active_doc?.doc_mode ?? "normal",
@@ -247,13 +388,32 @@ function Studio() {
       }
       if (connected) void refresh("interactive", workspace).catch(error => report(error, "读取文档失败"));
     };
-    app.onhostcontextchanged = syncTheme;
+    app.onhostcontextchanged = () => {
+      syncTheme();
+      if (!workspace && !selectedDoc.current.workspace) {
+        const hostWs = extractHostWorkspace(app.getHostContext());
+        if (hostWs) {
+          workspace = hostWs;
+          selectedDoc.current = { ...selectedDoc.current, workspace: hostWs };
+          if (connected && !operation.current) {
+            void refresh("interactive", hostWs).catch(error => report(error, "读取文档失败"));
+          }
+        }
+      }
+    };
     void (async () => {
       try {
         await app.connect();
         if (!live) return;
         connected = true;
         syncTheme();
+        if (!workspace && !selectedDoc.current.workspace) {
+          const hostWs = extractHostWorkspace(app.getHostContext());
+          if (hostWs) {
+            workspace = hostWs;
+            selectedDoc.current = { ...selectedDoc.current, workspace: hostWs };
+          }
+        }
         const caps = app.getHostCapabilities();
         setCapabilities({ message: !!caps?.message, context: !!caps?.updateModelContext, links: !!caps?.openLinks });
         setReady(true);
@@ -364,7 +524,7 @@ function Studio() {
     if (!frame || !node) return;
     const bounds = node.getBoundingClientRect();
     const container = frame.getBoundingClientRect();
-    const dimensions = latest.current?.active_doc?.page_sizes_bp[target - 1];
+    const dimensions = latest.current?.active_doc?.page_sizes_bp?.[target - 1];
     const ratio = dimensions ? bounds.width / dimensions[0] : 1;
     const top = frame.scrollTop + bounds.top - container.top;
     const left = frame.scrollLeft + bounds.left - container.left;
@@ -388,7 +548,7 @@ function Studio() {
 
   useLayoutEffect(() => {
     const focus: Focus | null | undefined = state?.focus_target;
-    if (!focus || focus.seq <= lastFocus.current || !doc || focus.build_id !== doc.build_id || !doc.page_sizes_bp[focus.page - 1]) return;
+    if (!focus || focus.seq <= lastFocus.current || !doc || focus.build_id !== doc.build_id || !doc.page_sizes_bp?.[focus.page - 1]) return;
     lastFocus.current = focus.seq;
     setAgentNote(focus.note);
     highlight(focus.build_id, focus.page, focus.rects_bp);
@@ -403,7 +563,13 @@ function Studio() {
   useEffect(() => setPageInput(String(page)), [page]);
 
   useEffect(() => {
-    if (!feedback || feedback.error || bubbleOpen) return;
+    if (dialog === "open_project" && workspaceDir && !projectPath && !mainChoices) {
+      setProjectPath(workspaceDir);
+    }
+  }, [dialog, workspaceDir]);
+
+  useEffect(() => {
+    if (!feedback || feedback.error || feedback.warning || bubbleOpen) return;
     const timer = window.setTimeout(() => setFeedback(undefined), 4800);
     return () => window.clearTimeout(timer);
   }, [feedback, bubbleOpen]);
@@ -507,15 +673,19 @@ function Studio() {
   }
 
   function showOpenProject() {
-    setProjectPath("");
+    browseSeq.current++;
+    setBrowsing(false);
+    setProjectPath(workspaceDir ?? "");
     setMainChoices(undefined);
     setFeedback(undefined);
     setDialog("open_project");
   }
 
-  function showCreateProject(initializeHere = false) {
+  function showCreateProject(initializeHere = false, targetDir?: string) {
+    browseSeq.current++;
+    setBrowsing(false);
     setUseExistingDir(initializeHere);
-    setParentDir(initializeHere ? workspaceDir ?? "" : "");
+    setParentDir(initializeHere ? cleanPathInput(targetDir ?? workspaceDir ?? "") : "");
     setProjectName("");
     setPaperTitle("");
     setTemplate("article");
@@ -529,15 +699,29 @@ function Studio() {
   }
 
   function browseFolder(initialDir: string, select: (path: string) => void) {
-    void run("选择文件夹失败", async () => {
-      const result = await scheduler.call<{ path: string }>(tool.project, {
-        action: "pick_folder", project_dir: initialDir,
-      });
+    if (browsing || operation.current) return;
+    const reqId = ++browseSeq.current;
+    setBrowsing(true);
+    setFeedback(undefined);
+    void scheduler.call<{ path?: string; cancelled?: boolean; error?: string }>(tool.project, {
+      action: "pick_folder", project_dir: initialDir,
+    }).then(result => {
+      if (browseSeq.current !== reqId) return;
+      if (result.error) {
+        report(new Error(result.error), "选择文件夹失败");
+        return;
+      }
       if (result.path) select(result.path);
+    }).catch(error => {
+      if (browseSeq.current === reqId) report(error, "选择文件夹失败");
+    }).finally(() => {
+      if (browseSeq.current === reqId) setBrowsing(false);
     });
   }
 
   function changeProject(args: Record<string, unknown>, errorMessage: string) {
+    browseSeq.current++;
+    setBrowsing(false);
     void run(errorMessage, async () => {
       const result = await scheduler.call<ProjectResult>(tool.project, args);
       if (result.status === "choose_main") {
@@ -546,17 +730,42 @@ function Studio() {
         setDialog("open_project");
         return;
       }
-      selectedDoc.current = { path: result.tex_path, mode: "normal", workspace: result.workspace_dir };
+      const nextWorkspace = result.project?.project_dir ?? result.workspace_dir ?? result.state?.workspace_dir ?? undefined;
+      const nextPath = result.project?.main_tex_abs ?? result.tex_path ?? result.state?.active_doc?.tex_path ?? result.project?.main_tex;
+      selectedDoc.current = {
+        path: nextPath,
+        mode: result.state?.active_doc?.doc_mode ?? "normal",
+        workspace: nextWorkspace,
+      };
       setDialog(undefined);
+      setMainChoices(undefined);
+      if (
+        result.state &&
+        (!result.state.active_doc?.build_id ||
+          (Array.isArray(result.state.active_doc.page_sizes_bp) && Array.isArray(result.state.outline)))
+      ) {
+        publish(result.state);
+      }
       await refresh();
-      if ((latest.current?.diagnostics?.error_count ?? 0) > 0) {
+      if (result.compile_error) {
+        setFeedback({ text: `项目已绑定，但初始编译未完成：${result.compile_error}`, warning: true });
+      } else if ((latest.current?.diagnostics?.error_count ?? 0) > 0) {
         setFeedback({ text: latest.current?.diagnostics?.first_error?.message ?? "编译失败，请查看诊断。", error: true });
+      } else if (nextWorkspace) {
+        setFeedback({ text: `已打开并绑定项目「${filename(nextWorkspace)}」` });
       }
     });
   }
 
   function openProject(directory: string, main?: string) {
-    changeProject({ action: "open_project", project_dir: directory, ...(main && { main_tex: main }) }, "打开项目失败");
+    const resolvedDir = resolveWorkspacePath(directory, workspaceDir);
+    const cleanedMain = main ? cleanPathInput(main) : undefined;
+    changeProject({
+      action: "open_project",
+      project_dir: resolvedDir,
+      ...(cleanedMain && { main_tex: cleanedMain }),
+      ...(workspaceDir && { workspace_dir: workspaceDir }),
+    }, "打开项目失败");
   }
 
   function createCheckpoint(path: string) {
@@ -843,13 +1052,21 @@ function Studio() {
     </TooltipTrigger><TooltipContent>{label}</TooltipContent></Tooltip>;
   const hasNotice = !!(feedback || agentNote || loadingSelection);
   const isErrorNotice = !!feedback?.error;
+  const isWarningNotice = !isErrorNotice && !!feedback?.warning;
   const noticeSummary = feedback?.error
     ? "报错提示"
-    : loadingSelection
-      ? "定位源码…"
-      : feedback
-        ? feedback.text.replace(/[。！!]+$/, "")
-        : "Agent 定位";
+    : feedback?.warning
+      ? "编译提示"
+      : loadingSelection
+        ? "定位源码…"
+        : feedback
+          ? feedback.text.replace(/[。！!]+$/, "")
+          : "Agent 定位";
+  const canInitEmptyOpenDir = Boolean(
+    feedback?.error
+    && /documentclass|未找到.*主文件/i.test(feedback.text)
+    && cleanPathInput(projectPath)
+  );
   const maxDrawerWidth = Math.max(220, Math.min(680, Math.floor(bodySize.width * 0.65)));
   const maxDrawerHeight = Math.max(150, Math.floor(bodySize.height * 0.72));
   const effectiveDrawerWidth = Math.min(Math.max(drawerWidth, 200), maxDrawerWidth);
@@ -880,7 +1097,7 @@ function Studio() {
       <header className="shrink-0 border-b border-border bg-card px-3 py-1.5">
         <div className="flex flex-wrap items-center gap-1.5">
           <Select disabled={unavailable || building} value={doc?.tex_path ?? ""} onValueChange={value => {
-            if (value === manualOption) { setPathInput(doc?.tex_path ?? ""); setDialog("path"); }
+            if (value === manualOption) { setPathInput(doc?.tex_path ?? ""); setFeedback(undefined); setDialog("path"); }
             else if (value === "__open_project__") showOpenProject();
             else if (value === "__create_project__") showCreateProject();
             else compile({ tex_path: value, doc_mode: "normal" });
@@ -896,13 +1113,13 @@ function Studio() {
           </Select>
           <Tabs value={doc?.doc_mode ?? "normal"} onValueChange={value => {
             if (!doc) return;
-            if (value === "diff") { setComparison(""); setDialog("diff"); }
+            if (value === "diff") { setComparison(""); setFeedback(undefined); setDialog("diff"); }
             else compile({ tex_path: doc.tex_path, doc_mode: "normal" });
           }}>
             <TabsList aria-label="文档视图">
               <TabsTrigger value="normal" disabled={!doc || unavailable || building}>正文</TabsTrigger>
               <TabsTrigger value="diff" disabled={!doc || unavailable || building} onClick={() => {
-                if (doc?.doc_mode === "diff") { setComparison(""); setDialog("diff"); }
+                if (doc?.doc_mode === "diff") { setComparison(""); setFeedback(undefined); setDialog("diff"); }
               }}>Diff 对比</TabsTrigger>
             </TabsList>
           </Tabs>
@@ -1043,13 +1260,34 @@ function Studio() {
             {icon("关闭查找", <X />, () => setSearchOpen(false), false, undefined, true)}
           </form>}
           <main ref={viewport} onScroll={onScroll} aria-label="PDF 预览" className="min-h-0 min-w-0 flex-1 overflow-auto bg-muted">
-            {!doc?.build_id ? <div className="grid min-h-full place-items-center px-5 py-6">
+            {!doc?.build_id || !Array.isArray(doc.page_sizes_bp) ? <div className="grid min-h-full place-items-center px-5 py-6">
               <Card className="w-full max-w-lg">
-                <CardHeader className="text-center"><BookOpen aria-hidden className="mx-auto mb-3 size-7 text-primary" />{building ? "正在编译项目 PDF…" : "LaTeX Studio"}</CardHeader>
+                <CardHeader className="text-center">
+                  <BookOpen aria-hidden className="mx-auto mb-3 size-7 text-primary" />
+                  {building ? "正在编译项目 PDF…" : doc ? projectLabel(doc.tex_path) : "LaTeX Studio"}
+                </CardHeader>
                 <CardContent className="space-y-3 text-sm text-muted-foreground">
                   {!ready ? <p className="text-center">{feedback?.error ? "无法连接宿主" : "正在连接 LaTeX Studio…"}</p>
-                    : building ? <p className="text-center">正在生成 PDF 预览，请稍候。</p>
-                    : workspaceDir && files.length > 0 ? <>
+                    : building || doc?.build_id ? <p className="text-center">正在生成 PDF 预览，请稍候。</p>
+                    : doc ? <>
+                      <p className="break-all text-center text-xs" title={doc.tex_path}>
+                        已绑定项目：{workspaceDir ? `${filename(workspaceDir)} · ` : ""}{filename(doc.tex_path)}
+                      </p>
+                      {diagnostics?.first_error?.message ? (
+                        <Alert variant="error">{diagnostics.first_error.message}</Alert>
+                      ) : (feedback?.error || feedback?.warning) ? (
+                        <Alert variant={feedback.error ? "error" : "warning"}>{feedback.text}</Alert>
+                      ) : (
+                        <p className="text-center">项目已绑定，尚未生成 PDF 预览，可立即编译查看。</p>
+                      )}
+                      <div className="flex flex-wrap justify-center gap-2">
+                        <Button disabled={unavailable || building} onClick={() => compileCurrent(false)}>立即编译</Button>
+                        {(diagnostics?.error_count ?? 0) > 0 && (
+                          <Button variant="outline" onClick={() => openDrawer("diagnostics")}>查看诊断</Button>
+                        )}
+                        <Button variant="outline" disabled={unavailable} onClick={showOpenProject}>打开项目</Button>
+                      </div>
+                    </> : workspaceDir && files.length > 0 ? <>
                       <p>{state?.has_project_file ? "选择要打开的主文档" :
                         `选择「${filename(workspaceDir)}」的主文档（将创建 .latex-studio.json 供后续会话自动挂载）：`}</p>
                       <div className="max-h-56 space-y-1 overflow-auto rounded-md border border-border bg-background p-1.5">
@@ -1075,10 +1313,10 @@ function Studio() {
                       <Button disabled={unavailable} onClick={showOpenProject}><FolderOpen className="size-4" />打开项目</Button>
                       <Button variant="outline" disabled={unavailable} onClick={() => showCreateProject()}><FolderPlus className="size-4" />新建项目</Button>
                     </div>
-                    {!!state?.projects?.length && <div className="space-y-2 border-t border-border pt-3">
-                      <p className="text-xs font-medium">已关联的 LaTeX 项目</p>
+                    {!!matchingProjects.length && <div className="space-y-2 border-t border-border pt-3">
+                      <p className="text-xs font-medium">当前工作区已关联项目</p>
                       <div className="max-h-56 divide-y divide-border overflow-auto">
-                        {state.projects.map(project => (
+                        {matchingProjects.map(project => (
                           <div key={project.project_dir} className="flex items-center justify-between gap-3 py-2">
                             <div className="min-w-0">
                               <div className="flex flex-wrap items-center gap-2">
@@ -1103,10 +1341,10 @@ function Studio() {
                 </CardContent>
               </Card>
             </div> : <div className="mx-auto flex w-max min-w-full flex-col items-center gap-4 p-4 pb-16">
-            {doc.page_sizes_bp.map((size, index) => {
+            {(doc.page_sizes_bp ?? []).map((size, index) => {
               const target = index + 1;
               const currentAnchor = grounded?.page === target && grounded.document === doc.tex_path ? grounded : undefined;
-              return <PdfPageSurface key={`${doc.tex_path}:${target}`} build={doc.build_id!} page={target} fingerprint={doc.page_fps[index]}
+              return <PdfPageSurface key={`${doc.tex_path}:${target}`} build={doc.build_id!} page={target} fingerprint={doc.page_fps?.[index] ?? ""}
                 size={size} baseWidth={base} zoom={zoom} epoch={epoch} viewport={viewport} scheduler={scheduler}
                 words={state?.text_layer?.[index] ?? emptyWords} boxMode={boxMode} interactive={!working}
                 matches={searchOverlays.get(target) ?? []}
@@ -1323,24 +1561,26 @@ function Studio() {
                     <PopoverTrigger asChild>
                       <button
                         type="button"
-                        aria-label={isErrorNotice ? "查看报错详情" : "查看通知详情"}
+                        aria-label={isErrorNotice ? "查看报错详情" : isWarningNotice ? "查看编译提示" : "查看通知详情"}
                         className={cn(
                           "inline-flex max-w-48 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium shadow-lg backdrop-blur-md transition-colors focus-visible:outline-2 focus-visible:outline-ring",
                           isErrorNotice
                             ? "border-destructive/65 bg-destructive/15 text-destructive hover:bg-destructive/25 dark:bg-destructive/25 dark:text-red-300"
-                            : agentNote
-                              ? "border-primary/60 bg-primary/15 text-primary hover:bg-primary/25"
-                              : "border-emerald-500/55 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 dark:text-emerald-300"
+                            : isWarningNotice
+                              ? "border-warning/65 bg-warning/15 text-warning hover:bg-warning/25"
+                              : agentNote
+                                ? "border-primary/60 bg-primary/15 text-primary hover:bg-primary/25"
+                                : "border-emerald-500/55 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 dark:text-emerald-300"
                         )}
                       >
-                        {isErrorNotice ? <AlertCircle className="size-3.5 shrink-0" /> : agentNote ? <Sparkles className="size-3.5 shrink-0" /> : <CheckCircle2 className="size-3.5 shrink-0" />}
+                        {(isErrorNotice || isWarningNotice) ? <AlertCircle className="size-3.5 shrink-0" /> : agentNote ? <Sparkles className="size-3.5 shrink-0" /> : <CheckCircle2 className="size-3.5 shrink-0" />}
                         <span className="truncate">{noticeSummary}</span>
                       </button>
                     </PopoverTrigger>
                     <PopoverContent side="top" align="end" collisionPadding={10} className="w-72 space-y-2.5 p-3 text-xs">
                       <div className="flex items-center justify-between gap-2">
-                        <span className={cn("font-semibold", isErrorNotice ? "text-destructive" : agentNote ? "text-primary" : "text-foreground")}>
-                          {isErrorNotice ? "操作 / 定位报错" : agentNote ? "Agent 定位说明" : "状态提示"}
+                        <span className={cn("font-semibold", isErrorNotice ? "text-destructive" : isWarningNotice ? "text-warning" : agentNote ? "text-primary" : "text-foreground")}>
+                          {isErrorNotice ? "操作 / 定位报错" : isWarningNotice ? "编译提示" : agentNote ? "Agent 定位说明" : "状态提示"}
                         </span>
                         <Button size="icon" variant="ghost" className="size-6" aria-label="清除通知" onClick={() => {
                           setFeedback(undefined);
@@ -1348,10 +1588,10 @@ function Studio() {
                           setBubbleOpen(false);
                         }}><X className="size-3.5" /></Button>
                       </div>
-                      {feedback && <p className={cn("leading-relaxed break-words", feedback.error ? "text-destructive" : "text-muted-foreground")}>{feedback.text}</p>}
+                      {feedback && <p className={cn("leading-relaxed break-words", feedback.error ? "text-destructive" : feedback.warning ? "text-warning" : "text-muted-foreground")}>{feedback.text}</p>}
                       {agentNote && <p className="leading-relaxed break-words text-muted-foreground">{agentNote}</p>}
                       {loadingSelection && <p className="text-muted-foreground">正在定位对应 LaTeX 源码…</p>}
-                      {isErrorNotice && (diagnostics?.error_count ?? 0) > 0 && (
+                      {(isErrorNotice || isWarningNotice) && (diagnostics?.error_count ?? 0) > 0 && (
                         <div className="flex justify-end pt-0.5">
                           <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => {
                             setBubbleOpen(false);
@@ -1476,7 +1716,7 @@ function Studio() {
               {(!historyPath || historyData?.entries.length === 0) && <p className="py-3 text-center text-xs text-muted-foreground">暂无版本记录。</p>}
             </div>}
             {tab === "outline" && <div className="space-y-1 p-3">
-              {!state?.outline.length && <p className="py-4 text-center text-muted-foreground">当前 PDF 没有大纲。</p>}
+              {!(state?.outline?.length) && <p className="py-4 text-center text-muted-foreground">当前 PDF 没有大纲。</p>}
               {formatOutline(state?.outline ?? []).map((item, i) =>
                 <Button key={i} variant="ghost" className="h-auto w-full justify-start gap-2 whitespace-normal py-2 text-left"
                   style={{ paddingInlineStart: 8 + item.level * 12 }}
@@ -1506,7 +1746,14 @@ function Studio() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={!!dialog} onOpenChange={open => { if (!open && !operation.current) setDialog(undefined); }}>
+      <Dialog open={!!dialog} onOpenChange={open => {
+        if (!open && !operation.current) {
+          browseSeq.current++;
+          setBrowsing(false);
+          setFeedback(undefined);
+          setDialog(undefined);
+        }
+      }}>
         <DialogContent onOpenAutoFocus={event => {
           if (dialog === "open_project" || dialog === "create_project") return;
           event.preventDefault();
@@ -1514,17 +1761,32 @@ function Studio() {
         }}>
           {dialog === "open_project" ? <>
             <DialogTitle>打开项目</DialogTitle>
-            <DialogDescription>选择论文所在的文件夹或输入主 .tex 文件路径。</DialogDescription>
+            <DialogDescription>
+              {workspaceDir
+                ? "选择论文所在的文件夹或输入主 .tex 文件路径。"
+                : "未检测到当前会话工作区，请选择文件夹或粘贴项目 / 主 .tex 文件路径。"}
+            </DialogDescription>
             <form className="grid gap-3" onSubmit={event => {
               event.preventDefault();
-              if (projectPath.trim()) openProject(projectPath.trim());
+              const cleaned = cleanPathInput(projectPath);
+              if (cleaned) openProject(cleaned);
             }}>
               <Label htmlFor="project-folder">项目文件夹</Label>
               <div className="flex gap-2">
-                <Input id="project-folder" value={projectPath} placeholder={"D:\\Projects\\Puff"} disabled={working}
-                  onChange={event => { setProjectPath(event.target.value); setMainChoices(undefined); }} />
-                <Button type="button" variant="outline" disabled={working} onClick={() => browseFolder(
-                  projectPath.trim() || workspaceDir || "", path => { setProjectPath(path); setMainChoices(undefined); })}>浏览…</Button>
+                <Input id="project-folder" value={projectPath} placeholder="输入项目文件夹或主 .tex 文件路径" disabled={working}
+                  onChange={event => {
+                    browseSeq.current++;
+                    setBrowsing(false);
+                    setProjectPath(event.target.value);
+                    setMainChoices(undefined);
+                    setFeedback(undefined);
+                  }} />
+                <Button type="button" variant="outline" disabled={working || browsing} onClick={() => browseFolder(
+                  resolveBrowseDir(projectPath, workspaceDir), path => {
+                    setProjectPath(path);
+                    setMainChoices(undefined);
+                    setFeedback(undefined);
+                  })}>{browsing ? "选择中…" : "浏览…"}</Button>
               </div>
               {mainChoices && <div className="space-y-2 text-sm">
                 <p>检测到多个主文档，请选择默认挂载的 .tex（将写入 .latex-studio.json）：</p>
@@ -1535,18 +1797,32 @@ function Studio() {
                   </Button>)}
                 </div>
               </div>}
-              {feedback?.error && <Alert variant="error">{feedback.text}</Alert>}
-              {!mainChoices && <Button type="submit" disabled={working || !projectPath.trim()}>打开并绑定项目</Button>}
+              {feedback && <Alert variant={feedback.error ? "error" : feedback.warning ? "warning" : "default"}>{feedback.text}</Alert>}
+              {canInitEmptyOpenDir && (
+                <Button type="button" variant="outline" disabled={working} onClick={() => {
+                  const targetDir = resolveBrowseDir(projectPath, workspaceDir) || cleanPathInput(projectPath);
+                  showCreateProject(true, targetDir);
+                }}>在此目录初始化新论文</Button>
+              )}
+              {!mainChoices && <Button type="submit" disabled={working || !cleanPathInput(projectPath)}>打开并绑定项目</Button>}
+              {!workspaceDir && capabilities.message && (
+                <Button type="button" size="sm" variant="ghost" className="justify-self-start px-2 text-xs text-muted-foreground" disabled={working}
+                  onClick={() => send("请调用 open_latex_studio 并传入当前会话的 workspace_dir（不要跨项目传其他目录的 tex_path）：若该目录下已有 .latex-studio.json 则自动挂载，否则保持未关联状态。")}>
+                  检测当前对话所在工作区
+                </Button>
+              )}
             </form>
           </> : dialog === "create_project" ? <>
             <DialogTitle>新建论文项目</DialogTitle>
             <DialogDescription>选择存放目录和排版模板，创建后即可预览 PDF。</DialogDescription>
             <form className="grid gap-3" onSubmit={event => {
               event.preventDefault();
-              if (!parentDir.trim() || (!useExistingDir && !projectName.trim())) return;
+              const resolvedParent = resolveWorkspacePath(parentDir, workspaceDir);
+              if (!resolvedParent || (!useExistingDir && !projectName.trim())) return;
               changeProject({
-                action: "create_project", parent_dir: parentDir.trim(), project_name: projectName.trim(),
+                action: "create_project", parent_dir: resolvedParent, project_name: projectName.trim(),
                 paper_title: paperTitle.trim(), template, target_journal: projectJournal.trim(), use_existing_dir: useExistingDir,
+                ...(workspaceDir && { workspace_dir: workspaceDir }),
               }, "创建项目失败");
             }}>
               {useExistingDir ? <div className="space-y-2 rounded-md border border-border bg-muted/50 p-3">
@@ -1555,13 +1831,21 @@ function Studio() {
                   onClick={() => setUseExistingDir(false)}>改为创建子文件夹</Button>
               </div> : <>
                 <Label htmlFor="project-name">项目文件夹名称</Label>
-                <Input id="project-name" value={projectName} onChange={event => setProjectName(event.target.value)}
+                <Input id="project-name" value={projectName} onChange={event => { setProjectName(event.target.value); setFeedback(undefined); }}
                   placeholder="例如：CurvedPipe-2027" disabled={working} />
                 <Label htmlFor="project-parent">存放目录</Label>
                 <div className="flex gap-2">
-                  <Input id="project-parent" value={parentDir} onChange={event => setParentDir(event.target.value)} disabled={working} />
-                  <Button type="button" variant="outline" disabled={working}
-                    onClick={() => browseFolder(parentDir.trim(), setParentDir)}>浏览…</Button>
+                  <Input id="project-parent" value={parentDir} onChange={event => {
+                    browseSeq.current++;
+                    setBrowsing(false);
+                    setParentDir(event.target.value);
+                    setFeedback(undefined);
+                  }} disabled={working} />
+                  <Button type="button" variant="outline" disabled={working || browsing}
+                    onClick={() => browseFolder(resolveBrowseDir(parentDir, workspaceDir), path => {
+                      setParentDir(path);
+                      setFeedback(undefined);
+                    })}>{browsing ? "选择中…" : "浏览…"}</Button>
                 </div>
               </>}
               <Label htmlFor="paper-title">论文标题（可选）</Label>
@@ -1578,7 +1862,7 @@ function Studio() {
               <Input id="project-journal" value={projectJournal} onChange={event => setProjectJournal(event.target.value)}
                 placeholder="如 JFM、PRL、IEEE…" disabled={working} />
               {feedback?.error && <Alert variant="error">{feedback.text}</Alert>}
-              <Button type="submit" disabled={working || !parentDir.trim() || (!useExistingDir && !projectName.trim())}>创建项目并编译</Button>
+              <Button type="submit" disabled={working || !cleanPathInput(parentDir) || (!useExistingDir && !projectName.trim())}>创建项目并编译</Button>
             </form>
           </> : dialog === "diff" ? <>
             <DialogTitle>Diff 对比</DialogTitle>
@@ -1587,12 +1871,12 @@ function Studio() {
               event.preventDefault();
               if (doc && comparison.trim()) compile({ tex_path: doc.tex_path, doc_mode: "diff", old_target: comparison.trim(), full_clean: false });
             }}>
-              <Select disabled={working || !files.some(file => file !== doc?.tex_path)} onValueChange={setComparison}>
+              <Select disabled={working || !files.some(file => file !== doc?.tex_path)} onValueChange={value => { setComparison(value); setFeedback(undefined); }}>
                 <SelectTrigger aria-label="选择对比文件"><SelectValue placeholder="从工作区选择对比文件" /></SelectTrigger>
                 <SelectContent>{files.filter(file => file !== doc?.tex_path).map(file => <SelectItem key={file} value={file}>{filename(file)}</SelectItem>)}</SelectContent>
               </Select>
               <Label htmlFor="comparison">文件路径或 Git 修订版本</Label>
-              <Input id="comparison" placeholder="HEAD:main_v2.tex" value={comparison} onChange={event => setComparison(event.target.value)} disabled={working} />
+              <Input id="comparison" placeholder="HEAD:main_v2.tex" value={comparison} onChange={event => { setComparison(event.target.value); setFeedback(undefined); }} disabled={working} />
               {feedback?.error && <Alert variant="error">{feedback.text}</Alert>}
               <Button type="submit" disabled={working || !comparison.trim()}>{working ? "正在生成…" : "生成对比"}</Button>
             </form>
@@ -1601,12 +1885,13 @@ function Studio() {
             <DialogDescription>输入工作区相对路径或完整路径。</DialogDescription>
             <form className="grid gap-3" onSubmit={event => {
               event.preventDefault();
-              if (pathInput.trim()) compile({ tex_path: pathInput.trim(), doc_mode: "normal" });
+              const cleaned = cleanPathInput(pathInput);
+              if (cleaned) compile({ tex_path: cleaned, doc_mode: "normal" });
             }}>
               <Label htmlFor="tex-path">.tex 文件路径</Label>
-              <Input id="tex-path" value={pathInput} onChange={event => setPathInput(event.target.value)} placeholder="main.tex" disabled={working} />
+              <Input id="tex-path" value={pathInput} onChange={event => { setPathInput(event.target.value); setFeedback(undefined); }} placeholder="main.tex" disabled={working} />
               {feedback?.error && <Alert variant="error">{feedback.text}</Alert>}
-              <Button type="submit" disabled={working || !pathInput.trim()}>{working ? "正在打开…" : "打开文件"}</Button>
+              <Button type="submit" disabled={working || !cleanPathInput(pathInput)}>{working ? "正在打开…" : "打开文件"}</Button>
             </form>
           </>}
         </DialogContent>

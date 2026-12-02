@@ -26,7 +26,7 @@ from server.compiler import Compiler, aux_hash, bibliography_key
 from server.differ import python_diff, tokenize
 from server.log_parser import parse_log
 from server.layout_guard import alert_delta, analyze_layout
-from server.mcp_server import RESOURCE, Studio, data_dir
+from server.mcp_server import RESOURCE, Studio, _is_excluded_workspace, _uri_or_path_to_dir, data_dir, TOOLS
 from server.projects import MANIFEST_NAME, ProjectRegistry, find_project_root, read_manifest
 from server.superpowers import draft_markers, parse_tex_macros
 from server.renderer import Renderer
@@ -917,7 +917,12 @@ class ProjectHubTests(TemporaryCase):
             self.assertFalse(state["build_in_progress"])
             self.assertEqual(state["available_tex_files"], [])
             self.assertEqual(state["recent_tex_files"], [])
-            self.assertEqual(state["projects"][0]["project_dir"], str(project))
+            self.assertEqual(state["projects"], [])
+        unbound = self.studio.state(isolated=True)
+        self.assertIsNone(unbound["workspace_dir"])
+        self.assertIsNone(unbound["active_doc"])
+        self.assertEqual(unbound["recent_tex_files"], [])
+        self.assertEqual(unbound["projects"], [])
         self.assertEqual(self.studio.active, alternate)
 
     def test_app_switch_updates_main_for_next_session(self):
@@ -965,6 +970,224 @@ class ProjectHubTests(TemporaryCase):
                 (project / MANIFEST_NAME).write_text(json.dumps({**manifest, "main_tex": value}), encoding="utf-8")
                 self.assertIsNone(read_manifest(project))
                 self.assertEqual(self.studio.projects.list_projects(), [])
+
+    def test_open_and_state_never_leak_session_or_other_projects(self):
+        puff, _, puff_main = self.make_project_with_two_mains()
+        snap_id = "0123456789abcdef0123456789abcdef"
+        snap_dir = self.data / "snapshots" / snap_id
+        snap_dir.mkdir(parents=True)
+        make_pdf(snap_dir / "doc.pdf")
+        (self.data / "session.json").write_text(json.dumps({
+            "docs": {str(puff_main): {"snapshots": {"normal": snap_id}, "target_journal": "JFM"}}
+        }), encoding="utf-8")
+
+        fresh = self.new_session()
+        fresh.workspace = ROOT
+        _, opened = fresh.open(compile_if_needed=False)
+        self.assertIsNone(opened["active_doc"])
+        self.assertIsNone(opened["workspace_dir"])
+        self.assertEqual(opened["available_tex_files"], [])
+        self.assertEqual(opened["recent_tex_files"], [])
+        self.assertEqual(opened["projects"], [])
+        self.assertFalse(opened["has_project_file"])
+
+        plugin_dir = self.directory / ".gemini" / "config" / "plugins" / "latex-studio"
+        plugin_dir.mkdir(parents=True)
+        (plugin_dir / "main.tex").write_text(r"\documentclass{article}", encoding="utf-8")
+        self.assertTrue(_is_excluded_workspace(ROOT))
+        self.assertTrue(_is_excluded_workspace(plugin_dir))
+        fresh.workspace = plugin_dir
+        _, opened_plugin = fresh.open(compile_if_needed=False)
+        self.assertEqual(opened_plugin["available_tex_files"], [])
+        self.assertEqual(opened_plugin["projects"], [])
+
+        unrelated = self.directory / "OtherRepo"
+        unrelated.mkdir()
+        for isolated_state in (
+            fresh.state(isolated=True),
+            fresh.state(isolated=True, workspace_dir=str(unrelated)),
+        ):
+            self.assertIsNone(isolated_state["active_doc"])
+            self.assertEqual(isolated_state["recent_tex_files"], [])
+            self.assertEqual(isolated_state["projects"], [])
+
+        with self.assertRaisesRegex(ValueError, "Build snapshot is unavailable"):
+            fresh.resolve_snapshot("ffffffffffffffffffffffffffffffff")
+        other_tex = unrelated / "other.tex"
+        other_tex.write_text(r"\documentclass{article}", encoding="utf-8")
+        fresh.select(puff_main, "normal")
+        with self.assertRaisesRegex(ValueError, "Build snapshot is unavailable"):
+            fresh.resolve_snapshot("missing", tex_path=str(other_tex))
+
+    def test_open_project_binding_paths_and_build_error_resilience(self):
+        unrelated, _, _ = self.make_project_with_two_mains()
+        schema_props = TOOLS["latex_studio_app_project"][0]["inputSchema"]["properties"]
+        self.assertIn("workspace_dir", schema_props)
+        self.assertTrue(TOOLS["latex_studio_app_project"][0]["inputSchema"]["additionalProperties"] is False)
+
+        # 1. Quoted Windows path binds cleanly and never leaks unrelated projects.
+        paper_a = self.directory / "Paper Alpha"
+        paper_a.mkdir()
+        main_a = paper_a / "manuscript.tex"
+        main_a.write_text(r"\documentclass{article}\begin{document}Hi\end{document}", encoding="utf-8")
+        with patch.object(self.studio, "build") as build:
+            _, res = self.studio.app_project("open_project", project_dir=f'  "{paper_a}"  ')
+        build.assert_called_once_with(main_a, origin="app", wait=False)
+        self.assertEqual(res["status"], "opened")
+        self.assertEqual(res["workspace_dir"], str(paper_a))
+        self.assertEqual(res["tex_path"], str(main_a))
+        self.assertEqual(res["project"]["main_tex"], "manuscript.tex")
+        self.assertEqual(res["project"]["project_dir"], str(paper_a))
+        self.assertEqual(res["project"]["main_tex_abs"], str(main_a))
+        self.assertEqual([p["project_dir"] for p in res["projects"]], [str(paper_a)])
+        self.assertEqual(res["state"]["active_doc"]["tex_path"], str(main_a))
+        self.assertIn("page_sizes_bp", res["state"]["active_doc"])
+        self.assertIn("page_fps", res["state"]["active_doc"])
+        self.assertIsInstance(res["state"]["outline"], list)
+        self.assertIsInstance(res["state"]["annotations"], list)
+        self.assertTrue(res["state"]["has_project_file"])
+        self.assertNotIn(str(unrelated), json.dumps(res))
+
+        # Auto-mount in a fresh Studio session.
+        reopened_session = self.new_session()
+        _, mounted = reopened_session.open(workspace_dir=str(paper_a), compile_if_needed=False)
+        self.assertEqual(mounted["active_doc"]["tex_path"], str(main_a))
+        self.assertEqual([p["project_dir"] for p in mounted["projects"]], [str(paper_a)])
+
+        # 2. Relative project_dir resolved against workspace_dir.
+        sub_proj = paper_a / "subproj"
+        sub_proj.mkdir()
+        sub_main = sub_proj / "sub.tex"
+        sub_main.write_text(r"\documentclass{article}", encoding="utf-8")
+        with patch.object(self.studio, "build"):
+            _, rel_res = self.studio.app_project("open_project", project_dir="subproj", workspace_dir=str(paper_a))
+        self.assertEqual(rel_res["workspace_dir"], str(sub_proj))
+        self.assertEqual(rel_res["tex_path"], str(sub_main))
+
+        # 3. Direct .tex file path binds existing manifest root, or workspace_dir, or parent.
+        nested_dir = paper_a / "sections"
+        nested_dir.mkdir()
+        nested_tex = nested_dir / "intro.tex"
+        nested_tex.write_text(r"\documentclass{article}", encoding="utf-8")
+        with patch.object(self.studio, "build"):
+            _, tex_res = self.studio.app_project("open_project", project_dir=str(nested_tex))
+        self.assertEqual(tex_res["workspace_dir"], str(paper_a))
+        self.assertEqual(tex_res["tex_path"], str(nested_tex))
+        self.assertEqual(read_manifest(paper_a)["main_tex"], "sections/intro.tex")
+
+        paper_b = self.directory / "Paper Beta"
+        (paper_b / "chapters").mkdir(parents=True)
+        chapter_tex = paper_b / "chapters" / "draft.tex"
+        chapter_tex.write_text(r"\section{One}", encoding="utf-8")
+        with patch.object(self.studio, "build"):
+            _, ws_res = self.studio.app_project(
+                "open_project", project_dir=str(chapter_tex), workspace_dir=str(paper_b)
+            )
+        self.assertEqual(ws_res["workspace_dir"], str(paper_b))
+        self.assertEqual(ws_res["tex_path"], str(chapter_tex))
+        self.assertEqual(read_manifest(paper_b)["main_tex"], "chapters/draft.tex")
+
+        # 4. Binding still succeeds if self.build raises (e.g. pdflatex missing).
+        paper_c = self.directory / "Paper Gamma"
+        paper_c.mkdir()
+        main_c = paper_c / "main.tex"
+        main_c.write_text(r"\documentclass{article}", encoding="utf-8")
+        with patch.object(self.studio, "build", side_effect=ValueError("pdflatex was not found")):
+            _, err_res = self.studio.app_project("open_project", project_dir=str(paper_c))
+        self.assertEqual(err_res["status"], "opened")
+        self.assertEqual(err_res["project"]["main_tex"], "main.tex")
+        self.assertIn("pdflatex was not found", err_res["compile_error"])
+        self.assertEqual(err_res["state"]["active_doc"]["tex_path"], str(main_c))
+        self.assertIsNotNone(read_manifest(paper_c))
+
+        # 5. create_project accepts workspace_dir fallback when parent_dir is omitted.
+        paper_d = self.directory / "Paper Delta"
+        paper_d.mkdir()
+        with patch.object(self.studio, "build"):
+            _, created = self.studio.app_project(
+                "create_project", workspace_dir=str(paper_d), use_existing_dir=True, paper_title="Delta"
+            )
+        self.assertEqual(created["status"], "opened")
+        self.assertEqual(created["workspace_dir"], str(paper_d))
+        self.assertEqual(created["project"]["project_dir"], str(paper_d))
+        self.assertEqual(created["project"]["main_tex_abs"], str(paper_d / "main.tex"))
+        self.assertIn("page_sizes_bp", created["state"]["active_doc"])
+        self.assertIsInstance(created["state"]["outline"], list)
+        self.assertTrue((paper_d / "main.tex").is_file())
+
+        # 6. Successful build in open_project returns full non-compact state (page_sizes_bp, outline, annotations).
+        paper_e = self.directory / "Paper Epsilon"
+        paper_e.mkdir()
+        main_e = paper_e / "main.tex"
+        main_e.write_text(r"\documentclass{article}\begin{document}Built\end{document}", encoding="utf-8")
+        built_pdf = self.directory / "built.pdf"
+        built_sync = self.directory / "built.synctex.gz"
+        make_pdf(built_pdf)
+        make_sync(built_sync)
+
+        def fake_compile(path, request, publish, **options):
+            return publish(
+                {"status": "ok", "pass_count": 1, "diagnostics": {"error_count": 0, "warnings_count": 0,
+                                                                  "errors": [], "first_error": None,
+                                                                  "overfull_boxes": [], "undefined_citations": [],
+                                                                  "undefined_refs": []}},
+                built_pdf, built_sync, path, {}, hashlib.sha256(path.read_bytes()).hexdigest(),
+            )
+
+        with patch.object(self.studio.compiler, "compile", side_effect=fake_compile):
+            _, built_res = self.studio.app_project("open_project", project_dir=str(paper_e))
+        self.assertEqual(built_res["status"], "opened")
+        self.assertIsNotNone(built_res["state"]["active_doc"]["build_id"])
+        self.assertEqual(built_res["state"]["active_doc"]["page_sizes_bp"], [[300.0, 400.0], [300.0, 400.0]])
+        self.assertEqual(len(built_res["state"]["active_doc"]["page_fps"]), 2)
+        self.assertIsInstance(built_res["state"]["outline"], list)
+        self.assertIsInstance(built_res["state"]["annotations"], list)
+        self.assertEqual(built_res["project"]["project_dir"], str(paper_e))
+        self.assertEqual(built_res["project"]["main_tex_abs"], str(main_e))
+
+        # 7. ~/... paths in project_dir and main_tex expand against home directory.
+        fake_home = self.directory / "FakeHome"
+        paper_home = fake_home / "HomePaper"
+        (paper_home / "chapters").mkdir(parents=True)
+        main_home = paper_home / "chapters" / "home_main.tex"
+        main_home.write_text(r"\documentclass{article}", encoding="utf-8")
+        with patch.dict(os.environ, {"USERPROFILE": str(fake_home), "HOME": str(fake_home)}), \
+             patch.object(self.studio, "build"):
+            _, home_res = self.studio.app_project(
+                "open_project", project_dir="~/HomePaper", main_tex="~/HomePaper/chapters/home_main.tex"
+            )
+        self.assertEqual(home_res["workspace_dir"], str(paper_home))
+        self.assertEqual(home_res["tex_path"], str(main_home))
+        self.assertEqual(home_res["project"]["main_tex"], "chapters/home_main.tex")
+        self.assertEqual(home_res["project"]["project_dir"], str(paper_home))
+        self.assertEqual(home_res["project"]["main_tex_abs"], str(main_home))
+        self.assertEqual(read_manifest(paper_home)["main_tex"], "chapters/home_main.tex")
+
+    def test_pick_folder_handles_cancel_and_subprocess_error(self):
+        expected_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        with patch("server.projects.subprocess.run",
+                   return_value=SimpleNamespace(stdout=b"")) as run_mock:
+            cancelled = self.studio.projects.pick_folder(str(self.directory))
+        self.assertEqual(cancelled, {"path": "", "cancelled": True})
+        self.assertEqual(run_mock.call_args.kwargs.get("creationflags"), expected_flags)
+
+        chosen_dir = self.directory / "Picked"
+        chosen_dir.mkdir()
+        with patch("server.projects.subprocess.run",
+                   return_value=SimpleNamespace(stdout=str(chosen_dir).encode("utf-8") + b"\n")):
+            picked = self.studio.projects.pick_folder(str(chosen_dir))
+        self.assertEqual(picked, {"path": os.path.normpath(str(chosen_dir))})
+
+        with patch("server.projects.subprocess.run",
+                   side_effect=subprocess.CalledProcessError(1, ["python"], stderr=b"tkinter unavailable")):
+            failed = self.studio.projects.pick_folder(str(self.directory))
+        self.assertEqual(failed, {"path": "", "error": "tkinter unavailable"})
+
+        with patch("server.projects.subprocess.run",
+                   side_effect=subprocess.TimeoutExpired(["python"], 120)):
+            timed_out = self.studio.projects.pick_folder(str(self.directory))
+        self.assertEqual(timed_out["path"], "")
+        self.assertIn("timed out", timed_out["error"])
 
 
 class IntegrationTests(TemporaryCase):
@@ -1073,6 +1296,127 @@ class IntegrationTests(TemporaryCase):
         self.assertEqual(third["checkpoints_seq"], 1)
         self.assertEqual(third["checkpoint_head_id"], external["id"])
         self.assertEqual(third["checkpoint_count"], 1)
+
+    def test_stdio_mcp_roots_list_and_meta_workspace_isolation(self):
+        other_project = self.directory / "OtherPaper"
+        other_project.mkdir()
+        other_main = other_project / "other.tex"
+        other_main.write_text(r"\documentclass{article}", encoding="utf-8")
+        ProjectRegistry(self.directory / "data").write_manifest(other_project, other_main)
+        (self.directory / "data" / "session.json").write_text(json.dumps({
+            "docs": {str(other_main): {"snapshots": {}, "target_journal": "JFM"}}
+        }), encoding="utf-8")
+
+        project_a = self.directory / "Project Alpha"
+        project_a.mkdir()
+        main_a = project_a / "paper.tex"
+        main_a.write_text(r"\documentclass{article}", encoding="utf-8")
+        ProjectRegistry(self.directory / "data").write_manifest(project_a, main_a)
+
+        project_b = self.directory / "Project Beta"
+        project_b.mkdir()
+        (project_b / "beta.tex").write_text(r"\documentclass{article}", encoding="utf-8")
+
+        plugin_dir = self.directory / ".gemini" / "config" / "plugins" / "latex-studio"
+        plugin_dir.mkdir(parents=True)
+
+        # Verify Windows file:// URI parsing cleanly converts /D:/... -> D:\...
+        self.assertEqual(_uri_or_path_to_dir(project_a.as_uri()), project_a.resolve())
+        if os.name == "nt":
+            drive_uri = "file:///" + str(project_a).replace("\\", "/")
+            self.assertEqual(_uri_or_path_to_dir(drive_uri), project_a.resolve())
+
+        html = self.directory / "app.html"
+        shutil.copyfile(ROOT / "dist" / "app.html", html)
+        environment = dict(os.environ, LATEX_STUDIO_APP_HTML=str(html),
+                           LATEX_STUDIO_DATA_DIR=str(self.directory / "data"))
+        stderr_path = self.directory / "stderr_roots.txt"
+        with stderr_path.open("w+b") as error_log, subprocess.Popen(
+            [sys.executable, "-u", str(ROOT / "server" / "mcp_server.py")], cwd=ROOT, env=environment,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=error_log,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ) as process:
+            def send(obj):
+                process.stdin.write(json.dumps(obj).encode("utf-8") + b"\n")
+                process.stdin.flush()
+
+            with ThreadPoolExecutor(max_workers=1) as reader:
+                def next_msg():
+                    future = reader.submit(process.stdout.readline)
+                    try:
+                        line = future.result(timeout=10)
+                    except BaseException:
+                        process.kill()
+                        raise
+                    self.assertTrue(line, "Unexpected EOF from mcp_server")
+                    return json.loads(line)
+
+                def wait_reply(target_id, roots_payload=None):
+                    seen_roots_queries = 0
+                    while True:
+                        msg = next_msg()
+                        if "method" in msg and "id" in msg:
+                            self.assertEqual(msg["method"], "roots/list")
+                            seen_roots_queries += 1
+                            send({"jsonrpc": "2.0", "id": msg["id"], "result": {"roots": roots_payload or []}})
+                            continue
+                        if msg.get("id") == target_id:
+                            return msg, seen_roots_queries
+
+                send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {"roots": {"listChanged": True}},
+                }})
+                init_reply, _ = wait_reply(1)
+                self.assertEqual(init_reply["result"]["serverInfo"]["name"], "latex-studio")
+                send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+                # Single unambiguous non-excluded root auto-mounts project_a and excludes OtherPaper.
+                send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                    "name": "open_latex_studio",
+                    "arguments": {"compile_if_needed": False},
+                }})
+                opened_reply, roots_count = wait_reply(2, [
+                    {"uri": plugin_dir.as_uri()},
+                    {"uri": ROOT.as_uri()},
+                    {"uri": project_a.as_uri()},
+                ])
+                self.assertEqual(roots_count, 1)
+                opened = opened_reply["result"]["structuredContent"]
+                self.assertEqual(opened["workspace_dir"], str(project_a))
+                self.assertEqual(opened["active_doc"]["tex_path"], str(main_a))
+                self.assertEqual([p["project_dir"] for p in opened["projects"]], [str(project_a)])
+
+                # Invalidate roots cache via notification, then return 2 valid roots -> must not guess or leak!
+                send({"jsonrpc": "2.0", "method": "notifications/roots/list_changed"})
+                send({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                    "name": "latex_studio_app_get_state",
+                    "arguments": {"isolated": True},
+                }})
+                multi_reply, roots_count = wait_reply(3, [
+                    {"uri": project_a.as_uri()},
+                    {"uri": project_b.as_uri()},
+                ])
+                self.assertEqual(roots_count, 1)
+                multi_state = multi_reply["result"]["structuredContent"]
+                self.assertIsNone(multi_state["workspace_dir"])
+                self.assertIsNone(multi_state["active_doc"])
+                self.assertEqual(multi_state["projects"], [])
+
+                # Defensive _meta workspace hint resolves project_a cleanly even with multi-root client.
+                send({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                    "name": "open_latex_studio",
+                    "arguments": {"compile_if_needed": False},
+                    "_meta": {"workspaceDir": str(project_a)},
+                }})
+                meta_reply, roots_count = wait_reply(4)
+                self.assertEqual(roots_count, 0)
+                meta_state = meta_reply["result"]["structuredContent"]
+                self.assertEqual(meta_state["workspace_dir"], str(project_a))
+                self.assertEqual(meta_state["active_doc"]["tex_path"], str(main_a))
+                self.assertEqual([p["project_dir"] for p in meta_state["projects"]], [str(project_a)])
+            process.stdin.close()
+            self.assertEqual(process.wait(timeout=8), 0)
 
     def test_powershell_installer_parses(self):
         shell = shutil.which("powershell") or shutil.which("pwsh")

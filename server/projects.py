@@ -228,13 +228,35 @@ chosen = filedialog.askdirectory(initialdir=sys.argv[1] if len(sys.argv) > 1 and
                                  title="选择 LaTeX 项目文件夹")
 sys.stdout.buffer.write((chosen or "").encode("utf-8"))
 """
+        start_dir = ""
+        if isinstance(initial_dir, str) and initial_dir.strip():
+            raw = initial_dir.strip()
+            while len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
+                raw = raw[1:-1].strip()
+            if raw:
+                try:
+                    candidate = Path(raw).expanduser()
+                    if candidate.is_file():
+                        candidate = candidate.parent
+                    if candidate.is_dir():
+                        start_dir = str(candidate)
+                except OSError:
+                    start_dir = ""
         try:
-            result = subprocess.run([sys.executable, "-c", script, str(initial_dir or "")],
-                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=120, check=True)
-            chosen = result.stdout.decode("utf-8")
-        except (OSError, subprocess.SubprocessError, UnicodeError):
-            chosen = ""
-        return {"path": os.path.normpath(chosen) if chosen else ""}
+            result = subprocess.run(
+                [sys.executable, "-c", script, start_dir],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=120, check=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            chosen = result.stdout.decode("utf-8").strip()
+        except subprocess.CalledProcessError as exc:
+            stderr_text = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
+            return {"path": "", "error": stderr_text or str(exc)}
+        except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+            return {"path": "", "error": str(exc) or type(exc).__name__}
+        if not chosen:
+            return {"path": "", "cancelled": True}
+        return {"path": os.path.normpath(chosen)}
 
     def create_project(self, parent_dir, project_name="", *, template="article", paper_title="",
                        target_journal="", use_existing_dir=False):

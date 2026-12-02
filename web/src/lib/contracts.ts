@@ -12,8 +12,8 @@ export interface DocumentState {
   page_count: number;
   target_journal?: string;
   page_limit?: number | null;
-  page_sizes_bp: Size[];
-  page_fps: string[];
+  page_sizes_bp?: Size[];
+  page_fps?: string[];
   timing_ms: number;
   pass_count: number;
   used_fmt: boolean;
@@ -116,6 +116,7 @@ export interface ProjectSummary {
   project_dir: string;
   project_name: string;
   main_tex: string;
+  main_tex_abs?: string;
   main_rel: string;
   target_journal?: string;
   updated_at?: string;
@@ -129,10 +130,10 @@ export interface StudioState extends StateStamp {
   active_doc: DocumentState | null;
   diagnostics: Diagnostics | null;
   layout_alerts?: LayoutAlert[];
-  outline: OutlineEntry[];
-  annotations: Annotation[];
+  outline?: OutlineEntry[];
+  annotations?: Annotation[];
   focus_target: Focus | null;
-  text_layer: Word[][] | null;
+  text_layer?: Word[][] | null;
 }
 export interface LayoutAlert {
   kind: string;
