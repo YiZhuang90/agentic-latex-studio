@@ -2699,13 +2699,13 @@ def _median_float(values: list[float], default: float) -> float:
     return s[mid] if len(s) % 2 == 1 else (s[mid - 1] + s[mid]) * 0.5
 
 
-def _extract_pdf_lines_fast(pdf_bytes: bytes, page_num: int) -> tuple[list[dict], list[dict], float, float]:
+def _extract_pdf_lines_fast(pdf_bytes: bytes, page_num: int) -> tuple[list[dict], list[dict], float, float, float, float]:
     """Extract prose lines + lineno margin stubs using flags=0 (ZERO image decoding)."""
     import pymupdf as fitz
 
     with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
         if not 1 <= page_num <= len(doc):
-            return [], [], 612.0, 792.0
+            return [], [], 612.0, 792.0, 61.2, 550.8
         page = doc[page_num - 1]
         pw, ph = float(page.rect.width), float(page.rect.height)
         data = page.get_text("dict", flags=0)
@@ -2729,8 +2729,20 @@ def _extract_pdf_lines_fast(pdf_bytes: bytes, page_num: int) -> tuple[list[dict]
             sizes = [float(s.get("size", 10.0)) for s in spans if s.get("text", "").strip() and float(s.get("size", 0)) >= 6.5]
             all_sizes = [float(s.get("size", 10.0)) for s in spans if s.get("text", "").strip()]
             fsize = _median_float(sizes or all_sizes, 10.0)
-            origin_ys = [float(s["origin"][1]) for s in spans if isinstance(s.get("origin"), (list, tuple)) and len(s["origin"]) == 2]
-            baseline_y = _median_float(origin_ys, bbox[3])
+            norm_origin_ys = [
+                float(s["origin"][1])
+                for s in spans
+                if s.get("text", "").strip()
+                and float(s.get("size", 0)) >= fsize * 0.82
+                and isinstance(s.get("origin"), (list, tuple))
+                and len(s["origin"]) == 2
+            ]
+            all_origin_ys = [
+                float(s["origin"][1])
+                for s in spans
+                if isinstance(s.get("origin"), (list, tuple)) and len(s["origin"]) == 2
+            ]
+            baseline_y = _median_float(norm_origin_ys or all_origin_ys, bbox[3])
             raw_lines.append({
                 "bbox": bbox,
                 "text": txt,
@@ -2819,12 +2831,26 @@ def _find_enclosing_scoped_command(full_text: str, line_start_off: int, line_end
     return best
 
 
+def _find_title_command(full_text: str) -> tuple[int, int] | None:
+    """Locate \\title[...]{...} outside comments (often declared in preamble before \\maketitle)."""
+    head = full_text[:8000]
+    for m in re.finditer(r"\\title\*?(?:\[[^\]]*\])?\{", head):
+        line_s = head.rfind("\n", 0, m.start()) + 1
+        if re.search(r"(?<!\\)%", head[line_s:m.start()]):
+            continue
+        open_b = m.end() - 1
+        close_b = _scan_balanced_group(full_text, open_b, "{", "}")
+        if close_b > open_b + 1:
+            return open_b + 1, close_b - 1
+    return None
+
+
 def _span_is_bold(span: dict) -> bool:
     flags = int(span.get("flags") or 0)
     if flags & 16:
         return True
     fname = str(span.get("font") or "").lower()
-    return bool(re.search(r"bold|bx|demi|semibold|black|heavy", fname))
+    return bool(re.search(r"bold|bx|cmb|medi|demi|semibold|black|heavy", fname))
 
 
 def _span_is_italic(span: dict) -> bool:
@@ -3127,7 +3153,9 @@ def resolve_paragraph_edit_anchor(
             "source_sha256": "",
             "paragraph_box_bp": [round(x_bp, 2), round(y_bp, 2), round(x_bp, 2), round(y_bp, 2)],
             "font_size_bp": 10.0,
-            "line_height_bp": 12.2,
+            "line_height_bp": 11.8,
+            "line_count": 0,
+            "last_line_width_ratio": 0.0,
             "first_line_indent_bp": 0.0,
             "caret_text_offset": 0,
             "is_page_slice": False,
@@ -3216,6 +3244,18 @@ def resolve_paragraph_edit_anchor(
 
     # 4. Scope to \caption{}/\section{}/\title{} OR expand prose paragraph boundaries
     scoped = _find_enclosing_scoped_command(full_text, anchor_s_off, anchor_e_off)
+    if scoped is None and page == 1:
+        title_span = _find_title_command(full_text)
+        if title_span is not None:
+            ts, te = title_span
+            t_ov = _lexical_overlap_score(clicked_line["text"], full_text[ts:te])
+            cur_ov = _lexical_overlap_score(clicked_line["text"], lines[line_no - 1])
+            if t_ov >= 0.50 and (
+                clicked_line["font_size"] >= 12.5
+                or bool(_PARA_BOUNDARY_CMD_RE.match(lines[line_no - 1]))
+                or t_ov > cur_ov + 0.15
+            ):
+                scoped = (ts, te, "title")
     is_scoped_cmd = scoped is not None
     if scoped is not None:
         span_start, span_end, block_kind = scoped
@@ -3344,11 +3384,11 @@ def resolve_paragraph_edit_anchor(
         bot_i += 1
 
     para_lines = prose_lines[top_i : bot_i + 1]
+    line_count = len(para_lines)
     px0 = min(ln["bbox"][0] for ln in para_lines)
     py0 = min(ln["bbox"][1] for ln in para_lines)
     px1 = max(ln["bbox"][2] for ln in para_lines)
     py1 = max(ln["bbox"][3] for ln in para_lines)
-    paragraph_box_bp = [round(px0, 2), round(py0, 2), round(px1, 2), round(py1, 2)]
 
     font_size_bp = round(_median_float([ln["font_size"] for ln in para_lines], 10.0), 2)
     deltas = [
@@ -3357,10 +3397,10 @@ def resolve_paragraph_edit_anchor(
         if (para_lines[k + 1]["baseline_y"] - para_lines[k]["baseline_y"]) > 1.0
     ]
     if deltas:
-        raw_lh = _median_float(deltas, font_size_bp * 1.22)
+        raw_lh = _median_float(deltas, font_size_bp * 1.18)
         line_height_bp = round(max(font_size_bp * 1.05, min(font_size_bp * 1.80, raw_lh)), 2)
     else:
-        line_height_bp = round(font_size_bp * 1.22, 2)
+        line_height_bp = round(font_size_bp * 1.18, 2)
 
     rendered_para_str = " ".join(ln["text"] for ln in para_lines)
 
@@ -3383,38 +3423,61 @@ def resolve_paragraph_edit_anchor(
                 start_line = full_text.count("\n", 0, span_start) + 1
                 is_page_slice = True
 
-    # 7. Exact first_line_indent_bp (0.0 on continuation halves at top of Page N+1)
-    is_continuation = is_page_slice and (span_start > para_start)
-    if is_continuation or block_kind in ("heading", "title", "caption"):
-        first_line_indent_bp = 0.0
-    elif len(para_lines) >= 2:
-        body_left = min(ln["bbox"][0] for ln in para_lines[1:])
-        raw_indent = para_lines[0]["bbox"][0] - body_left
-        first_line_indent_bp = round(raw_indent, 2) if raw_indent >= 2.0 else 0.0
-    else:
-        raw_indent = para_lines[0]["bbox"][0] - col_x0
-        first_line_indent_bp = round(raw_indent, 2) if 2.0 <= raw_indent <= 24.0 else 0.0
-
-    # 8. Auto-generated prefix_text, font_weight, font_style, text_align (#145)
+    # 7. Auto-generated prefix_text, font_weight, font_style, text_align (#145, #154)
     prefix_text = _extract_auto_prefix(para_lines[0]["text"], tex_snippet, block_kind)
     font_weight, font_style = _detect_block_weight_style(para_lines, prefix_len=len(prefix_text))
 
     col_w = max(1.0, col_x1 - col_x0)
     col_center = (col_x0 + col_x1) * 0.5
-    all_centered = all(
-        (ln["bbox"][2] - ln["bbox"][0]) < (col_w - 20.0)
-        and abs(((ln["bbox"][0] + ln["bbox"][2]) * 0.5) - col_center) <= 10.0
-        and (ln["bbox"][0] - col_x0) >= 10.0
-        for ln in para_lines
-    )
-    if all_centered and (block_kind in ("title", "heading") or len(para_lines) == 1):
+    narrow_centered_count = 0
+    centered_compatible = True
+    for ln in para_lines:
+        ln_w = ln["bbox"][2] - ln["bbox"][0]
+        if ln_w >= col_w - 18.0:
+            continue
+        mid = (ln["bbox"][0] + ln["bbox"][2]) * 0.5
+        if abs(mid - col_center) <= 10.0 and (ln["bbox"][0] - col_x0) >= 8.0:
+            narrow_centered_count += 1
+        else:
+            centered_compatible = False
+            break
+    is_centered = centered_compatible and narrow_centered_count > 0
+
+    if is_centered and (block_kind in ("title", "heading", "caption") or line_count == 1):
         text_align = "center"
-    elif block_kind == "heading" and len(para_lines) == 1:
-        text_align = "left"
-    elif len(para_lines) == 1 and (para_lines[0]["bbox"][2] - para_lines[0]["bbox"][0]) < col_w * 0.85:
+    elif block_kind in ("title", "heading"):
+        non_last_flush_right = line_count >= 2 and all((col_x1 - ln["bbox"][2]) <= 12.0 for ln in para_lines[:-1])
+        text_align = "justify" if non_last_flush_right else "left"
+    elif line_count == 1 and (para_lines[0]["bbox"][2] - para_lines[0]["bbox"][0]) < col_w * 0.85:
         text_align = "left"
     else:
         text_align = "justify"
+
+    # 8. Exact first_line_indent_bp, paragraph_box_bp, and last_line_width_ratio (#154)
+    is_continuation = is_page_slice and (span_start > para_start)
+    if text_align == "center":
+        first_line_indent_bp = 0.0
+        if block_kind in ("title", "heading"):
+            px0 = min(px0, col_x0)
+            px1 = max(px1, col_x1)
+    elif is_continuation or block_kind in ("heading", "title", "caption"):
+        first_line_indent_bp = 0.0
+    elif line_count >= 2:
+        body_left = min(ln["bbox"][0] for ln in para_lines[1:])
+        px0 = min(px0, body_left)
+        raw_indent = para_lines[0]["bbox"][0] - body_left
+        first_line_indent_bp = round(raw_indent, 2) if raw_indent >= 2.0 else 0.0
+    else:
+        raw_indent = para_lines[0]["bbox"][0] - col_x0
+        if 2.0 <= raw_indent <= 24.0:
+            px0 = col_x0
+            first_line_indent_bp = round(raw_indent, 2)
+        else:
+            first_line_indent_bp = 0.0
+
+    paragraph_box_bp = [round(px0, 2), round(py0, 2), round(px1, 2), round(py1, 2)]
+    last_ln_w = max(0.0, para_lines[-1]["bbox"][2] - para_lines[-1]["bbox"][0])
+    last_line_width_ratio = round(max(0.0, min(1.0, last_ln_w / max(1.0, px1 - px0))), 3)
 
     # 9. Compute caret_text_offset relative to the visible editable text (after prefix_text)
     rel_clicked = clicked_idx - top_i
@@ -3451,6 +3514,8 @@ def resolve_paragraph_edit_anchor(
         "paragraph_box_bp": paragraph_box_bp,
         "font_size_bp": font_size_bp,
         "line_height_bp": line_height_bp,
+        "line_count": line_count,
+        "last_line_width_ratio": last_line_width_ratio,
         "first_line_indent_bp": first_line_indent_bp,
         "caret_text_offset": caret_text_offset,
         "is_page_slice": is_page_slice,

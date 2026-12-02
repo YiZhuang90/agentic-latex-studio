@@ -697,16 +697,18 @@ function renderNodesToHtml(nodes: MathNode[], compact = false): string {
       case "script": {
         const base = renderNodesToHtml([node.base], compact);
         if (node.sub && node.sup) {
-          return `<span class="inline-flex items-baseline whitespace-nowrap">${base}<span class="inline-flex flex-col leading-none text-[0.72em] ml-[1px]"><sup>${renderNodesToHtml(node.sup, compact)}</sup><sub>${renderNodesToHtml(node.sub, compact)}</sub></span></span>`;
+          return compact
+            ? `<span class="inline-flex items-baseline whitespace-nowrap" style="line-height:0">${base}<span class="inline-flex flex-col text-[0.72em] ml-[1px]" style="line-height:0.95;vertical-align:baseline;position:relative;top:-0.08em"><span>${renderNodesToHtml(node.sup, compact)}</span><span>${renderNodesToHtml(node.sub, compact)}</span></span></span>`
+            : `<span class="inline-flex items-baseline whitespace-nowrap">${base}<span class="inline-flex flex-col leading-none text-[0.72em] ml-[1px]"><sup>${renderNodesToHtml(node.sup, compact)}</sup><sub>${renderNodesToHtml(node.sub, compact)}</sub></span></span>`;
         }
         if (node.sup) {
           return compact
-            ? `${base}<sup class="text-[0.72em] leading-none align-[0.35em]">${renderNodesToHtml(node.sup, compact)}</sup>`
+            ? `${base}<sup style="line-height:0;font-size:0.72em;vertical-align:baseline;position:relative;top:-0.38em">${renderNodesToHtml(node.sup, compact)}</sup>`
             : `<span class="inline-flex items-baseline whitespace-nowrap">${base}<sup class="relative -top-1 text-[0.75em] leading-none ml-[0.5px]">${renderNodesToHtml(node.sup, compact)}</sup></span>`;
         }
         if (node.sub) {
           return compact
-            ? `${base}<sub class="text-[0.72em] leading-none align-[-0.22em]">${renderNodesToHtml(node.sub, compact)}</sub>`
+            ? `${base}<sub style="line-height:0;font-size:0.72em;vertical-align:baseline;position:relative;top:0.22em">${renderNodesToHtml(node.sub, compact)}</sub>`
             : `<span class="inline-flex items-baseline whitespace-nowrap">${base}<sub class="relative -bottom-0.5 text-[0.75em] leading-none ml-[0.5px]">${renderNodesToHtml(node.sub, compact)}</sub></span>`;
         }
         return base;

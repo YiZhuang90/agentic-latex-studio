@@ -111,10 +111,15 @@ function escapeHtml(text: string): string {
 }
 
 function formatCiteChipLabel(keys: string[], cmd: string, citeMap: Map<string, CiteOption>): string {
-  const names = keys.map(k => citeMap.get(k)?.label ?? k);
+  const isTextual = cmd === "citet" || cmd === "textcite";
+  const names = keys.map(k => {
+    const raw = (citeMap.get(k)?.label ?? k).trim();
+    if (isTextual) return raw;
+    return raw.replace(/^\((.*)\)$/, "$1").replace(/\s*\((\d{4}[a-z]?)\)/g, " $1").trim();
+  });
   const joined = names.join("; ");
-  if (cmd === "citet" || cmd === "textcite") return joined;
-  return joined.startsWith("(") ? joined : `(${joined})`;
+  if (isTextual) return joined;
+  return `(${joined})`;
 }
 
 function formatRefChipLabel(cmd: string, key: string, labelMap: Map<string, LabelOption>): string {
@@ -2357,6 +2362,7 @@ export function InPlaceParagraphEditor({
 
   const [miniBar, setMiniBar] = useState<{ left: number; top: number } | null>(null);
   const [overflowing, setOverflowing] = useState(false);
+  const [letterSpacing, setLetterSpacing] = useState("0em");
   const [activeChip, setActiveChip] = useState<{
     chipId: string;
     kind: "math" | "cite" | "ref";
@@ -2372,13 +2378,16 @@ export function InPlaceParagraphEditor({
 
   const scale = pageWidthPx / Math.max(1, pageSize[0]);
   const [x0, y0, x1, y1] = anchor.paragraph_box_bp;
+  const lineHeightPx = Math.max(10, anchor.line_height_bp * scale);
   const origHeightPx = Math.max(12, (y1 - y0) * scale);
-  const endsMidParagraph = Boolean(anchor.is_page_slice && !/[.!?]['")}\]]*$/.test(anchor.tex_snippet.trimEnd()));
+  const expectedLinesHeight = anchor.line_count && anchor.line_count > 0
+    ? Math.max(origHeightPx, anchor.line_count * lineHeightPx)
+    : origHeightPx;
 
   function checkOverflow() {
     const el = editorRef.current;
     if (!el) return;
-    setOverflowing(el.scrollHeight > Math.ceil(origHeightPx) + 3);
+    setOverflowing(el.scrollHeight > Math.ceil(expectedLinesHeight) + 3);
   }
 
   function findChipEl(chipId: string | undefined): HTMLSpanElement | null {
@@ -2419,6 +2428,14 @@ export function InPlaceParagraphEditor({
     }
     appendProseNodesToDom(el, parsed.nodes, macros, citeMap, labelMap, true);
     lastCommittedRef.current = serializeChildNodes(el);
+    let chosenSpacing = "0em";
+    const targetH = expectedLinesHeight + lineHeightPx * 0.45;
+    for (const ls of ["0em", "-0.008em", "-0.015em", "-0.022em", "-0.03em"]) {
+      el.style.letterSpacing = ls;
+      chosenSpacing = ls;
+      if (el.scrollHeight <= targetH) break;
+    }
+    setLetterSpacing(chosenSpacing);
     el.focus();
     placeCaretAtTextOffset(el, anchor.caret_text_offset ?? 0);
     checkOverflow();
@@ -2621,8 +2638,6 @@ export function InPlaceParagraphEditor({
       }}
       className="absolute z-20"
     >
-      {/* Whisper-thin 2px left-margin active indicator */}
-      <span aria-hidden className="pointer-events-none absolute top-0 bottom-0 -left-[5px] w-[2px] rounded-full bg-brand/70" />
       {/* Top-right quiet sync status pill */}
       {syncStatus !== "idle" && (
         <div
@@ -2738,17 +2753,16 @@ export function InPlaceParagraphEditor({
         style={{
           fontFamily: '"Times New Roman", Times, Georgia, serif',
           fontSize: `${anchor.font_size_bp * scale}px`,
-          lineHeight: `${anchor.line_height_bp * scale}px`,
+          lineHeight: `${lineHeightPx}px`,
+          letterSpacing,
           fontWeight: anchor.font_weight === "bold" ? 700 : 400,
           fontStyle: anchor.font_style === "italic" ? "italic" : "normal",
           textIndent: anchor.first_line_indent_bp > 0.5 ? `${anchor.first_line_indent_bp * scale}px` : undefined,
           textAlign: anchor.text_align ?? "justify",
-          textAlignLast: (anchor.text_align ?? "justify") === "justify"
-            ? (endsMidParagraph ? "justify" : "left")
-            : (anchor.text_align ?? "left"),
+          textAlignLast: (anchor.text_align ?? "justify") === "center" ? "center" : "left",
         }}
         className={cn(
-          "m-0 size-full bg-white p-0 text-[#111] whitespace-pre-wrap break-words outline-none select-text",
+          "m-0 size-full bg-white p-0 text-[#111] whitespace-pre-wrap break-words outline-none select-text [&_sup]:leading-none [&_sub]:leading-none",
           overflowing && "shadow-[0_4px_14px_rgba(0,0,0,0.08)]"
         )}
       />

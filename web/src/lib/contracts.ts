@@ -50,6 +50,8 @@ export interface ParagraphEditAnchor {
   paragraph_box_bp: BBox;
   font_size_bp: number;
   line_height_bp: number;
+  line_count?: number;
+  last_line_width_ratio?: number;
   first_line_indent_bp: number;
   caret_text_offset: number;
   is_page_slice?: boolean;
