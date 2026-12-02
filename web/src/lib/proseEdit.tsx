@@ -10,12 +10,12 @@ import {
   Underline,
   X,
 } from "lucide-react";
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Textarea } from "../components/ui/textarea";
-import type { Anchor, CiteOption, LabelCategory, LabelOption, RefItem } from "./contracts";
+import type { Anchor, CiteOption, LabelCategory, LabelOption, ParagraphEditAnchor, RefItem, Size } from "./contracts";
 import { CitationEditor, renderMathPreviewHtml, VisualMathEditor } from "./mathEdit";
 import { cn } from "./utils";
 
@@ -2247,6 +2247,479 @@ export function CrossRefEditor({
             确认
           </Button>
         </form>
+      )}
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/*  InPlaceParagraphEditor Component (Word-Like Paper-Surface Cursor Editor)  */
+/* -------------------------------------------------------------------------- */
+
+function placeCaretAtTextOffset(root: HTMLElement, targetOffset: number) {
+  const doc = root.ownerDocument;
+  const sel = doc.defaultView?.getSelection();
+  if (!sel) return;
+  let acc = 0;
+  let placed = false;
+
+  const walk = (parent: Node) => {
+    for (const child of Array.from(parent.childNodes)) {
+      if (placed) return;
+      if (child.nodeType === Node.TEXT_NODE) {
+        const len = child.textContent?.length ?? 0;
+        if (acc + len >= targetOffset) {
+          const range = doc.createRange();
+          range.setStart(child, Math.max(0, Math.min(len, targetOffset - acc)));
+          range.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(range);
+          placed = true;
+          return;
+        }
+        acc += len;
+      } else if (child.nodeType === Node.ELEMENT_NODE) {
+        const el = child as HTMLElement;
+        if (el.dataset.atomKind) {
+          const len = Math.max(1, el.textContent?.length ?? 1);
+          if (acc + len >= targetOffset) {
+            const range = doc.createRange();
+            if (targetOffset - acc <= len / 2) range.setStartBefore(el);
+            else range.setStartAfter(el);
+            range.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(range);
+            placed = true;
+            return;
+          }
+          acc += len;
+        } else if (el.tagName === "BR") {
+          acc += 1;
+        } else {
+          walk(el);
+        }
+      }
+    }
+  };
+  walk(root);
+  if (!placed) placeCaretAtEnd(root);
+}
+
+export function InPlaceParagraphEditor({
+  anchor,
+  pageSize,
+  pageWidthPx,
+  disabled,
+  syncStatus,
+  onCommit,
+  onClose,
+  onContextMenu,
+  onJumpPage,
+}: {
+  anchor: ParagraphEditAnchor;
+  pageSize: Size;
+  pageWidthPx: number;
+  disabled?: boolean;
+  syncStatus: "idle" | "saving" | "synced" | "error";
+  onCommit: (nextTex: string) => void;
+  onClose: () => void;
+  onContextMenu?: (event: ReactMouseEvent<HTMLElement>) => void;
+  onJumpPage: (page: number) => void;
+}) {
+  const macros = anchor.math_macros ?? EMPTY_MACROS;
+  const availableCites = anchor.available_cites ?? EMPTY_CITES;
+  const availableLabels = anchor.available_labels ?? EMPTY_LABELS;
+  const citeMap = useMemo(() => new Map(availableCites.map(c => [c.key, c])), [availableCites]);
+  const labelMap = useMemo(() => new Map(availableLabels.map(l => [l.key, l])), [availableLabels]);
+
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const editorRef = useRef<HTMLDivElement>(null);
+  const lastCommittedRef = useRef<string>(anchor.tex_snippet);
+  const debounceTimer = useRef<number | undefined>(undefined);
+
+  const [miniBar, setMiniBar] = useState<{ left: number; top: number } | null>(null);
+  const [activeChip, setActiveChip] = useState<{
+    chipId: string;
+    kind: "math" | "cite" | "ref";
+    tex: string;
+    open?: string;
+    close?: string;
+    inner?: string;
+    citeCmd?: string;
+    citeKeys?: string[];
+    refCmd?: string;
+    refKey?: string;
+  } | null>(null);
+
+  const scale = pageWidthPx / Math.max(1, pageSize[0]);
+  const [x0, y0, x1, y1] = anchor.paragraph_box_bp;
+
+  function findChipEl(chipId: string | undefined): HTMLSpanElement | null {
+    if (!chipId || !editorRef.current) return null;
+    return editorRef.current.querySelector<HTMLSpanElement>(`[data-chip-id="${chipId}"]`);
+  }
+
+  function flushCommit() {
+    window.clearTimeout(debounceTimer.current);
+    const el = editorRef.current;
+    if (!el) return;
+    const nextTex = serializeChildNodes(el);
+    if (nextTex !== lastCommittedRef.current) {
+      lastCommittedRef.current = nextTex;
+      onCommit(nextTex);
+    }
+  }
+
+  function scheduleCommit() {
+    window.clearTimeout(debounceTimer.current);
+    debounceTimer.current = window.setTimeout(() => {
+      flushCommit();
+    }, 900);
+  }
+
+  useLayoutEffect(() => {
+    const el = editorRef.current;
+    if (!el) return;
+    const parsed = parseProseNodes(anchor.tex_snippet);
+    el.innerHTML = "";
+    appendProseNodesToDom(el, parsed.nodes, macros, citeMap, labelMap);
+    el.focus();
+    placeCaretAtTextOffset(el, anchor.caret_text_offset ?? 0);
+    // Mount once per paragraph anchor instance
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    const onDown = (e: globalThis.PointerEvent) => {
+      const target = e.target as Element | null;
+      if (!target) return;
+      if (target.closest("[data-inplace-editor]") || target.closest("[data-pdf-ctxmenu]") || target.closest("[data-radix-popper-content-wrapper]")) {
+        return;
+      }
+      flushCommit();
+      onClose();
+    };
+    window.addEventListener("pointerdown", onDown, true);
+    return () => {
+      window.removeEventListener("pointerdown", onDown, true);
+      window.clearTimeout(debounceTimer.current);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  function updateMiniBar() {
+    const root = editorRef.current;
+    const wrap = wrapRef.current;
+    const sel = window.getSelection();
+    if (!root || !wrap || !sel || sel.isCollapsed || sel.rangeCount === 0 || !root.contains(sel.anchorNode) || !root.contains(sel.focusNode)) {
+      setMiniBar(null);
+      return;
+    }
+    if (!sel.toString().trim()) {
+      setMiniBar(null);
+      return;
+    }
+    const r = sel.getRangeAt(0).getBoundingClientRect();
+    const w = wrap.getBoundingClientRect();
+    if (r.width <= 0 && r.height <= 0) {
+      setMiniBar(null);
+      return;
+    }
+    setMiniBar({
+      left: Math.max(96, Math.min(w.width - 96, r.left - w.left + r.width / 2)),
+      top: r.top - w.top - 38,
+    });
+  }
+
+  function applySelectionFormat(action: "bold" | "italic" | "underline" | "strike" | "clear" | { color: string }) {
+    const root = editorRef.current;
+    const sel = window.getSelection();
+    if (!root || !sel || sel.isCollapsed || sel.rangeCount === 0 || !root.contains(sel.anchorNode) || !root.contains(sel.focusNode)) return;
+    const range = sel.getRangeAt(0);
+    if (action === "clear") {
+      const ancestor = findStyleAncestor(root, range.commonAncestorContainer, el =>
+        ["STRONG", "B", "EM", "I", "U", "S", "STRIKE", "DEL"].includes(el.tagName) || !!el.dataset.texColor
+      );
+      if (ancestor) unwrapElement(ancestor);
+      else {
+        const frag = range.extractContents();
+        const walker = document.createTreeWalker(frag, NodeFilter.SHOW_ELEMENT);
+        const toUnwrap: HTMLElement[] = [];
+        while (walker.nextNode()) {
+          const el = walker.currentNode as HTMLElement;
+          if (["STRONG", "B", "EM", "I", "U", "S", "STRIKE", "DEL"].includes(el.tagName) || el.dataset.texColor) {
+            toUnwrap.push(el);
+          }
+        }
+        toUnwrap.forEach(unwrapElement);
+        range.insertNode(frag);
+      }
+      scheduleCommit();
+      requestAnimationFrame(updateMiniBar);
+      return;
+    }
+    if (typeof action === "object") {
+      const existingColor = findStyleAncestor(root, range.commonAncestorContainer, el => !!el.dataset.texColor);
+      if (!action.color) {
+        if (existingColor) unwrapElement(existingColor);
+      } else if (existingColor && existingColor.textContent === range.toString()) {
+        existingColor.dataset.texColor = action.color;
+        existingColor.style.color = colorCss(action.color) ?? "";
+      } else {
+        const span = root.ownerDocument.createElement("span");
+        span.dataset.texColor = action.color;
+        span.style.color = colorCss(action.color) ?? "";
+        span.appendChild(range.extractContents());
+        range.insertNode(span);
+        const nr = root.ownerDocument.createRange();
+        nr.selectNodeContents(span);
+        sel.removeAllRanges();
+        sel.addRange(nr);
+      }
+      scheduleCommit();
+      requestAnimationFrame(updateMiniBar);
+      return;
+    }
+    const tagInfo = action === "bold" ? { tag: "strong", match: ["STRONG", "B"], cmd: "textbf" }
+      : action === "italic" ? { tag: "em", match: ["EM", "I"], cmd: "emph" }
+      : action === "underline" ? { tag: "u", match: ["U"], cmd: "underline" }
+      : { tag: "s", match: ["S", "STRIKE", "DEL"], cmd: "sout" };
+    const existing = findStyleAncestor(root, range.commonAncestorContainer, el => tagInfo.match.includes(el.tagName));
+    if (existing) unwrapElement(existing);
+    else {
+      const wrapper = root.ownerDocument.createElement(tagInfo.tag);
+      wrapper.dataset.texCmd = tagInfo.cmd;
+      wrapper.appendChild(range.extractContents());
+      range.insertNode(wrapper);
+      const nr = root.ownerDocument.createRange();
+      nr.selectNodeContents(wrapper);
+      sel.removeAllRanges();
+      sel.addRange(nr);
+    }
+    scheduleCommit();
+    requestAnimationFrame(updateMiniBar);
+  }
+
+  function handleChipClick(event: ReactMouseEvent<HTMLDivElement>) {
+    const target = event.target as HTMLElement | null;
+    const chip = target?.closest<HTMLSpanElement>("[data-atom-kind]");
+    if (!chip || !editorRef.current?.contains(chip)) {
+      if (activeChip) setActiveChip(null);
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    setMiniBar(null);
+    const kind = chip.dataset.atomKind as "math" | "cite" | "ref";
+    const chipId = chip.dataset.chipId ?? "";
+    setActiveChip({
+      chipId,
+      kind,
+      tex: chip.dataset.tex ?? "",
+      open: chip.dataset.delimOpen,
+      close: chip.dataset.delimClose,
+      inner: chip.dataset.mathInner,
+      citeCmd: chip.dataset.citeCmd,
+      citeKeys: (chip.dataset.citeKeys ?? "").split(",").filter(Boolean),
+      refCmd: chip.dataset.refCmd,
+      refKey: chip.dataset.refKey,
+    });
+  }
+
+  function updateChipTex(replacement: string) {
+    if (!activeChip) return;
+    const el = findChipEl(activeChip.chipId);
+    if (!el) return;
+    const parsed = parseProseNodes(replacement);
+    const first = parsed.nodes.find((n): n is Extract<ProseNode, { kind: "math" | "cite" | "ref" }> =>
+      n.kind === "math" || n.kind === "cite" || n.kind === "ref"
+    );
+    if (first) {
+      const fresh = createChipElement(el.ownerDocument, first, macros, citeMap, labelMap);
+      el.replaceWith(fresh);
+    } else {
+      el.dataset.tex = replacement;
+      el.textContent = replacement;
+    }
+    setActiveChip(null);
+    scheduleCommit();
+  }
+
+  const chipAnchor: Anchor | undefined = activeChip ? {
+    file: anchor.file,
+    file_uri: "",
+    line_start: anchor.line,
+    line_end: anchor.line,
+    tex_snippet: activeChip.tex,
+    phrase_tex: activeChip.tex,
+    selected_text: activeChip.tex,
+    source_sha256: anchor.source_sha256 ?? "",
+    confidence: 1,
+    build_id: "",
+    is_math: activeChip.kind === "math",
+    math_delim: activeChip.kind === "math" ? [activeChip.open || "$", activeChip.close || "$"] : undefined,
+    math_inner: activeChip.kind === "math" ? activeChip.inner : undefined,
+    math_macros: macros,
+    is_citation: activeChip.kind === "cite",
+    cite_cmd: activeChip.citeCmd,
+    cite_keys: activeChip.citeKeys,
+    available_cites: availableCites,
+    is_cross_ref: activeChip.kind === "ref",
+    available_labels: availableLabels,
+  } : undefined;
+
+  return (
+    <div
+      ref={wrapRef}
+      data-pdf-control=""
+      data-inplace-editor=""
+      onPointerDown={e => e.stopPropagation()}
+      onContextMenu={onContextMenu}
+      style={{
+        left: `calc(${(x0 / pageSize[0]) * 100}% - 3px)`,
+        top: `calc(${(y0 / pageSize[1]) * 100}% - 2px)`,
+        width: `calc(${((x1 - x0) / pageSize[0]) * 100}% + 6px)`,
+        minHeight: `calc(${((y1 - y0) / pageSize[1]) * 100}% + 4px)`,
+      }}
+      className="absolute z-20"
+    >
+      {/* Top-right quiet sync status pill */}
+      {syncStatus !== "idle" && (
+        <div
+          className={cn(
+            "pointer-events-none absolute -top-5 right-0 flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium shadow-xs",
+            syncStatus === "error"
+              ? "border-destructive/50 bg-popover text-destructive"
+              : "border-brand/40 bg-popover/95 text-brand"
+          )}
+        >
+          {syncStatus === "saving" ? <><span className="size-1.5 animate-pulse rounded-full bg-brand" /><span>排版中…</span></>
+            : syncStatus === "synced" ? <><Check className="size-3" strokeWidth={2.25} /></>
+            : <span>同步失败</span>}
+        </div>
+      )}
+
+      {/* Floating Word/Notion Mini Format Bar (ONLY when text is selected) */}
+      {miniBar && (
+        <div
+          style={{ left: miniBar.left, top: miniBar.top }}
+          onMouseDown={e => e.preventDefault()}
+          className="ui-pop-in absolute z-30 flex -translate-x-1/2 items-center gap-0.5 rounded-lg border border-border bg-popover/98 px-1.5 py-1 text-xs text-foreground shadow-lg"
+        >
+          {([
+            ["bold", "粗体", Bold],
+            ["italic", "斜体", Italic],
+            ["underline", "下划线", Underline],
+            ["strike", "删除线", Strikethrough],
+          ] as const).map(([act, title, Icon]) => (
+            <button
+              key={act}
+              type="button"
+              title={title}
+              aria-label={title}
+              onMouseDown={e => e.preventDefault()}
+              onClick={() => applySelectionFormat(act)}
+              className="inline-flex size-6 cursor-pointer items-center justify-center rounded hover:bg-accent"
+            >
+              <Icon className="size-3.5" />
+            </button>
+          ))}
+          <span className="mx-0.5 h-4 w-px bg-border" />
+          {TEXT_COLORS.map(c => (
+            <button
+              key={c.name || "default"}
+              type="button"
+              title={c.label}
+              aria-label={c.label}
+              onMouseDown={e => e.preventDefault()}
+              onClick={() => applySelectionFormat({ color: c.name })}
+              className="inline-flex size-5 cursor-pointer items-center justify-center rounded-full hover:bg-accent"
+            >
+              <span
+                className={cn("size-3 rounded-full border", !c.hex && "border-border bg-foreground")}
+                style={c.hex ? { backgroundColor: c.hex, borderColor: c.hex } : undefined}
+              />
+            </button>
+          ))}
+          <span className="mx-0.5 h-4 w-px bg-border" />
+          <button
+            type="button"
+            title="清除样式"
+            aria-label="清除样式"
+            onMouseDown={e => e.preventDefault()}
+            onClick={() => applySelectionFormat("clear")}
+            className="inline-flex size-6 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+          >
+            <RemoveFormatting className="size-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Paper-matched live contentEditable paragraph surface */}
+      <div
+        ref={editorRef}
+        contentEditable={!disabled}
+        suppressContentEditableWarning
+        spellCheck={false}
+        aria-label="段落原位编辑"
+        onInput={() => {
+          scheduleCommit();
+        }}
+        onClick={handleChipClick}
+        onMouseUp={() => requestAnimationFrame(updateMiniBar)}
+        onKeyUp={() => requestAnimationFrame(updateMiniBar)}
+        onKeyDown={e => {
+          if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            if (activeChip) { setActiveChip(null); return; }
+            flushCommit();
+            onClose();
+            return;
+          }
+          if ((e.ctrlKey || e.metaKey) && (e.key === "s" || e.key === "S" || e.key === "Enter")) {
+            e.preventDefault();
+            e.stopPropagation();
+            flushCommit();
+          }
+        }}
+        style={{
+          fontSize: `${Math.max(10, anchor.font_size_bp * scale)}px`,
+          lineHeight: `${Math.max(13, anchor.line_height_bp * scale)}px`,
+          textIndent: anchor.first_line_indent_bp > 1 ? `${anchor.first_line_indent_bp * scale}px` : undefined,
+        }}
+        className="size-full rounded-[3px] bg-white px-1 py-0.5 font-serif text-[#111] whitespace-pre-wrap break-words shadow-xs ring-1 ring-brand/50 outline-none select-text"
+      />
+
+      {/* Inline Chip Editor Card (when clicking a math / cite / ref chip) */}
+      {activeChip && chipAnchor && (
+        <div
+          onPointerDown={e => e.stopPropagation()}
+          className="ui-pop-in absolute top-full left-0 z-30 mt-1.5 w-[min(25rem,calc(100vw-2rem))] rounded-lg border border-border bg-popover p-3 text-xs text-foreground shadow-lg"
+        >
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <span className="font-medium">
+              {activeChip.kind === "math" ? "编辑行内公式" : activeChip.kind === "cite" ? "编辑文献引文" : "编辑交叉引用"}
+            </span>
+            <Button type="button" size="icon" variant="ghost" className="size-6" aria-label="关闭芯片编辑" onClick={() => setActiveChip(null)}>
+              <X className="size-3.5" />
+            </Button>
+          </div>
+          {activeChip.kind === "math" && (
+            <VisualMathEditor anchor={chipAnchor} disabled={!!disabled} onSave={updateChipTex} />
+          )}
+          {activeChip.kind === "cite" && (
+            <CitationEditor anchor={chipAnchor} disabled={!!disabled} onSave={updateChipTex} />
+          )}
+          {activeChip.kind === "ref" && (
+            <CrossRefEditor
+              anchor={chipAnchor}
+              disabled={!!disabled}
+              onSave={({ replacement }) => updateChipTex(replacement)}
+              onJumpPage={onJumpPage}
+            />
+          )}
+        </div>
       )}
     </div>
   );

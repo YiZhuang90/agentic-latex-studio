@@ -41,7 +41,7 @@ from server.remarks import (
 )
 from server.renderer import Renderer
 from server.superpowers import TITLES, SuperpowerEngine, manuscript_sources
-from server.synctex_engine import decode_source, is_content_source
+from server.synctex_engine import decode_source, is_content_source, resolve_paragraph_edit_anchor
 from server.win_proc import Cancelled, retry_file_op
 
 
@@ -1411,8 +1411,10 @@ class Studio:
         "tex_path": STRING, "target_file": STRING, "source_sha256": STRING,
         "edit_span": prop("array", minItems=2, maxItems=2, items=prop("integer", minimum=0)),
         "original_snippet": STRING, "replacement": STRING,
+        "show_remarks": prop("boolean"),
     }, ("tex_path", "target_file", "source_sha256", "edit_span", "original_snippet", "replacement"), app=True)
-    def direct_edit(self, tex_path, target_file, source_sha256, edit_span, original_snippet, replacement):
+    def direct_edit(self, tex_path, target_file, source_sha256, edit_span, original_snippet, replacement,
+                    show_remarks=None):
         main_path = self.current_path(tex_path)
         with self.build_submission:
             file_path = Path(target_file).resolve()
@@ -1434,11 +1436,17 @@ class Studio:
             if replacement == original_snippet or normalized == original_snippet:
                 with self.lock:
                     self.documents.setdefault(main_path, Document())
-                    return "源码片段未变更", self.public_doc(main_path, "normal")
+                    noop_doc = self.public_doc(main_path, "normal")
+                    noop_doc["source_sha256"] = source_sha256
+                    noop_doc["edit_span"] = [start, end]
+                    return "源码片段未变更", noop_doc
             new_decoded = decoded[:start] + normalized + decoded[end:]
+            preamble_delta = 0
             main_preamble_update = None
             if file_path == main_path:
+                before_len = len(new_decoded)
                 new_decoded, _ = _ensure_preamble_packages(new_decoded, normalized)
+                preamble_delta = len(new_decoded) - before_len
             elif r"\sout{" in normalized or r"\textcolor{" in normalized or r"\color{" in normalized:
                 try:
                     main_raw = main_path.read_bytes()
@@ -1479,8 +1487,21 @@ class Studio:
                 finally:
                     mtmp.unlink(missing_ok=True)
             self.checkpoints.record(main_path, checkpoint_files, origin="manual", label="直接修改源码")
-            self.build(main_path, origin="app", note="直接改稿", wait=False)
-        return "已保存修改并更新 PDF", self.public_doc(main_path, "normal")
+            with self.lock:
+                rec = self.documents.setdefault(main_path, Document())
+                if show_remarks is not None:
+                    rec.show_remarks = bool(show_remarks)
+                want_rem = bool(rec.show_remarks)
+            if want_rem:
+                self.build(main_path, origin="app", note="直接改稿", wait=False, use_fmt=True, show_remarks=True)
+            else:
+                self.build(main_path, origin="app", note="直接改稿", wait=False)
+        doc_payload = self.public_doc(main_path, "normal")
+        new_start = start + preamble_delta
+        doc_payload["source_sha256"] = hashlib.sha256(updated).hexdigest()
+        doc_payload["edit_span"] = [new_start, new_start + len(normalized)]
+        doc_payload["state"] = self.state(tex_path=main_path, override_path=True)
+        return "已保存修改并更新 PDF", doc_payload
 
     @tool("latex_studio_app_checkpoints", "Manage local versions", "List, create, preview or restore checkpoints.", {
         "action": choice("list", "create", "preview_restore", "restore"), "tex_path": STRING,
@@ -1841,10 +1862,11 @@ class Studio:
         )
         return "源码包导出完成", result
 
-    @tool("latex_studio_app_action", "画布交互与备注操作", "切换文中备注显示、更新或删除备注、调整或替换图像、解析右键插入锚点、导入图像及无源码插入。", {
+    @tool("latex_studio_app_action", "画布交互与备注操作", "切换文中备注显示、更新或删除备注、调整或替换图像、解析右键插入锚点与段落原地编辑、导入图像及无源码插入。", {
         "action": choice(
             "toggle_remarks", "update_remark", "delete_remark",
-            "resolve_insert_anchor", "import_figure", "insert_at_anchor",
+            "resolve_insert_anchor", "resolve_paragraph_edit",
+            "import_figure", "insert_at_anchor",
             "update_figure", "list_figures",
         ),
         "tex_path": STRING,
@@ -1859,6 +1881,7 @@ class Studio:
         "x_bp": NUMBER,
         "y_bp": NUMBER,
         "selected_text": STRING,
+        "clicked_word": STRING,
         "inline_char_offset": prop("integer", minimum=0),
         "block_after_line": prop("integer", minimum=1),
         "insert_kind": choice("cite", "ref", "inline_math", "display_math", "figure", "remark"),
@@ -1879,6 +1902,7 @@ class Studio:
         x_bp=None,
         y_bp=None,
         selected_text="",
+        clicked_word="",
         inline_char_offset=None,
         block_after_line=None,
         insert_kind=None,
@@ -1961,6 +1985,24 @@ class Studio:
                 snapshot, int(page), float(x_bp), float(y_bp), selected_text or "", project_root, path
             )
             return "已解析插入锚点", anchor
+
+        if action == "resolve_paragraph_edit":
+            if page is None or x_bp is None or y_bp is None:
+                raise ValueError("解析段落编辑必须提供 page、x_bp 和 y_bp")
+            if build_id:
+                snapshot = self.resolve_snapshot(build_id, path)
+            else:
+                with self.lock:
+                    record = self.documents.get(path)
+                    use_notes = bool(record and record.show_remarks and self.snapshot_for(path, "notes"))
+                    snapshot = self.snapshot_for(path, "notes" if use_notes else "normal")
+                if snapshot is None:
+                    raise ValueError("当前文档尚无可用 PDF 快照")
+            para_anchor = resolve_paragraph_edit_anchor(
+                snapshot, int(page), float(x_bp), float(y_bp),
+                clicked_word or selected_text or "", project_root, path,
+            )
+            return "已解析段落编辑锚点", para_anchor
 
         if action == "import_figure":
             return "导入图像", import_figure_dialog(project_root, path)

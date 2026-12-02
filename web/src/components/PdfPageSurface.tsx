@@ -25,6 +25,7 @@ interface Props {
   scheduler: Scheduler;
   words: Word[];
   boxMode: boolean;
+  directEditMode?: boolean;
   interactive: boolean;
   inWindow: boolean;
   isCurrent: boolean;
@@ -38,6 +39,7 @@ interface Props {
   pendingResize?: { id: string; targetRatio: number; replacing?: boolean };
   pulse?: { rects: Rect[]; key: number };
   onSelect: (page: number, selection: Selection) => void;
+  onClickProse?: (info: { page: number; x_bp: number; y_bp: number; clicked_word: string }) => void;
   onRemarkClick?: (remark: RenderedRemark) => void;
   onSelectFigure?: (figure: RenderedFigure | undefined) => void;
   onResizeFigure?: (figure: RenderedFigure, newRatio: number) => void;
@@ -160,6 +162,7 @@ export function PdfPageSurface({
   scheduler,
   words,
   boxMode,
+  directEditMode,
   interactive,
   inWindow,
   isCurrent,
@@ -173,6 +176,7 @@ export function PdfPageSurface({
   pendingResize,
   pulse,
   onSelect,
+  onClickProse,
   onRemarkClick,
   onSelectFigure,
   onResizeFigure,
@@ -531,6 +535,14 @@ export function PdfPageSurface({
           return;
         }
         if (selectedFigureId) onSelectFigure?.(undefined);
+        if (directEditMode && onClickProse) {
+          const hitWord = hitTestPageLines(lines, point[0], point[1], 10);
+          if (hitWord) {
+            const clickedWord = lines[hitWord.lineIdx]?.words[hitWord.wordIdx]?.text ?? "";
+            onClickProse({ page, x_bp: point[0], y_bp: point[1], clicked_word: clickedWord });
+            return;
+          }
+        }
       }
     } else {
       figClickStart.current = null;

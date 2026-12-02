@@ -2672,3 +2672,465 @@ class SyncIndex:
             result.setdefault("available_cites", _format_available_cites(bib_map))
             result.setdefault("available_labels", _format_available_labels(label_map))
         return result
+
+
+_SCOPED_TEXT_CMD_RE = re.compile(
+    r"\\(?:caption|title|section|subsection|subsubsection|paragraph|subparagraph|chapter)\*?(?:\[[^\]]*\])?\s*\{"
+)
+_NON_PROSE_ENVS = {
+    "equation", "equation*", "align", "align*", "gather", "gather*",
+    "multline", "multline*", "flalign", "flalign*", "eqnarray", "eqnarray*",
+    "tabular", "tabular*", "tabularx", "array", "tikzpicture", "pgfpicture",
+    "verbatim", "verbatim*", "lstlisting", "minted", "thebibliography",
+}
+_PARA_BOUNDARY_CMD_RE = re.compile(
+    r"^\s*\\(?:section|subsection|subsubsection|chapter|paragraph|subparagraph|title|caption|"
+    r"maketitle|tableofcontents|label|centering|includegraphics|bibliography|bibliographystyle|"
+    r"begin\{|end\{|newpage|clearpage|vspace|hspace|noindent\s*$)"
+)
+_BOILERPLATE_LABELS = {"key words", "key words:", "keywords", "keywords:", "abstract", "references"}
+
+
+def _median_float(values: list[float], default: float) -> float:
+    if not values:
+        return default
+    s = sorted(values)
+    mid = len(s) // 2
+    return s[mid] if len(s) % 2 == 1 else (s[mid - 1] + s[mid]) * 0.5
+
+
+def _extract_pdf_lines_fast(pdf_bytes: bytes, page_num: int) -> tuple[list[dict], list[dict], float, float]:
+    """Extract prose lines + lineno margin stubs using flags=0 (ZERO image decoding)."""
+    import pymupdf as fitz
+
+    with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+        if not 1 <= page_num <= len(doc):
+            return [], [], 612.0, 792.0
+        page = doc[page_num - 1]
+        pw, ph = float(page.rect.width), float(page.rect.height)
+        data = page.get_text("dict", flags=0)
+
+    raw_lines: list[dict] = []
+    wide_x0s: list[float] = []
+    wide_x1s: list[float] = []
+    for b_idx, blk in enumerate(data.get("blocks", ())):
+        if blk.get("type") != 0:
+            continue
+        for ln in blk.get("lines", ()):
+            spans = ln.get("spans") or []
+            txt = "".join(s.get("text", "") for s in spans).strip()
+            if not txt:
+                continue
+            bbox = [float(v) for v in ln["bbox"]]
+            w = bbox[2] - bbox[0]
+            if w >= pw * 0.35 and len(txt) >= 20:
+                wide_x0s.append(bbox[0])
+                wide_x1s.append(bbox[2])
+            sizes = [float(s.get("size", 10.0)) for s in spans if s.get("text", "").strip() and float(s.get("size", 0)) >= 6.5]
+            all_sizes = [float(s.get("size", 10.0)) for s in spans if s.get("text", "").strip()]
+            fsize = _median_float(sizes or all_sizes, 10.0)
+            origin_ys = [float(s["origin"][1]) for s in spans if isinstance(s.get("origin"), (list, tuple)) and len(s["origin"]) == 2]
+            baseline_y = _median_float(origin_ys, bbox[3])
+            raw_lines.append({
+                "bbox": bbox,
+                "text": txt,
+                "spans": spans,
+                "block_idx": b_idx,
+                "font_size": fsize,
+                "baseline_y": baseline_y,
+            })
+
+    body_x0 = min(wide_x0s) if wide_x0s else pw * 0.10
+    body_x1 = max(wide_x1s) if wide_x1s else pw * 0.90
+
+    prose_lines: list[dict] = []
+    margin_lines: list[dict] = []
+    for ln in raw_lines:
+        x0, y0, x1, y1 = ln["bbox"]
+        txt = ln["text"]
+        is_lineno = bool(re.fullmatch(r"\d{1,4}", txt)) and (x1 <= body_x0 + 4.0 or x0 >= body_x1 - 4.0)
+        is_running_hdr = (y1 < 50.0 or y0 > ph - 38.0) and len(txt) < 60 and (x1 - x0) < pw * 0.65
+        if is_lineno or is_running_hdr:
+            margin_lines.append(ln)
+        else:
+            prose_lines.append(ln)
+
+    prose_lines.sort(key=lambda item: (round(item["bbox"][1], 1), item["bbox"][0]))
+    return prose_lines, margin_lines, pw, ph
+
+
+def _find_enclosing_scoped_command(full_text: str, line_start_off: int, line_end_off: int) -> tuple[int, int] | None:
+    """If line lies inside \\caption{...}, \\title{...}, or \\section*{...}, return inner brace span."""
+    # Search up to 2500 chars backward for an enclosing command opening before line_end_off
+    search_from = max(0, line_start_off - 2500)
+    best = None
+    pos = search_from
+    while pos < line_end_off:
+        m = _SCOPED_TEXT_CMD_RE.search(full_text, pos, line_end_off)
+        if not m:
+            break
+        open_b = m.end() - 1
+        line_s = full_text.rfind("\n", 0, m.start()) + 1
+        if not re.search(r"(?<!\\)%", full_text[line_s:m.start()]):
+            close_b = _scan_balanced_group(full_text, open_b, "{", "}")
+            if open_b < line_end_off and close_b > line_start_off:
+                best = (open_b + 1, close_b - 1)
+        pos = m.end()
+    return best
+
+
+def _is_inside_non_prose_env(lines: list[str], target_line: int) -> bool:
+    stack: list[str] = []
+    env_begin = re.compile(r"\\begin\s*\{([a-zA-Z*]+)\}")
+    env_end = re.compile(r"\\end\s*\{([a-zA-Z*]+)\}")
+    for ln in lines[: max(0, target_line)]:
+        clean = _strip_tex_comment(ln)
+        for bm in env_begin.finditer(clean):
+            stack.append(bm.group(1))
+        for em in env_end.finditer(clean):
+            for idx in range(len(stack) - 1, -1, -1):
+                if stack[idx] == em.group(1):
+                    del stack[idx]
+                    break
+    return any(env in _NON_PROSE_ENVS for env in stack)
+
+
+def _find_inline_percent_offset(line: str) -> int:
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "%":
+            return i
+        i += 1
+    return -1
+
+
+def _word_at_x(line_info: dict, x_bp: float) -> tuple[str, int]:
+    """Return (word_near_x, char_offset_in_line) by interpolating across spans on clicked line."""
+    cursor = 0
+    full_txt = line_info["text"]
+    best_offset = 0
+    found = False
+    for sp in line_info.get("spans") or ():
+        stxt = sp.get("text", "")
+        if not stxt:
+            continue
+        sx0, _, sx1, _ = sp["bbox"]
+        if x_bp <= sx0:
+            best_offset = cursor
+            found = True
+            break
+        if sx0 <= x_bp <= sx1:
+            frac = (x_bp - sx0) / max(1.0, sx1 - sx0)
+            best_offset = cursor + int(round(frac * len(stxt)))
+            found = True
+            break
+        cursor += len(stxt)
+    if not found:
+        best_offset = len(full_txt)
+    best_offset = max(0, min(len(full_txt), best_offset))
+
+    # Extract word around best_offset
+    lo = best_offset
+    while lo > 0 and not full_txt[lo - 1].isspace():
+        lo -= 1
+    hi = best_offset
+    while hi < len(full_txt) and not full_txt[hi].isspace():
+        hi += 1
+    return full_txt[lo:hi].strip(".,;:()[]{}"), best_offset
+
+
+def resolve_paragraph_edit_anchor(
+    snapshot,
+    page: int,
+    x_bp: float,
+    y_bp: float,
+    clicked_word: str,
+    project_root: Path,
+    main_tex_path: Path,
+) -> dict:
+    """Resolve a single PDF click into a paragraph-level Word-like in-place editing anchor (< 50 ms)."""
+    prose_lines, margin_lines, pw, ph = _extract_pdf_lines_fast(snapshot.pdf, page)
+
+    def reject(reason: str, file_str: str = "", line_no: int = 1) -> dict:
+        return {
+            "direct_editable": False,
+            "direct_edit_reason": reason,
+            "file": file_str,
+            "line": line_no,
+            "edit_span": {"start": 0, "end": 0},
+            "phrase_span": [0, 0],
+            "tex_snippet": "",
+            "source_sha256": "",
+            "paragraph_box_bp": [round(x_bp, 2), round(y_bp, 2), round(x_bp, 2), round(y_bp, 2)],
+            "font_size_bp": 10.0,
+            "line_height_bp": 12.2,
+            "first_line_indent_bp": 0.0,
+            "caret_text_offset": 0,
+            "available_cites": [],
+            "available_labels": [],
+            "math_macros": {},
+            "style_context": {"bold": False, "italic": False, "underline": False, "strike": False, "color": "", "is_note": False},
+        }
+
+    # 1. Reject clicks directly on lineno margin numbers or running headers/page numbers
+    for mln in margin_lines:
+        mx0, my0, mx1, my1 = mln["bbox"]
+        if (mx0 - 3.0) <= x_bp <= (mx1 + 3.0) and (my0 - 2.0) <= y_bp <= (my1 + 2.0):
+            return reject("此处为模板自动生成内容（页眉/行号/页码），无法原地编辑")
+
+    # 2. Locate clicked prose line on page (require horizontal proximity so margin/lineno clicks reject cleanly)
+    clicked_idx = None
+    best_dist = 1e9
+    for idx, ln in enumerate(prose_lines):
+        lx0, ly0, lx1, ly1 = ln["bbox"]
+        if (lx0 - 6.0) <= x_bp <= (lx1 + 6.0) and (ly0 - 4.0) <= y_bp <= (ly1 + 4.0):
+            clicked_idx = idx
+            break
+        dy = 0.0 if ly0 <= y_bp <= ly1 else min(abs(y_bp - ly0), abs(y_bp - ly1))
+        dx = 0.0 if lx0 <= x_bp <= lx1 else min(abs(x_bp - lx0), abs(x_bp - lx1))
+        dist = dy * 2.0 + dx * 0.5
+        if dy <= 10.0 and dx <= 12.0 and dist < best_dist:
+            best_dist = dist
+            clicked_idx = idx
+
+    if clicked_idx is None:
+        return reject("请点击正文段落文字以原地编辑")
+
+    clicked_line = prose_lines[clicked_idx]
+    if clicked_line is not None:
+        norm_clicked = clicked_line["text"].strip().lower()
+        if norm_clicked in _BOILERPLATE_LABELS or norm_clicked.startswith("key words:"):
+            if norm_clicked in _BOILERPLATE_LABELS or x_bp <= clicked_line["bbox"][0] + 62.0:
+                return reject("此处为模板自动生成栏目标题（如 Key words），无法原地编辑")
+
+    inferred_word = ""
+    char_in_line = 0
+    if clicked_line is not None:
+        inferred_word, char_in_line = _word_at_x(clicked_line, x_bp)
+    query_word = (clicked_word or "").strip() or inferred_word
+
+    # 3. SyncTeX inverse lookup
+    inv = snapshot.index.inverse(page, x_bp, y_bp, None, query_word)
+    root = Path(project_root).resolve()
+    main_path = Path(main_tex_path).resolve()
+    raw_file = Path(inv["file"]).resolve()
+    target_file = raw_file if (raw_file.is_relative_to(root) and raw_file.is_file()) else main_path
+
+    if (
+        not target_file.is_relative_to(root)
+        or not target_file.is_file()
+        or target_file.suffix.lower() not in (".tex", ".ltx")
+        or not is_content_source(target_file)
+    ):
+        return reject("此处位于只读模板或外部文件，无法原地编辑", str(target_file), int(inv.get("line_start") or 1))
+
+    raw_bytes = target_file.read_bytes()
+    source_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    full_text, _ = decode_source(raw_bytes)
+    lines = [ln.removesuffix("\r") for ln in full_text.split("\n")]
+    line_offsets = [0, *(m.end() for m in re.finditer("\n", full_text))]
+
+    line_no = max(1, min(len(lines), int(inv.get("line_start") or 1)))
+    p_span = inv.get("phrase_span")
+    if (
+        raw_file == target_file
+        and isinstance(p_span, list)
+        and len(p_span) == 2
+        and 0 <= p_span[0] < p_span[1] <= len(full_text)
+    ):
+        anchor_s_off, anchor_e_off = int(p_span[0]), int(p_span[1])
+        line_no = max(1, min(len(lines), full_text.count("\n", 0, anchor_s_off) + 1))
+    else:
+        anchor_s_off = line_offsets[line_no - 1]
+        anchor_e_off = anchor_s_off + len(lines[line_no - 1])
+
+    # 4. Scope to \caption{}/\section{}/\title{} OR expand prose paragraph boundaries
+    scoped = _find_enclosing_scoped_command(full_text, anchor_s_off, anchor_e_off)
+    is_scoped_cmd = scoped is not None
+    if scoped is not None:
+        span_start, span_end = scoped
+        start_line = full_text.count("\n", 0, span_start) + 1
+    else:
+        if _is_inside_non_prose_env(lines, line_no):
+            return reject("独立公式或表格请通过右键或公式编辑器修改", str(target_file), line_no)
+        cur_stripped = lines[line_no - 1].strip()
+        if not cur_stripped or cur_stripped.startswith("%") or (
+            _PARA_BOUNDARY_CMD_RE.match(lines[line_no - 1]) and not cur_stripped.startswith(r"\item")
+        ):
+            return reject("此处为结构命令或注释行，无法作为正文段落原地编辑", str(target_file), line_no)
+
+        # Expand upward to start of paragraph
+        p_start = line_no
+        while p_start > 1:
+            if lines[p_start - 1].lstrip().startswith(r"\item"):
+                break
+            prev = lines[p_start - 2]
+            prev_s = prev.strip()
+            if not prev_s or prev_s.startswith("%") or _PARA_BOUNDARY_CMD_RE.match(prev):
+                break
+            p_start -= 1
+
+        # Expand downward to end of paragraph
+        p_end = line_no
+        while p_end < len(lines):
+            nxt = lines[p_end]
+            nxt_s = nxt.strip()
+            if not nxt_s or nxt_s.startswith("%") or _PARA_BOUNDARY_CMD_RE.match(nxt) or nxt_s.startswith(r"\item"):
+                break
+            p_end += 1
+
+        span_start = line_offsets[p_start - 1]
+        last_line_str = lines[p_end - 1]
+        pct = _find_inline_percent_offset(last_line_str)
+        last_code_len = pct if pct >= 0 else len(last_line_str)
+        span_end = line_offsets[p_end - 1] + last_code_len
+        # Strip leading \item[...] / \item prefix if clicked inside an item
+        item_m = re.match(r"^[ \t]*\\item(?:\[[^\]]*\])?[ \t]*", full_text[span_start:span_end])
+        if item_m:
+            span_start += item_m.end()
+        start_line = p_start
+
+    # Trim leading/trailing whitespace cleanly
+    seg = full_text[span_start:span_end]
+    lead = len(seg) - len(seg.lstrip())
+    trail = len(seg) - len(seg.rstrip())
+    span_start += lead
+    span_end -= trail
+    if span_end <= span_start:
+        return reject("未定位到可编辑的正文段落", str(target_file), line_no)
+
+    tex_snippet = full_text[span_start:span_end]
+    macros = inv.get("math_macros") or {}
+    bib_map = snapshot.index._get_bib_map()
+    label_map = snapshot.index._get_label_map()
+
+    # Guard against clicking boilerplate text that didn't match the resolved paragraph
+    if clicked_line is not None and not is_scoped_cmd and len(clicked_line["text"]) >= 4:
+        norm_line = clicked_line["text"].strip().lower()
+        if norm_line in _BOILERPLATE_LABELS:
+            return reject("此处为模板自动生成内容，无法原地编辑", str(target_file), start_line)
+        overlap = _lexical_overlap_score(
+            clicked_line["text"], tex_snippet, bib_map=bib_map, macros=macros, label_map=label_map
+        )
+        if overlap < 0.20 and not ("$" in tex_snippet or _ANY_CITE_RE.search(tex_snippet) or _ANY_REF_RE.search(tex_snippet)):
+            return reject("此处由模板自动生成，无法原地编辑", str(target_file), start_line)
+
+    # 5. Compute rendered PDF paragraph_box_bp, font_size_bp, line_height_bp, first_line_indent_bp
+    if clicked_idx is not None:
+        base_size = clicked_line["font_size"]
+        # Determine column left/right from nearby prose lines
+        col_x0 = min(ln["bbox"][0] for ln in prose_lines)
+        col_x1 = max(ln["bbox"][2] for ln in prose_lines)
+        max_vgap = max(6.0, base_size * 0.72)
+
+        top_i = clicked_idx
+        while top_i > 0:
+            cur_ln = prose_lines[top_i]
+            prev_ln = prose_lines[top_i - 1]
+            vgap = cur_ln["bbox"][1] - prev_ln["bbox"][3]
+            if vgap > max_vgap or vgap < -4.0:
+                break
+            if abs(prev_ln["font_size"] - base_size) > 1.8:
+                break
+            # Horizontal column overlap check
+            if min(cur_ln["bbox"][2], prev_ln["bbox"][2]) <= max(cur_ln["bbox"][0], prev_ln["bbox"][0]):
+                break
+            # Paragraph break: current line has first-line indent AND previous line ended noticeably short
+            if (cur_ln["bbox"][0] - col_x0) > 6.0 and (col_x1 - prev_ln["bbox"][2]) > 14.0:
+                break
+            top_i -= 1
+
+        bot_i = clicked_idx
+        while bot_i + 1 < len(prose_lines):
+            cur_ln = prose_lines[bot_i]
+            nxt_ln = prose_lines[bot_i + 1]
+            vgap = nxt_ln["bbox"][1] - cur_ln["bbox"][3]
+            if vgap > max_vgap or vgap < -4.0:
+                break
+            if abs(nxt_ln["font_size"] - base_size) > 1.8:
+                break
+            if min(cur_ln["bbox"][2], nxt_ln["bbox"][2]) <= max(cur_ln["bbox"][0], nxt_ln["bbox"][0]):
+                break
+            # Paragraph break: next line has first-line indent AND current line ended noticeably short
+            if (nxt_ln["bbox"][0] - col_x0) > 6.0 and (col_x1 - cur_ln["bbox"][2]) > 14.0:
+                break
+            bot_i += 1
+
+        para_lines = prose_lines[top_i : bot_i + 1]
+        px0 = min(ln["bbox"][0] for ln in para_lines)
+        py0 = min(ln["bbox"][1] for ln in para_lines)
+        px1 = max(ln["bbox"][2] for ln in para_lines)
+        py1 = max(ln["bbox"][3] for ln in para_lines)
+        paragraph_box_bp = [round(px0, 2), round(py0, 2), round(px1, 2), round(py1, 2)]
+
+        font_size_bp = round(_median_float([ln["font_size"] for ln in para_lines], 10.0), 2)
+        deltas = [
+            para_lines[k + 1]["baseline_y"] - para_lines[k]["baseline_y"]
+            for k in range(len(para_lines) - 1)
+            if (para_lines[k + 1]["baseline_y"] - para_lines[k]["baseline_y"]) > 1.0
+        ]
+        if deltas:
+            raw_lh = _median_float(deltas, font_size_bp * 1.22)
+            line_height_bp = round(max(font_size_bp * 1.05, min(font_size_bp * 1.80, raw_lh)), 2)
+        else:
+            line_height_bp = round(font_size_bp * 1.22, 2)
+
+        if len(para_lines) >= 2:
+            body_left = min(ln["bbox"][0] for ln in para_lines[1:])
+            raw_indent = para_lines[0]["bbox"][0] - body_left
+            first_line_indent_bp = round(raw_indent, 2) if raw_indent >= 3.0 else 0.0
+        else:
+            first_line_indent_bp = 0.0
+
+        # 6. Compute caret_text_offset in rendered paragraph plain text
+        rel_clicked = clicked_idx - top_i
+        prefix_len = sum(len(para_lines[k]["text"]) + 1 for k in range(rel_clicked))
+        caret_text_offset = max(0, prefix_len + char_in_line)
+        rendered_para_str = " ".join(ln["text"] for ln in para_lines)
+        if clicked_word and clicked_word.strip():
+            cw = clicked_word.strip()
+            best_pos = None
+            pos = 0
+            while True:
+                hit = rendered_para_str.lower().find(cw.lower(), pos)
+                if hit < 0:
+                    break
+                if best_pos is None or abs(hit - caret_text_offset) < abs(best_pos - caret_text_offset):
+                    best_pos = hit
+                pos = hit + 1
+            if best_pos is not None and abs(best_pos - caret_text_offset) <= 24:
+                caret_text_offset = best_pos
+        caret_text_offset = max(0, min(len(rendered_para_str), caret_text_offset))
+    else:
+        paragraph_box_bp = [round(max(0.0, x_bp - 80.0), 2), round(max(0.0, y_bp - 10.0), 2),
+                            round(min(pw, x_bp + 200.0), 2), round(min(ph, y_bp + 24.0), 2)]
+        font_size_bp = 10.0
+        line_height_bp = 12.2
+        first_line_indent_bp = 0.0
+        caret_text_offset = 0
+
+    style_ctx = _detect_style_context(full_text, span_start, span_end)
+    return {
+        "direct_editable": True,
+        "direct_edit_reason": "",
+        "file": str(target_file),
+        "line": start_line,
+        "edit_span": {"start": span_start, "end": span_end},
+        "phrase_span": [span_start, span_end],
+        "tex_snippet": tex_snippet,
+        "source_sha256": source_sha256,
+        "paragraph_box_bp": paragraph_box_bp,
+        "font_size_bp": font_size_bp,
+        "line_height_bp": line_height_bp,
+        "first_line_indent_bp": first_line_indent_bp,
+        "caret_text_offset": caret_text_offset,
+        "available_cites": inv.get("available_cites") or _format_available_cites(bib_map),
+        "available_labels": inv.get("available_labels") or _format_available_labels(label_map),
+        "math_macros": macros,
+        "style_context": style_ctx,
+    }

@@ -1,5 +1,5 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
-import { Activity, AlertCircle, Atom, BookOpen, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Download, FileText, FolderArchive, FolderOpen, FolderPlus, GitCompare, History, Layers, ListTree, Maximize, MessageSquare, MessageSquarePlus, Minus, Package, PencilLine, Plus, RefreshCw, Scan, Search, Sparkles, X } from "lucide-react";
+import { Activity, AlertCircle, Atom, BookOpen, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Copy, Download, FileText, FolderArchive, FolderOpen, FolderPlus, GitCompare, History, ImagePlus, Layers, Link2, ListTree, Maximize, MessageSquare, MessageSquarePlus, Minus, Package, PencilLine, Plus, Quote, RefreshCw, Scan, Search, Sigma, Sparkles, StickyNote, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { z } from "zod/v4";
@@ -19,9 +19,9 @@ import { Switch } from "./components/ui/switch";
 import { Tabs, TabsList, TabsTrigger } from "./components/ui/tabs";
 import { Textarea } from "./components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./components/ui/tooltip";
-import type { AgentFixItem, AgyProjectItem, Anchor, Annotation, CheckpointEntry, CheckpointListResponse, ExportMode, ExportResponse, FixDiagnosticsResponse, Focus, InsertAnchor, InsertKind, LocalReplacementItem, ProjectListResponse, Projection, ProofreadCategory, ProofreadResponse, Rect, RenderedFigure, RenderedRemark, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, WarningItem, Word } from "./lib/contracts";
+import type { AgentFixItem, AgyProjectItem, Anchor, Annotation, CheckpointEntry, CheckpointListResponse, ExportMode, ExportResponse, FixDiagnosticsResponse, Focus, InsertAnchor, InsertKind, LocalReplacementItem, ParagraphEditAnchor, ProjectListResponse, Projection, ProofreadCategory, ProofreadResponse, Rect, RenderedFigure, RenderedRemark, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, WarningItem, Word } from "./lib/contracts";
 import { CitationEditor, VisualMathEditor } from "./lib/mathEdit";
-import { CrossRefEditor, MixedProseEditor } from "./lib/proseEdit";
+import { CrossRefEditor, InPlaceParagraphEditor, MixedProseEditor } from "./lib/proseEdit";
 import { Scheduler } from "./lib/scheduler";
 import { anchorMarkdown, filename, formatOutline, projectLabel, searchPage } from "./lib/selection";
 import { cn } from "./lib/utils";
@@ -313,12 +313,13 @@ function Studio() {
   }>();
   const ctxMenuSeq = useRef(0);
   const [insertPopup, setInsertPopup] = useState<{
-    kind: InsertKind;
+    kind: "cite" | "ref" | "formula" | "figure" | "remark";
     page: number;
     x_bp: number;
     y_bp: number;
     anchor: InsertAnchor;
   }>();
+  const [formulaDisplay, setFormulaDisplay] = useState(false);
   const [insertEqLabel, setInsertEqLabel] = useState("");
   const [insertFigPath, setInsertFigPath] = useState("");
   const [insertFigWidth, setInsertFigWidth] = useState("0.8\\textwidth");
@@ -326,6 +327,17 @@ function Studio() {
   const [insertFigLabel, setInsertFigLabel] = useState("");
   const [insertRemarkText, setInsertRemarkText] = useState("");
   const [importingFig, setImportingFig] = useState(false);
+  const [inPlacePara, setInPlacePara] = useState<{
+    id: number;
+    page: number;
+    x_bp: number;
+    y_bp: number;
+    anchor: ParagraphEditAnchor;
+  }>();
+  const [inPlaceSync, setInPlaceSync] = useState<"idle" | "saving" | "synced" | "error">("idle");
+  const inPlaceSeq = useRef(0);
+  const inPlaceLiveRef = useRef<{ file: string; span: [number, number]; sha: string; tex: string } | null>(null);
+  const inPlaceChain = useRef<Promise<void>>(Promise.resolve());
   const [selectedFigureId, setSelectedFigureId] = useState<string>();
   const [draggingFigure, setDraggingFigure] = useState(false);
   const [pendingFigureResize, setPendingFigureResize] = useState<{
@@ -1638,13 +1650,16 @@ function Studio() {
     });
   }
 
-  function openInsertKind(kind: InsertKind) {
+  function openInsertKind(kind: "cite" | "ref" | "formula" | "figure" | "remark") {
     if (!ctxMenu?.anchor) return;
     const { page: p, x_bp, y_bp, anchor } = ctxMenu;
     setCtxMenu(undefined);
     setGrounded(undefined);
     setActiveRemark(undefined);
-    if (kind === "display_math") setInsertEqLabel("");
+    if (kind === "formula") {
+      setFormulaDisplay(false);
+      setInsertEqLabel("");
+    }
     if (kind === "remark") setInsertRemarkText("");
     if (kind === "figure") {
       const firstFig = anchor.available_figures?.[0] ?? "";
@@ -1654,6 +1669,79 @@ function Studio() {
       setInsertFigLabel(firstFig ? autoFigLabel(firstFig) : "fig:");
     }
     setInsertPopup({ kind, page: p, x_bp, y_bp, anchor });
+  }
+
+  function handleClickProse(info: { page: number; x_bp: number; y_bp: number; clicked_word: string }) {
+    if (!doc?.build_id || working || interactionMode !== "edit") return;
+    const reqId = ++inPlaceSeq.current;
+    setCtxMenu(undefined);
+    setInsertPopup(undefined);
+    setActiveRemark(undefined);
+    setGrounded(undefined);
+    setSelectedFigureId(undefined);
+    void scheduler.call<ParagraphEditAnchor>(tool.action, {
+      action: "resolve_paragraph_edit",
+      tex_path: doc.tex_path,
+      build_id: doc.build_id,
+      page: info.page,
+      x_bp: info.x_bp,
+      y_bp: info.y_bp,
+      clicked_word: info.clicked_word,
+    }).then(anchor => {
+      if (inPlaceSeq.current !== reqId) return;
+      if (!anchor.direct_editable) {
+        setFeedback({ text: anchor.direct_edit_reason || "此处为模板固定区域，不支持原位直改。", warning: true });
+        return;
+      }
+      const span: [number, number] = Array.isArray(anchor.edit_span)
+        ? anchor.edit_span
+        : [anchor.edit_span.start, anchor.edit_span.end];
+      inPlaceLiveRef.current = {
+        file: anchor.file,
+        span,
+        sha: anchor.source_sha256 ?? "",
+        tex: anchor.tex_snippet,
+      };
+      setInPlaceSync("idle");
+      setInPlacePara({ id: reqId, page: info.page, x_bp: info.x_bp, y_bp: info.y_bp, anchor });
+    }).catch(error => {
+      if (inPlaceSeq.current !== reqId) return;
+      setFeedback({ text: `定位段落失败：${error instanceof Error ? error.message : String(error)}`, error: true });
+    });
+  }
+
+  function commitInPlacePara(nextTex: string) {
+    if (!doc) return;
+    const texPath = doc.tex_path;
+    const curShowRemarks = showRemarks;
+    setInPlaceSync("saving");
+    inPlaceChain.current = inPlaceChain.current.then(async () => {
+      const live = inPlaceLiveRef.current;
+      if (!live || nextTex === live.tex) return;
+      try {
+        const res = await scheduler.call<Record<string, unknown>>(tool.directEdit, {
+          tex_path: texPath,
+          target_file: live.file,
+          source_sha256: live.sha,
+          edit_span: live.span,
+          original_snippet: live.tex,
+          replacement: nextTex,
+          show_remarks: curShowRemarks,
+        });
+        const nextSha = typeof res?.source_sha256 === "string" ? res.source_sha256 : live.sha;
+        const nextSpan: [number, number] = Array.isArray(res?.edit_span) && res.edit_span.length === 2
+          ? [Number(res.edit_span[0]), Number(res.edit_span[1])]
+          : [live.span[0], live.span[0] + nextTex.length];
+        inPlaceLiveRef.current = { file: live.file, span: nextSpan, sha: nextSha, tex: nextTex };
+        const returnedState = extractStudioState(res);
+        if (returnedState) publish(returnedState);
+        else await refresh("poll");
+        setInPlaceSync("synced");
+      } catch (error) {
+        setInPlaceSync("error");
+        setFeedback({ text: `原位修改失败：${error instanceof Error ? error.message : String(error)}`, error: true });
+      }
+    });
   }
 
   async function importFigureFromDisk() {
@@ -1697,26 +1785,6 @@ function Studio() {
       payload,
       show_remarks: enableRemarks ? true : showRemarks,
     }, kind === "remark" ? "已添加备注并高亮显示。" : "已插入并刷新预览。");
-  }
-
-  function openCtxSelection(forEdit: boolean) {
-    if (!ctxMenu || !doc?.build_id) return;
-    const info = ctxMenu;
-    setCtxMenu(undefined);
-    if (forEdit) setInteractionMode("edit");
-    else if (interactionMode === "edit") setInteractionMode("text");
-    const sel: Selection = info.selectedAnchor?.selection ?? {
-      rect: [Math.max(0, info.x_bp - 4), Math.max(0, info.y_bp - 4), 8, 8],
-      text: info.selectedText,
-      box: false,
-      jump: false,
-    };
-    const targetPage = info.selectedAnchor?.page ?? info.page;
-    const reqId = ++lookupSeq.current;
-    setComment("");
-    setComposing(false);
-    setGrounded({ id: reqId, status: "resolving", page: targetPage, selection: sel, document: doc.tex_path });
-    void lookupAnchor(reqId, doc.build_id, doc.tex_path, targetPage, sel, forEdit);
   }
 
   function makeSyntheticAnchor(a: InsertAnchor, kind: "cite" | "ref" | "inline_math" | "display_math"): Anchor {
@@ -2268,9 +2336,10 @@ function Studio() {
               const pageFigures = renderedFigures.filter(f => f.page === target);
               const pageSelectedFig = selectedFigure?.page === target ? selectedFigure : undefined;
               const pageInsert = insertPopup?.page === target ? insertPopup : undefined;
+              const pageInPlace = inPlacePara?.page === target ? inPlacePara : undefined;
               return <PdfPageSurface key={`${doc.tex_path}:${target}`} build={doc.build_id!} page={target} fingerprint={doc.page_fps?.[index] ?? ""}
                 size={size} baseWidth={base} zoom={zoom} epoch={epoch} viewport={viewport} scheduler={scheduler}
-                words={state?.text_layer?.[index] ?? emptyWords} boxMode={boxMode} interactive={!working}
+                words={state?.text_layer?.[index] ?? emptyWords} boxMode={boxMode} directEditMode={interactionMode === "edit"} interactive={!working}
                 inWindow={pageDistance <= 2} isCurrent={pageDistance === 0} pageDistance={pageDistance}
                 matches={searchOverlays.get(target) ?? []}
                 annotations={pending.flatMap(entry => entry.page === target && entry.build_id === doc.build_id ? entry.rects_bp ?? [] : [])}
@@ -2288,6 +2357,7 @@ function Studio() {
                     return prev;
                   });
                 }}
+                onClickProse={handleClickProse}
                 onSelectFigure={fig => {
                   setCtxMenu(undefined);
                   setInsertPopup(undefined);
@@ -2556,14 +2626,34 @@ function Studio() {
                         <span className="truncate font-medium text-foreground">
                           {pageInsert.kind === "cite" ? "插入引文"
                             : pageInsert.kind === "ref" ? "插入交叉引用"
-                              : pageInsert.kind === "inline_math" ? "插入行内公式"
-                                : pageInsert.kind === "display_math" ? "插入独立公式"
-                                  : pageInsert.kind === "figure" ? "插入独立图像"
-                                    : "添加文内备注"}
+                              : pageInsert.kind === "formula" ? "插入公式"
+                                : pageInsert.kind === "figure" ? "插入独立图像"
+                                  : "添加文内备注"}
                         </span>
-                        <span className="max-w-44 truncate text-[11px] text-muted-foreground" title={pageInsert.anchor.anchor_preview}>
-                          {pageInsert.anchor.anchor_preview}
-                        </span>
+                        {pageInsert.kind === "formula" && (
+                          <div className="inline-flex h-7 items-center gap-0.5 rounded-md border border-border bg-muted p-0.5 text-[11px]">
+                            <button
+                              type="button"
+                              onClick={() => setFormulaDisplay(false)}
+                              className={cn(
+                                "h-6 cursor-pointer rounded px-2 font-medium transition-colors",
+                                !formulaDisplay ? "bg-card text-brand shadow-xs ring-1 ring-brand/30" : "text-muted-foreground hover:text-foreground"
+                              )}
+                            >
+                              行内
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setFormulaDisplay(true)}
+                              className={cn(
+                                "h-6 cursor-pointer rounded px-2 font-medium transition-colors",
+                                formulaDisplay ? "bg-card text-brand shadow-xs ring-1 ring-brand/30" : "text-muted-foreground hover:text-foreground"
+                              )}
+                            >
+                              独立
+                            </button>
+                          </div>
+                        )}
                       </div>
                       {pageInsert.kind === "cite" && (
                         <CitationEditor
@@ -2580,24 +2670,25 @@ function Studio() {
                           onJumpPage={p => { if (p >= 1 && p <= count) goTo(p); }}
                         />
                       )}
-                      {pageInsert.kind === "inline_math" && (
-                        <VisualMathEditor
-                          anchor={makeSyntheticAnchor(pageInsert.anchor, "inline_math")}
-                          disabled={working}
-                          onSave={latex => submitInsert("inline_math", { latex })}
-                        />
-                      )}
-                      {pageInsert.kind === "display_math" && (
+                      {pageInsert.kind === "formula" && (
                         <div className="space-y-2">
-                          <div className="flex items-center gap-2">
-                            <Label htmlFor="insert-eq-label" className="shrink-0 text-[11px] text-muted-foreground">标签 (\label)</Label>
-                            <Input id="insert-eq-label" className="h-7 min-w-0 flex-1 font-mono text-xs" placeholder="可选，如 eq:energy"
-                              value={insertEqLabel} onChange={e => setInsertEqLabel(e.target.value)} disabled={working} />
-                          </div>
+                          {formulaDisplay && (
+                            <div className="flex items-center gap-2">
+                              <Label htmlFor="insert-eq-label" className="shrink-0 text-[11px] text-muted-foreground">标签 (\label)</Label>
+                              <Input id="insert-eq-label" className="h-7 min-w-0 flex-1 font-mono text-xs" placeholder="可选，如 eq:energy"
+                                value={insertEqLabel} onChange={e => setInsertEqLabel(e.target.value)} disabled={working} />
+                            </div>
+                          )}
                           <VisualMathEditor
-                            anchor={makeSyntheticAnchor(pageInsert.anchor, "display_math")}
+                            key={formulaDisplay ? "display" : "inline"}
+                            anchor={makeSyntheticAnchor(pageInsert.anchor, formulaDisplay ? "display_math" : "inline_math")}
                             disabled={working}
-                            onSave={latex => submitInsert("display_math", { latex, ...(insertEqLabel.trim() ? { label: insertEqLabel.trim() } : {}) })}
+                            onSave={latex => submitInsert(
+                              formulaDisplay ? "display_math" : "inline_math",
+                              formulaDisplay
+                                ? { latex, ...(insertEqLabel.trim() ? { label: insertEqLabel.trim() } : {}) }
+                                : { latex }
+                            )}
                           />
                         </div>
                       )}
@@ -2757,6 +2848,33 @@ function Studio() {
                     </div>
                   );
                 })()}
+                {pageInPlace && (
+                  <InPlaceParagraphEditor
+                    key={pageInPlace.id}
+                    anchor={pageInPlace.anchor}
+                    pageSize={size}
+                    pageWidthPx={base * zoom}
+                    disabled={working}
+                    syncStatus={inPlaceSync}
+                    onCommit={commitInPlacePara}
+                    onClose={() => {
+                      setInPlacePara(undefined);
+                      setInPlaceSync("idle");
+                    }}
+                    onContextMenu={e => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      openContextMenu({
+                        page: target,
+                        x_bp: pageInPlace.x_bp,
+                        y_bp: pageInPlace.y_bp,
+                        clientX: e.clientX,
+                        clientY: e.clientY,
+                      });
+                    }}
+                    onJumpPage={p => { if (p >= 1 && p <= count) goTo(p); }}
+                  />
+                )}
               </PdfPageSurface>;
             })}
           </div>}
@@ -3815,50 +3933,73 @@ function Studio() {
       </Dialog>
 
       {ctxMenu && (() => {
-        const itemCls = "flex w-full cursor-pointer items-center px-3 py-1.5 text-left text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-45";
+        const hasCopy = Boolean(ctxMenu.selectedText);
+        const barW = hasCopy ? 236 : 190;
+        const readyToInsert = ctxMenu.status === "ready" && !!ctxMenu.anchor && !working;
         return (
-        <div
-          data-pdf-ctxmenu=""
-          role="menu"
-          aria-label="页面插入与操作"
-          style={{
-            left: Math.max(8, Math.min(ctxMenu.clientX, window.innerWidth - 232)),
-            top: Math.max(8, Math.min(ctxMenu.clientY, window.innerHeight - 336)),
-          }}
-          className="ui-pop-in fixed z-50 w-56 rounded-lg border border-border bg-popover py-1 text-xs shadow-md"
-          onContextMenu={e => e.preventDefault()}
-        >
-          <div className="truncate border-b border-border/70 px-3 py-1.5 text-[11px] text-muted-foreground">
-            {ctxMenu.status === "resolving" ? "正在定位…" : `定位：${ctxMenu.anchor?.anchor_preview || "当前位置"}`}
+          <div
+            data-pdf-ctxmenu=""
+            role="menu"
+            aria-label="插入工具栏"
+            style={{
+              left: Math.max(8, Math.min(ctxMenu.clientX, window.innerWidth - barW)),
+              top: Math.max(8, Math.min(ctxMenu.clientY, window.innerHeight - 52)),
+            }}
+            className="ui-pop-in fixed z-50 flex items-center gap-0.5 rounded-xl border border-border bg-popover/95 px-1.5 py-1 shadow-lg backdrop-blur-md"
+            onContextMenu={e => e.preventDefault()}
+          >
+            {([
+              ["cite", "引文", Quote, false],
+              ["ref", "引用", Link2, false],
+              ["formula", "公式", Sigma, false],
+              ["figure", "图像", ImagePlus, false],
+              ["remark", "备注", StickyNote, true],
+            ] as const).map(([kind, label, Icon, violet]) => (
+              <Tooltip key={kind}>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    aria-label={label}
+                    disabled={!readyToInsert}
+                    onClick={() => openInsertKind(kind)}
+                    className={cn(
+                      "inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-muted-foreground transition-colors focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-40",
+                      violet
+                        ? "hover:bg-violet-500/15 hover:text-violet-600 dark:hover:text-violet-300"
+                        : "hover:bg-accent hover:text-foreground"
+                    )}
+                  >
+                    <Icon className="size-4" strokeWidth={1.75} />
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent side="top">{label}</TooltipContent>
+              </Tooltip>
+            ))}
+            {hasCopy && (
+              <>
+                <Separator orientation="vertical" className="mx-0.5 h-5" />
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      aria-label="复制"
+                      onClick={() => {
+                        const text = ctxMenu.selectedText;
+                        setCtxMenu(undefined);
+                        void copyText(text).then(() => setFeedback({ text: "已复制选中文本。" }));
+                      }}
+                      className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+                    >
+                      <Copy className="size-4" strokeWidth={1.75} />
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent side="top">复制</TooltipContent>
+                </Tooltip>
+              </>
+            )}
           </div>
-          {([
-            ["cite", "+ 引文"],
-            ["ref", "+ 引用"],
-            ["inline_math", "+ 行内公式"],
-            ["display_math", "+ 独立公式"],
-            ["figure", "+ 独立图像"],
-            ["remark", "+ 备注"],
-          ] as const).map(([kind, label]) => (
-            <button key={kind} type="button" role="menuitem" disabled={ctxMenu.status !== "ready" || !ctxMenu.anchor || working}
-              onClick={() => openInsertKind(kind)} className={itemCls}>
-              {label}
-            </button>
-          ))}
-          <Separator className="my-1" />
-          <button type="button" role="menuitem" disabled={working} onClick={() => openCtxSelection(false)} className={itemCls}>
-            在此处批注
-          </button>
-          {ctxMenu.selectedText && <>
-            <button type="button" role="menuitem" className={itemCls} onClick={() => {
-              const text = ctxMenu.selectedText;
-              setCtxMenu(undefined);
-              void copyText(text).then(() => setFeedback({ text: "已复制选中文本。" }));
-            }}>复制文本</button>
-            <button type="button" role="menuitem" disabled={working || !doc?.build_id} onClick={() => openCtxSelection(true)} className={itemCls}>
-              直接修改
-            </button>
-          </>}
-        </div>
         );
       })()}
     </div>

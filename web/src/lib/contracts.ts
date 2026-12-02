@@ -39,6 +39,24 @@ export interface InsertAnchor {
   math_macros?: Record<string, string>;
   available_figures?: string[];
 }
+export interface ParagraphEditAnchor {
+  direct_editable: boolean;
+  direct_edit_reason?: string;
+  file: string;
+  line: number;
+  source_sha256?: string;
+  edit_span: [number, number] | { start: number; end: number };
+  tex_snippet: string;
+  paragraph_box_bp: BBox;
+  font_size_bp: number;
+  line_height_bp: number;
+  first_line_indent_bp: number;
+  caret_text_offset: number;
+  available_cites?: CiteOption[];
+  available_labels?: LabelOption[];
+  math_macros?: Record<string, string>;
+  style_context?: StyleContext;
+}
 
 export interface DocumentState {
   tex_path: string;

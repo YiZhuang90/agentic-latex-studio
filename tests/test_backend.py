@@ -2367,6 +2367,144 @@ class PDFTests(TemporaryCase):
         self.assertFalse(spy_build.call_args.kwargs["wait"])
         self.assertTrue(spy_build.call_args.kwargs["use_fmt"])
 
+    def test_resolve_paragraph_edit_boundaries_scoped_cmds_and_inplace_debounce(self):
+        import time as _time
+        from server.mcp_server import dispatch
+
+        ws = self.directory / "para_edit_ws"
+        ws.mkdir()
+        (ws / "refs.bib").write_text(
+            "@article{hof2008, author={Hof, B.}, title={Repeller}, year={2008}}\n",
+            encoding="utf-8",
+        )
+        tex = ws / "paper.tex"
+        tex.write_text(
+            "\\documentclass{article}\n"
+            "\\newcommand{\\Rey}{\\mathit{Re}}\n"
+            "\\begin{document}\n"
+            "\\section{Introduction Heading}\n"
+            "First paragraph line one discusses turbulent puffs in a pipe.\n"
+            "Second line of the same paragraph cites \\cite{hof2008} at $\\Rey = 2040$.\n"
+            "% standalone remark boundary\n"
+            "Third line starts a separate block after comment.\n\n"
+            "\\begin{equation}\n"
+            "  E = mc^2\n"
+            "\\end{equation}\n"
+            "\\begin{figure}[htbp]\n"
+            "  \\caption{Caption text describing the experimental setup.}\n"
+            "\\end{figure}\n"
+            "\\end{document}\n",
+            encoding="utf-8",
+        )
+        studio = Studio(self.directory / "para_edit_data")
+        self.addCleanup(studio.close)
+        studio.select(tex, "normal")
+        studio.build(tex, wait=True, origin="app")
+        snap = studio.snapshot_for(tex, "normal")
+
+        # Locate rendered coordinates of "turbulent", "Introduction Heading", "Caption text", and "E = mc"
+        with fitz.open(stream=snap.pdf, filetype="pdf") as doc:
+            pg = doc[0]
+            r_para = pg.search_for("turbulent")[0]
+            r_sec = pg.search_for("Introduction Heading")[0]
+            r_cap = pg.search_for("experimental setup")[0]
+
+        # 1. Prose paragraph resolution: expands across lines 5-6, stops at \section above and % comment below
+        t0 = _time.perf_counter()
+        res_p = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_action",
+            "arguments": {
+                "action": "resolve_paragraph_edit", "tex_path": str(tex),
+                "page": 1,
+                "x_bp": (r_para.x0 + r_para.x1) * 0.5,
+                "y_bp": (r_para.y0 + r_para.y1) * 0.5,
+                "clicked_word": "turbulent",
+            },
+        })
+        elapsed_ms = (_time.perf_counter() - t0) * 1000
+        self.assertFalse(res_p.get("isError"), res_p)
+        pa = res_p["structuredContent"]
+        self.assertTrue(pa["direct_editable"], pa)
+        self.assertEqual(pa["line"], 5)
+        self.assertIn("First paragraph line one discusses turbulent puffs", pa["tex_snippet"])
+        self.assertIn("Second line of the same paragraph", pa["tex_snippet"])
+        self.assertNotIn("Introduction Heading", pa["tex_snippet"])
+        self.assertNotIn("standalone remark", pa["tex_snippet"])
+        self.assertNotIn("separate block", pa["tex_snippet"])
+        self.assertEqual(len(pa["paragraph_box_bp"]), 4)
+        self.assertGreater(pa["paragraph_box_bp"][2], pa["paragraph_box_bp"][0] + 100)
+        self.assertGreater(pa["font_size_bp"], 7.0)
+        self.assertGreater(pa["line_height_bp"], pa["font_size_bp"])
+        self.assertGreater(pa["caret_text_offset"], 10)
+        self.assertIn(r"\Rey", pa["math_macros"])
+        self.assertEqual(pa["available_cites"][0]["key"], "hof2008")
+        self.assertLess(elapsed_ms, 500.0)
+
+        # 2. Scoped \section{...} and \caption{...} return inner brace content cleanly
+        res_sec = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_action",
+            "arguments": {
+                "action": "resolve_paragraph_edit", "tex_path": str(tex),
+                "page": 1,
+                "x_bp": (r_sec.x0 + r_sec.x1) * 0.5,
+                "y_bp": (r_sec.y0 + r_sec.y1) * 0.5,
+                "clicked_word": "Introduction",
+            },
+        })
+        self.assertTrue(res_sec["structuredContent"]["direct_editable"])
+        self.assertEqual(res_sec["structuredContent"]["tex_snippet"], "Introduction Heading")
+
+        res_cap = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_action",
+            "arguments": {
+                "action": "resolve_paragraph_edit", "tex_path": str(tex),
+                "page": 1,
+                "x_bp": (r_cap.x0 + r_cap.x1) * 0.5,
+                "y_bp": (r_cap.y0 + r_cap.y1) * 0.5,
+                "clicked_word": "experimental",
+            },
+        })
+        self.assertTrue(res_cap["structuredContent"]["direct_editable"])
+        self.assertEqual(
+            res_cap["structuredContent"]["tex_snippet"],
+            "Caption text describing the experimental setup.",
+        )
+
+        # 3. Sequential debounced direct_edit saves using returned source_sha256 + edit_span never hit stale SHA
+        with patch.object(studio, "build") as spy_build:
+            s0, e0 = pa["edit_span"]["start"], pa["edit_span"]["end"]
+            repl1 = pa["tex_snippet"].replace("turbulent puffs", "localized turbulent puffs")
+            r_d1 = dispatch(studio, "tools/call", {
+                "name": "latex_studio_app_direct_edit",
+                "arguments": {
+                    "tex_path": str(tex), "target_file": pa["file"],
+                    "source_sha256": pa["source_sha256"],
+                    "edit_span": [s0, e0],
+                    "original_snippet": pa["tex_snippet"],
+                    "replacement": repl1,
+                },
+            })
+            self.assertFalse(r_d1.get("isError"), r_d1)
+            d1 = r_d1["structuredContent"]
+            self.assertIn("source_sha256", d1)
+            self.assertIn("edit_span", d1)
+            self.assertIn("state", d1)
+            # Second sequential save right on top of first save using returned sha256 + edit_span!
+            repl2 = repl1.replace("localized turbulent puffs", "decaying turbulent puffs")
+            r_d2 = dispatch(studio, "tools/call", {
+                "name": "latex_studio_app_direct_edit",
+                "arguments": {
+                    "tex_path": str(tex), "target_file": pa["file"],
+                    "source_sha256": d1["source_sha256"],
+                    "edit_span": d1["edit_span"],
+                    "original_snippet": repl1,
+                    "replacement": repl2,
+                },
+            })
+            self.assertFalse(r_d2.get("isError"), r_d2)
+            self.assertIn("decaying turbulent puffs", tex.read_text(encoding="utf-8"))
+            self.assertEqual(spy_build.call_count, 2)
+
     def test_fix_diagnostics_batch_descending_spans_preamble_and_agent_prompt(self):
         from server.mcp_server import dispatch
 
