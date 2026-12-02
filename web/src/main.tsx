@@ -18,7 +18,7 @@ import { Separator } from "./components/ui/separator";
 import { Tabs, TabsList, TabsTrigger } from "./components/ui/tabs";
 import { Textarea } from "./components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./components/ui/tooltip";
-import type { Anchor, Annotation, CheckpointEntry, CheckpointListResponse, Focus, Projection, Rect, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, Word } from "./lib/contracts";
+import type { AgyProjectItem, Anchor, Annotation, CheckpointEntry, CheckpointListResponse, Focus, ProjectListResponse, Projection, Rect, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, Word } from "./lib/contracts";
 import { Scheduler } from "./lib/scheduler";
 import { anchorMarkdown, filename, formatOutline, projectLabel, searchPage } from "./lib/selection";
 import { cn } from "./lib/utils";
@@ -244,6 +244,10 @@ function Studio() {
   const [pathInput, setPathInput] = useState("");
   const [projectPath, setProjectPath] = useState("");
   const [mainChoices, setMainChoices] = useState<{ directory: string; files: string[] }>();
+  const [agyProjects, setAgyProjects] = useState<AgyProjectItem[]>([]);
+  const [loadingProjects, setLoadingProjects] = useState(false);
+  const [projectFilter, setProjectFilter] = useState("");
+  const projectListSeq = useRef(0);
   const [parentDir, setParentDir] = useState("");
   const [useExistingDir, setUseExistingDir] = useState(false);
   const [projectName, setProjectName] = useState("");
@@ -316,6 +320,16 @@ function Studio() {
       samePath(project.project_dir, workspaceDir) || isSubPath(project.project_dir, workspaceDir)
     );
   }, [state?.projects, workspaceDir]);
+  const filteredAgyProjects = useMemo(() => {
+    const q = projectFilter.trim().toLowerCase();
+    if (!q) return agyProjects;
+    return agyProjects.filter(item =>
+      item.project_name.toLowerCase().includes(q)
+      || item.project_dir.toLowerCase().includes(q)
+      || (item.main_rel?.toLowerCase().includes(q) ?? false)
+      || (item.target_journal?.toLowerCase().includes(q) ?? false)
+    );
+  }, [agyProjects, projectFilter]);
 
   function report(error: unknown, prefix: string) {
     setBubbleOpen(false);
@@ -677,13 +691,39 @@ function Studio() {
     setBrowsing(false);
     setProjectPath(workspaceDir ?? "");
     setMainChoices(undefined);
+    setProjectFilter("");
     setFeedback(undefined);
     setDialog("open_project");
+    const reqId = ++projectListSeq.current;
+    setLoadingProjects(true);
+    void scheduler.call<ProjectListResponse>(tool.project, { action: "list" }).then(result => {
+      if (projectListSeq.current !== reqId) return;
+      if (Array.isArray(result.agy_projects)) {
+        setAgyProjects(result.agy_projects);
+      } else if (Array.isArray(result.projects)) {
+        setAgyProjects(result.projects.map(project => ({
+          project_dir: project.project_dir,
+          project_name: project.project_name,
+          source: "studio",
+          has_manifest: true,
+          main_tex: project.main_tex,
+          main_rel: project.main_rel,
+          target_journal: project.target_journal,
+          tex_count: 1,
+        })));
+      }
+    }).catch(() => {
+      /* Keep manual path input immediately usable even if background listing fails. */
+    }).finally(() => {
+      if (projectListSeq.current === reqId) setLoadingProjects(false);
+    });
   }
 
   function showCreateProject(initializeHere = false, targetDir?: string) {
     browseSeq.current++;
+    projectListSeq.current++;
     setBrowsing(false);
+    setLoadingProjects(false);
     setUseExistingDir(initializeHere);
     setParentDir(initializeHere ? cleanPathInput(targetDir ?? workspaceDir ?? "") : "");
     setProjectName("");
@@ -721,7 +761,9 @@ function Studio() {
 
   function changeProject(args: Record<string, unknown>, errorMessage: string) {
     browseSeq.current++;
+    projectListSeq.current++;
     setBrowsing(false);
+    setLoadingProjects(false);
     void run(errorMessage, async () => {
       const result = await scheduler.call<ProjectResult>(tool.project, args);
       if (result.status === "choose_main") {
@@ -1305,12 +1347,14 @@ function Studio() {
                         <Button variant="outline" disabled={unavailable} onClick={() => showCreateProject()}>新建项目…</Button>
                       </div>
                     </> : <>
-                    {workspaceDir && !state?.has_project_file && <div className="space-y-2 rounded-md border border-border bg-muted/50 p-3">
+                    {workspaceDir && !state?.has_project_file ? <div className="space-y-2 rounded-md border border-border bg-muted/50 p-3">
                       <p>当前会话目录（{filename(workspaceDir)}）未关联 LaTeX Studio 项目</p>
                       <Button size="sm" variant="outline" disabled={unavailable} onClick={() => showCreateProject(true)}>在此目录初始化新论文</Button>
-                    </div>}
-                    <div className="grid grid-cols-2 gap-2">
-                      <Button disabled={unavailable} onClick={showOpenProject}><FolderOpen className="size-4" />打开项目</Button>
+                    </div> : !workspaceDir && (
+                      <p className="text-center text-xs">尚未绑定当前会话的项目目录，可一键选择 Antigravity 已有项目或指定路径。</p>
+                    )}
+                    <div className="grid grid-cols-1 gap-2 min-[380px]:grid-cols-2">
+                      <Button disabled={unavailable} onClick={showOpenProject}><FolderOpen className="size-4" />{workspaceDir ? "打开项目" : "选择已有项目…"}</Button>
                       <Button variant="outline" disabled={unavailable} onClick={() => showCreateProject()}><FolderPlus className="size-4" />新建项目</Button>
                     </div>
                     {!!matchingProjects.length && <div className="space-y-2 border-t border-border pt-3">
@@ -1749,29 +1793,185 @@ function Studio() {
       <Dialog open={!!dialog} onOpenChange={open => {
         if (!open && !operation.current) {
           browseSeq.current++;
+          projectListSeq.current++;
           setBrowsing(false);
+          setLoadingProjects(false);
           setFeedback(undefined);
           setDialog(undefined);
         }
       }}>
-        <DialogContent onOpenAutoFocus={event => {
-          if (dialog === "open_project" || dialog === "create_project") return;
-          event.preventDefault();
-          document.getElementById(dialog === "diff" ? "comparison" : "tex-path")?.focus();
-        }}>
+        <DialogContent
+          className={cn(dialog === "open_project" && "w-[min(32rem,calc(100%-2rem))] max-h-[calc(100vh-2rem)] overflow-y-auto gap-3")}
+          onOpenAutoFocus={event => {
+            if (dialog === "open_project" || dialog === "create_project") return;
+            event.preventDefault();
+            document.getElementById(dialog === "diff" ? "comparison" : "tex-path")?.focus();
+          }}
+        >
           {dialog === "open_project" ? <>
-            <DialogTitle>打开项目</DialogTitle>
-            <DialogDescription>
-              {workspaceDir
-                ? "选择论文所在的文件夹或输入主 .tex 文件路径。"
-                : "未检测到当前会话工作区，请选择文件夹或粘贴项目 / 主 .tex 文件路径。"}
-            </DialogDescription>
-            <form className="grid gap-3" onSubmit={event => {
+            <div className="space-y-1">
+              <DialogTitle>打开项目</DialogTitle>
+              <DialogDescription>
+                一键绑定 Antigravity 已有项目，或指定论文文件夹 / 主 .tex 路径。
+              </DialogDescription>
+            </div>
+            {mainChoices && <div className="space-y-2 rounded-md border border-primary/35 bg-primary/5 p-2.5 text-sm">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-medium text-foreground">
+                  「{filename(mainChoices.directory)}」包含多个主文档，请选择默认挂载的 .tex：
+                </p>
+                <Button type="button" size="sm" variant="ghost" className="h-6 shrink-0 px-2 text-xs text-muted-foreground"
+                  disabled={working} onClick={() => setMainChoices(undefined)}>收起</Button>
+              </div>
+              <div className="max-h-40 overflow-y-auto rounded-md border border-border bg-card p-1">
+                {mainChoices.files.map(file => <Button key={file} type="button" variant="ghost" size="sm" disabled={working}
+                  className="w-full justify-between font-normal" title={file} onClick={() => openProject(mainChoices.directory, file)}>
+                  <span className="truncate font-medium text-foreground">{projectLabel(file)}</span>
+                  <span className="ml-2 shrink-0 text-xs text-primary">选为主文档</span>
+                </Button>)}
+              </div>
+            </div>}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-foreground">Antigravity 已有项目</span>
+                {loadingProjects ? (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                    <RefreshCw className="size-3 animate-spin" />正在读取…
+                  </span>
+                ) : agyProjects.length > 0 && (
+                  <span className="text-[11px] tabular-nums text-muted-foreground">
+                    {projectFilter.trim() ? `${filteredAgyProjects.length} / ${agyProjects.length}` : `共 ${agyProjects.length} 个`}
+                  </span>
+                )}
+              </div>
+              {agyProjects.length > 5 && (
+                <Input
+                  aria-label="筛选项目名称或路径"
+                  value={projectFilter}
+                  onChange={event => setProjectFilter(event.target.value)}
+                  onKeyDown={event => {
+                    if (event.key === "Enter" && filteredAgyProjects.length === 1 && !working) {
+                      const only = filteredAgyProjects[0];
+                      if (only.has_manifest || only.tex_count > 0) {
+                        event.preventDefault();
+                        openProject(only.project_dir);
+                      }
+                    }
+                  }}
+                  placeholder="筛选项目名称或路径…"
+                  className="h-8 text-xs"
+                />
+              )}
+              {loadingProjects && agyProjects.length === 0 ? (
+                <div className="rounded-md border border-border bg-muted/35 px-3 py-4 text-center text-xs text-muted-foreground">
+                  正在扫描本机 Antigravity 项目…
+                </div>
+              ) : agyProjects.length === 0 ? (
+                <div className="rounded-md border border-dashed border-border px-3 py-2.5 text-center text-xs text-muted-foreground">
+                  暂未发现已记录的 Antigravity 项目，可在下方输入或浏览文件夹路径。
+                </div>
+              ) : filteredAgyProjects.length === 0 ? (
+                <div className="rounded-md border border-border px-3 py-4 text-center text-xs text-muted-foreground">
+                  未找到匹配「{projectFilter.trim()}」的项目
+                </div>
+              ) : (
+                <div role="list" aria-label="Antigravity 已有项目列表" className="max-h-56 divide-y divide-border/60 overflow-y-auto rounded-md border border-border bg-background/50">
+                  {filteredAgyProjects.map(item => {
+                    const canOpen = item.has_manifest || item.tex_count > 0;
+                    const isCurrent = Boolean(workspaceDir && samePath(item.project_dir, workspaceDir) && doc);
+                    return (
+                      <div
+                        key={item.project_dir}
+                        role="listitem"
+                        onClick={event => {
+                          if (working || (event.target as HTMLElement).closest("button")) return;
+                          if (canOpen) {
+                            openProject(item.project_dir);
+                          } else {
+                            setProjectPath(item.project_dir);
+                            setMainChoices(undefined);
+                            setFeedback(undefined);
+                          }
+                        }}
+                        className={cn(
+                          "flex items-center justify-between gap-2.5 px-2.5 py-2 transition-colors hover:bg-muted/60",
+                          !working && "cursor-pointer",
+                          isCurrent && "bg-primary/5"
+                        )}
+                      >
+                        <button
+                          type="button"
+                          disabled={working}
+                          onClick={() => {
+                            if (canOpen) {
+                              openProject(item.project_dir);
+                            } else {
+                              setProjectPath(item.project_dir);
+                              setMainChoices(undefined);
+                              setFeedback(undefined);
+                            }
+                          }}
+                          className="min-w-0 flex-1 rounded-sm text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-45"
+                        >
+                          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                            <span className="max-w-full truncate text-sm font-medium text-foreground" title={item.project_name}>
+                              {item.project_name}
+                            </span>
+                            {item.has_manifest ? <>
+                              <Badge variant="accent" className="max-w-36 shrink-0">
+                                <span className="truncate" title={item.main_rel || "已绑定"}>{item.main_rel || "已绑定"}</span>
+                              </Badge>
+                              {item.target_journal && (
+                                <Badge variant="default" className="max-w-24 shrink-0">
+                                  <span className="truncate" title={item.target_journal}>{item.target_journal}</span>
+                                </Badge>
+                              )}
+                            </> : item.tex_count > 0 ? (
+                              <Badge variant="outline" className="shrink-0">{item.tex_count} 个 .tex</Badge>
+                            ) : (
+                              <Badge variant="outline" className="shrink-0 text-muted-foreground">无 .tex</Badge>
+                            )}
+                          </div>
+                          <p className="mt-0.5 truncate text-xs text-muted-foreground" title={item.project_dir}>
+                            {item.project_dir}
+                          </p>
+                        </button>
+                        {canOpen ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant={item.has_manifest ? "default" : "outline"}
+                            className="h-7 shrink-0 px-2.5 text-xs"
+                            disabled={working}
+                            onClick={() => openProject(item.project_dir)}
+                          >
+                            绑定并打开
+                          </Button>
+                        ) : (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="h-7 shrink-0 px-2.5 text-xs"
+                            disabled={working}
+                            onClick={() => showCreateProject(true, item.project_dir)}
+                          >
+                            新建论文
+                          </Button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+            <Separator />
+            <form className="grid gap-2.5" onSubmit={event => {
               event.preventDefault();
               const cleaned = cleanPathInput(projectPath);
               if (cleaned) openProject(cleaned);
             }}>
-              <Label htmlFor="project-folder">项目文件夹</Label>
+              <Label htmlFor="project-folder" className="text-xs">项目文件夹</Label>
               <div className="flex gap-2">
                 <Input id="project-folder" value={projectPath} placeholder="输入项目文件夹或主 .tex 文件路径" disabled={working}
                   onChange={event => {
@@ -1788,15 +1988,6 @@ function Studio() {
                     setFeedback(undefined);
                   })}>{browsing ? "选择中…" : "浏览…"}</Button>
               </div>
-              {mainChoices && <div className="space-y-2 text-sm">
-                <p>检测到多个主文档，请选择默认挂载的 .tex（将写入 .latex-studio.json）：</p>
-                <div className="max-h-48 overflow-auto rounded-md border border-border p-1">
-                  {mainChoices.files.map(file => <Button key={file} type="button" variant="ghost" disabled={working}
-                    className="w-full justify-start" title={file} onClick={() => openProject(mainChoices.directory, file)}>
-                    <span className="truncate">{projectLabel(file)}</span>
-                  </Button>)}
-                </div>
-              </div>}
               {feedback && <Alert variant={feedback.error ? "error" : feedback.warning ? "warning" : "default"}>{feedback.text}</Alert>}
               {canInitEmptyOpenDir && (
                 <Button type="button" variant="outline" disabled={working} onClick={() => {
@@ -1804,7 +1995,7 @@ function Studio() {
                   showCreateProject(true, targetDir);
                 }}>在此目录初始化新论文</Button>
               )}
-              {!mainChoices && <Button type="submit" disabled={working || !cleanPathInput(projectPath)}>打开并绑定项目</Button>}
+              {!mainChoices && <Button type="submit" variant={cleanPathInput(projectPath) ? "default" : "outline"} disabled={working || !cleanPathInput(projectPath)}>打开并绑定项目</Button>}
               {!workspaceDir && capabilities.message && (
                 <Button type="button" size="sm" variant="ghost" className="justify-self-start px-2 text-xs text-muted-foreground" disabled={working}
                   onClick={() => send("请调用 open_latex_studio 并传入当前会话的 workspace_dir（不要跨项目传其他目录的 tex_path）：若该目录下已有 .latex-studio.json 则自动挂载，否则保持未关联状态。")}>

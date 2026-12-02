@@ -24,7 +24,7 @@ from server.checkpoints import Checkpoints
 from server.compiler import Compiler, file_stamp, read
 from server.differ import read_revision, write_diff
 from server.layout_guard import alert_delta, analyze_layout
-from server.projects import ProjectRegistry, data_dir, find_project_root, read_manifest
+from server.projects import ProjectRegistry, data_dir, find_project_root, read_manifest, uri_or_path_to_dir
 from server.renderer import Renderer
 from server.superpowers import TITLES, SuperpowerEngine, manuscript_sources
 from server.synctex_engine import decode_source, is_content_source
@@ -169,32 +169,7 @@ def _is_excluded_workspace(path):
 
 
 def _uri_or_path_to_dir(value):
-    text = _clean_path_arg(value)
-    if not text:
-        return None
-    if text.lower().startswith("file://"):
-        parsed = urllib.parse.urlparse(text)
-        if parsed.scheme.lower() != "file":
-            return None
-        path_part = urllib.parse.unquote(parsed.path or "")
-        netloc = urllib.parse.unquote(parsed.netloc or "")
-        if netloc and netloc.lower() != "localhost":
-            if os.name == "nt":
-                candidate = f"//{netloc}{path_part}"
-            else:
-                return None
-        else:
-            if re.match(r"^/[A-Za-z]:(?:[\\/]|$)", path_part):
-                path_part = path_part[1:]
-            candidate = path_part
-        path = Path(candidate)
-    else:
-        path = Path(text).expanduser()
-    try:
-        resolved = path.resolve()
-        return resolved if resolved.is_dir() else None
-    except OSError:
-        return None
+    return uri_or_path_to_dir(value)
 
 
 def _is_rpc_response(message):
@@ -1016,8 +991,11 @@ class Studio:
                     workspace_dir=None):
         if action == "list":
             default_parent = Path("D:/Projects")
-            return "LaTeX projects", {"projects": self.projects.list_projects(),
-                                      "default_parent": str(default_parent if default_parent.is_dir() else Path.home())}
+            return "LaTeX projects", {
+                "projects": self.projects.list_projects(),
+                "agy_projects": self.projects.list_agy_projects(),
+                "default_parent": str(default_parent if default_parent.is_dir() else Path.home()),
+            }
         if action == "pick_folder":
             initial = _clean_path_arg(project_dir) or _clean_path_arg(parent_dir) or _clean_path_arg(workspace_dir)
             return "Project folder", self.projects.pick_folder(initial or None)

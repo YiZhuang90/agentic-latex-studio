@@ -1189,6 +1189,218 @@ class ProjectHubTests(TemporaryCase):
         self.assertEqual(timed_out["path"], "")
         self.assertIn("timed out", timed_out["error"])
 
+    def test_agy_projects_discovery_sorting_dedup_and_isolation(self):
+        from contextlib import closing
+        import sqlite3
+
+        ws_root = self.directory / "Workspaces"
+        local_root = self.directory / "LocalProjects"
+        agy_dir = self.directory / "agy_data"
+        appdata_dir = self.directory / "appdata_roaming"
+        for folder in (ws_root, local_root, agy_dir, appdata_dir / "User" / "globalStorage"):
+            folder.mkdir(parents=True)
+
+        # (1) source == "agy" and has_manifest (Puff: 2 .tex files, main_v2.tex, JFM)
+        puff_dir = ws_root / "Puff Paper"
+        puff_dir.mkdir()
+        (puff_dir / "main.tex").write_text(r"\documentclass{article}", encoding="utf-8")
+        puff_main = puff_dir / "main_v2.tex"
+        puff_main.write_text(r"\documentclass{jfm}", encoding="utf-8")
+        self.studio.projects.write_manifest(puff_dir, puff_main, project_name="Puff", target_journal="JFM")
+        # Also mirror symlink/same folder case-insensitively to verify "agy" beats "studio" and "local".
+
+        # (2) source == "studio" and has_manifest (registered in Studio only, not in Agy DB)
+        studio_only = self.directory / "StudioOnly"
+        studio_only.mkdir()
+        studio_main = studio_only / "article.tex"
+        studio_main.write_text(r"\documentclass{article}", encoding="utf-8")
+        self.studio.projects.write_manifest(studio_only, studio_main, project_name="StudioOnly", target_journal="PRF")
+
+        # (3) source == "agy" and tex_count > 0 (no manifest; 1-level subdirs paper/ and docs/; deep/build ignored)
+        agy_tex = ws_root / "AgyTexRepo"
+        (agy_tex / "paper").mkdir(parents=True)
+        (agy_tex / "docs").mkdir(parents=True)
+        (agy_tex / "deep" / "nested").mkdir(parents=True)
+        (agy_tex / "build").mkdir(parents=True)
+        (agy_tex / "node_modules" / "pkg").mkdir(parents=True)
+        (agy_tex / "paper" / "manuscript.tex").write_text(r"\documentclass{article}", encoding="utf-8")
+        (agy_tex / "docs" / "supp.tex").write_text(r"\section{Supp}", encoding="utf-8")
+        (agy_tex / "deep" / "nested" / "ignored_deep.tex").write_text(r"\section{Deep}", encoding="utf-8")
+        (agy_tex / "build" / "ignored_build.tex").write_text(r"\section{Build}", encoding="utf-8")
+        (agy_tex / "node_modules" / "pkg" / "ignored_nm.tex").write_text(r"\section{NM}", encoding="utf-8")
+
+        # (4) source == "local" and tex_count > 0 (only in local_roots)
+        local_tex = local_root / "LocalFluidPaper"
+        (local_tex / "manuscript").mkdir(parents=True)
+        (local_tex / "manuscript" / "draft.tex").write_text(r"\documentclass{article}", encoding="utf-8")
+        # Empty local folder (neither Agy nor tex/manifest) must NOT clutter agy_projects
+        (local_root / "EmptyLocalNonAgy").mkdir()
+
+        # (5) Remaining "agy" projects (no manifest, tex_count == 0): ordered by recency then alphabetical
+        agy_recent = ws_root / "ESP32"
+        agy_recent.mkdir()
+        agy_older = ws_root / "EDU"
+        agy_older.mkdir()
+        # Nested CLI-only sub-run folder inside EDU with 0 .tex should collapse into EDU
+        cli_subrun = agy_older / "local" / "T-01" / "agy_run"
+        cli_subrun.mkdir(parents=True)
+
+        storage_b = ws_root / "ZetaApp"
+        storage_b.mkdir()
+        storage_a = ws_root / "AlphaApp"
+        storage_a.mkdir()
+
+        # Excluded folders that must never appear
+        excluded_gemini = self.directory / ".gemini" / "antigravity" / "builtin"
+        excluded_appdata = self.directory / "AppData" / "Local" / "Temp" / "btk_123"
+        excluded_scratch = ws_root / "scratchpad" / "probe"
+        excluded_worktree = ws_root / "worktrees" / "worker-1"
+        for ex in (excluded_gemini, excluded_appdata, excluded_scratch, excluded_worktree):
+            ex.mkdir(parents=True)
+            (ex / "leak.tex").write_text(r"\documentclass{article}", encoding="utf-8")
+
+        def encoded_win_uri(folder: Path, *, lower_drive=True, upper_leaf=False) -> str:
+            posix = folder.resolve().as_posix()
+            if os.name == "nt" and len(posix) >= 2 and posix[1] == ":":
+                drive = posix[0].lower() if lower_drive else posix[0].upper()
+                rest = posix[2:]
+                if upper_leaf:
+                    parent_part, _, leaf_part = rest.rpartition("/")
+                    rest = f"{parent_part}/{leaf_part.upper()}"
+                encoded_rest = "/".join(
+                    part.replace(" ", "%20") for part in rest.split("/")
+                )
+                return f"file:///{drive}%3A{encoded_rest}"
+            return folder.resolve().as_uri()
+
+        puff_uri_encoded = encoded_win_uri(puff_dir, lower_drive=True)
+        self.assertEqual(_uri_or_path_to_dir(puff_uri_encoded), puff_dir.resolve())
+        if os.name == "nt":
+            self.assertIn("%3A", puff_uri_encoded)
+            two_slash = puff_uri_encoded.replace("file:///", "file://", 1)
+            self.assertEqual(_uri_or_path_to_dir(two_slash), puff_dir.resolve())
+
+        db_path = agy_dir / "conversation_summaries.db"
+        with closing(sqlite3.connect(db_path)) as conn:
+            with conn:
+                conn.execute(
+                    "CREATE TABLE conversation_summaries ("
+                    "conversation_id TEXT PRIMARY KEY, workspace_uris TEXT NOT NULL, "
+                    "last_modified_time TEXT NOT NULL, source TEXT NOT NULL DEFAULT '')"
+                )
+                conn.executemany(
+                    "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)",
+                    [
+                        ("c1", json.dumps([puff_uri_encoded]), "2026-12-02 05:25:20.7263313+00:00", ""),
+                        # Case-variant duplicate of Puff with older timestamp
+                        ("c2", json.dumps([encoded_win_uri(puff_dir, lower_drive=False, upper_leaf=True)]),
+                         "2026-11-01 01:00:00+00:00", ""),
+                        ("c3", json.dumps([encoded_win_uri(agy_tex)]), "2026-12-01 10:00:00+00:00", ""),
+                        ("c4", json.dumps([encoded_win_uri(agy_older)]), "2026-12-02 03:51:00+00:00", ""),
+                        ("c5", json.dumps([encoded_win_uri(agy_recent)]), "2026-12-02 05:25:10+00:00", ""),
+                        ("c6", json.dumps([encoded_win_uri(cli_subrun)]), "2026-12-02 06:00:00+00:00",
+                         "CORTEX_TRAJECTORY_SOURCE_CLI"),
+                        ("c7", json.dumps([
+                            encoded_win_uri(excluded_gemini),
+                            encoded_win_uri(excluded_appdata),
+                            encoded_win_uri(excluded_scratch),
+                            encoded_win_uri(excluded_worktree),
+                            ROOT.as_uri(),
+                            "https://example.com/not-local",
+                            "file:///Z%3A/definitely_missing_drive_folder_xyz",
+                        ]), "2026-12-02 07:00:00+00:00", ""),
+                        ("c8", "not-valid-json", "2026-12-02 07:01:00+00:00", ""),
+                    ],
+                )
+
+        storage_json = appdata_dir / "User" / "globalStorage" / "storage.json"
+        storage_json.write_text(json.dumps({
+            "profileAssociations": {
+                "workspaces": {
+                    encoded_win_uri(storage_b): "__default__profile__",
+                    encoded_win_uri(excluded_gemini): "__default__profile__",
+                }
+            },
+            "windowsState": {
+                "lastActiveWindow": {"folder": encoded_win_uri(storage_a)},
+                "openedWindows": [],
+            },
+        }), encoding="utf-8")
+
+        items = self.studio.projects.list_agy_projects(
+            agy_dir=agy_dir, appdata_dir=appdata_dir, local_roots=[local_root, ws_root]
+        )
+        expected_fields = {
+            "project_dir", "project_name", "source", "has_manifest",
+            "main_tex", "main_rel", "target_journal", "tex_count",
+        }
+        for item in items:
+            self.assertEqual(set(item.keys()), expected_fields)
+
+        self.assertEqual(
+            [(item["project_name"], item["source"], item["has_manifest"], item["tex_count"]) for item in items],
+            [
+                ("Puff", "agy", True, 2),               # (1) agy + manifest (deduplicated; "agy" beats "studio"/"local")
+                ("StudioOnly", "studio", True, 1),      # (2) manifest (non-agy)
+                ("AgyTexRepo", "agy", False, 2),        # (3) agy + tex_count > 0 (shallow 1-level only)
+                ("LocalFluidPaper", "local", False, 1), # (4) local + tex_count > 0
+                ("ESP32", "agy", False, 0),             # (5) remaining agy: newer timestamp first
+                ("EDU", "agy", False, 0),               # (5) remaining agy: older timestamp second
+                ("AlphaApp", "agy", False, 0),          # (5) remaining agy: no timestamp -> alphabetical
+                ("ZetaApp", "agy", False, 0),           # (5) remaining agy: no timestamp -> alphabetical
+            ],
+        )
+        self.assertEqual(items[0]["project_dir"], os.path.normpath(str(puff_dir.resolve())))
+        self.assertEqual(items[0]["main_tex"], os.path.normpath(str(puff_main.resolve())))
+        self.assertEqual(items[0]["main_rel"], "main_v2.tex")
+        self.assertEqual(items[0]["target_journal"], "JFM")
+        self.assertEqual(items[2]["main_tex"], "")
+        self.assertEqual(items[2]["main_rel"], "")
+        self.assertEqual(items[2]["target_journal"], "")
+
+        # Cap parameter works cleanly.
+        self.assertEqual(
+            len(self.studio.projects.list_agy_projects(
+                agy_dir=agy_dir, appdata_dir=appdata_dir, local_roots=[local_root], limit=3
+            )),
+            3,
+        )
+
+        # Corrupt SQLite DB falls back gracefully to agyhub_summaries_proto.pb without raising.
+        corrupt_agy = self.directory / "corrupt_agy"
+        corrupt_agy.mkdir()
+        (corrupt_agy / "conversation_summaries.db").write_bytes(b"corrupt sqlite header bytes")
+        (corrupt_agy / "agyhub_summaries_proto.pb").write_bytes(
+            b"\x0a\x20" + encoded_win_uri(agy_tex).encode("utf-8") + b"\x12\x00"
+        )
+        corrupt_appdata = self.directory / "corrupt_appdata"
+        (corrupt_appdata / "User" / "globalStorage").mkdir(parents=True)
+        (corrupt_appdata / "User" / "globalStorage" / "storage.json").write_text("{broken", encoding="utf-8")
+        pb_items = self.studio.projects.list_agy_projects(
+            agy_dir=corrupt_agy, appdata_dir=corrupt_appdata, local_roots=[]
+        )
+        self.assertIn(("AgyTexRepo", "agy"), [(x["project_name"], x["source"]) for x in pb_items])
+
+        # Studio.app_project("list") exposes agy_projects while strictly preserving unbound session isolation!
+        fresh = self.new_session()
+        fresh.workspace = ROOT
+        with patch.dict(os.environ, {"ANTIGRAVITY_DATA_DIR": str(agy_dir)}):
+            _, listed = fresh.app_project("list")
+            self.assertIn("projects", listed)
+            self.assertIn("agy_projects", listed)
+            self.assertIn("default_parent", listed)
+            self.assertEqual(listed["agy_projects"][0]["project_name"], "Puff")
+            self.assertEqual(listed["agy_projects"][0]["source"], "agy")
+
+            _, opened_unbound = fresh.open(compile_if_needed=False)
+            isolated_state = fresh.state(isolated=True)
+            self.assertIsNone(opened_unbound["active_doc"])
+            self.assertIsNone(opened_unbound["workspace_dir"])
+            self.assertEqual(opened_unbound["projects"], [])
+            self.assertIsNone(isolated_state["active_doc"])
+            self.assertIsNone(isolated_state["workspace_dir"])
+            self.assertEqual(isolated_state["projects"], [])
+
 
 class IntegrationTests(TemporaryCase):
     def test_stdio_mcp_with_four_concurrent_calls_and_resource_reload(self):

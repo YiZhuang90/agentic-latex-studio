@@ -121,6 +121,21 @@ export interface ProjectSummary {
   target_journal?: string;
   updated_at?: string;
 }
+export interface AgyProjectItem {
+  project_dir: string;
+  project_name: string;
+  source: "agy" | "studio" | "local";
+  has_manifest: boolean;
+  main_tex?: string;
+  main_rel?: string;
+  target_journal?: string;
+  tex_count: number;
+}
+export interface ProjectListResponse {
+  projects: ProjectSummary[];
+  agy_projects?: AgyProjectItem[];
+  default_parent: string;
+}
 export interface StudioState extends StateStamp {
   available_tex_files: string[];
   recent_tex_files?: string[];
