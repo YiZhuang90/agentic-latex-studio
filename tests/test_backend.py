@@ -1201,6 +1201,13 @@ class PDFTests(TemporaryCase):
         self.assertEqual(emph_res["style_context"]["italic_cmd"], "emph")
         self.assertEqual(emph_res["style_context"]["outer_tex"], r"\emph{left}")
         self.assertFalse(emph_res["style_context"]["bold"])
+        # Plain prose selections (no existing math/cite/ref) must still expose macros, cites, and labels for +公式 / +引用
+        self.assertIn(r"\Rec", emph_res["math_macros"])
+        self.assertEqual(emph_res["available_cites"][0]["key"], "avila2011")
+        self.assertEqual(
+            [item["key"] for item in emph_res["available_labels"]],
+            ["fig:setup", "tab:fits", "eq:lifetime", "sec:intro"],
+        )
 
         nested_res = index.inverse(1, 80, 190, [120, 180, 80, 12], "highlighted")
         self.assertEqual(nested_res["phrase_tex"], "highlighted")

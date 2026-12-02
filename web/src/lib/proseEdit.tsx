@@ -257,6 +257,13 @@ function parseProseNodes(src: string): { nodes: ProseNode[]; supported: boolean;
       const cmdName = cmdMatch[1];
       const afterCmd = i + cmdMatch[0].length;
 
+      // Section symbol \S -> § (round-trips cleanly back to \S)
+      if (cmdName === "S") {
+        buf += "§";
+        i = afterCmd;
+        continue;
+      }
+
       // Citation commands \cite*{...}
       if (/^cite|^parencite$|^textcite$|^autocite$/.test(cmdName)) {
         const citeMatch = src.slice(i).match(/^\\([A-Za-z*]+)((?:\[[^\]]*\])*)\{([^{}]+)\}/);
@@ -430,6 +437,7 @@ function serializeChildNodes(parent: Node): string {
       const text = (child.textContent ?? "")
         .replace(/\u2009/g, "\\,")
         .replace(/\u00A0/g, "~")
+        .replace(/§/g, "\\S")
         .replace(/\u200B/g, "");
       parts.push(text);
       continue;
@@ -595,11 +603,38 @@ export function MixedProseEditor({
   const [activeChip, setActiveChip] = useState<ActiveChipState | null>(null);
   const [refChipSearch, setRefChipSearch] = useState("");
   const [refChipCat, setRefChipCat] = useState<"all" | LabelCategory>("all");
+  const [insertRefOpen, setInsertRefOpen] = useState(false);
+  const [insertRefTab, setInsertRefTab] = useState<"cite" | "ref">(() => (availableCites.length > 0 ? "cite" : "ref"));
+  const [insertCiteCmd, setInsertCiteCmd] = useState<"citep" | "citet">("citep");
+  const [insertCiteKeys, setInsertCiteKeys] = useState<string[]>([]);
+  const [insertRefSearch, setInsertRefSearch] = useState("");
+  const [insertRefCat, setInsertRefCat] = useState<"all" | LabelCategory>("all");
+  const [insertAutoPrefix, setInsertAutoPrefix] = useState(true);
   const [domVersion, setDomVersion] = useState(0);
 
   const editorRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const domSeedRef = useRef<string>(originSnippet);
+  const savedRangeRef = useRef<Range | null>(null);
+  const savedTexSelRef = useRef<{ start: number; end: number } | null>(null);
+
+  function captureCaret() {
+    if (mode === "visual") {
+      const root = editorRef.current;
+      const sel = window.getSelection();
+      if (root && sel && sel.rangeCount > 0 && root.contains(sel.anchorNode)) {
+        savedRangeRef.current = sel.getRangeAt(0).cloneRange();
+      }
+    } else {
+      const ta = textareaRef.current;
+      if (ta) {
+        savedTexSelRef.current = {
+          start: ta.selectionStart ?? texDraft.length,
+          end: ta.selectionEnd ?? texDraft.length,
+        };
+      }
+    }
+  }
 
   function findChipEl(chipId: string | undefined): HTMLSpanElement | null {
     if (!chipId || !editorRef.current) return null;
@@ -615,6 +650,7 @@ export function MixedProseEditor({
     appendProseNodesToDom(el, parsed.nodes, macros, citeMap, labelMap);
     el.focus();
     placeCaretAtEnd(el);
+    captureCaret();
     // Intentionally depend ONLY on [mode, domVersion] so state updates never wipe live DOM chips.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, domVersion]);
@@ -634,6 +670,7 @@ export function MixedProseEditor({
     const nextEl = findChipEl(next?.chipId);
     if (nextEl) nextEl.classList.add("ring-2", "ring-primary");
     setActiveChip(next);
+    if (next) setInsertRefOpen(false);
     setRefChipSearch("");
     setRefChipCat("all");
   }
@@ -839,10 +876,12 @@ export function MixedProseEditor({
 
   function insertMathChip() {
     if (disabled) return;
+    setInsertRefOpen(false);
     if (mode === "tex") {
       const ta = textareaRef.current;
-      const pos = ta?.selectionStart ?? texDraft.length;
-      const next = texDraft.slice(0, pos) + "$x$" + texDraft.slice(ta?.selectionEnd ?? pos);
+      const pos = ta?.selectionStart ?? savedTexSelRef.current?.start ?? texDraft.length;
+      const end = ta?.selectionEnd ?? savedTexSelRef.current?.end ?? pos;
+      const next = texDraft.slice(0, pos) + "$x$" + texDraft.slice(end);
       setTexDraft(next);
       requestAnimationFrame(() => {
         if (!ta) return;
@@ -861,19 +900,234 @@ export function MixedProseEditor({
       labelMap
     );
     const sel = window.getSelection();
-    if (sel && sel.rangeCount > 0 && root.contains(sel.anchorNode)) {
-      const range = sel.getRangeAt(0);
-      range.deleteContents();
-      range.insertNode(chip);
-      range.setStartAfter(chip);
-      range.collapse(true);
-      sel.removeAllRanges();
-      sel.addRange(range);
+    const targetRange = (sel && sel.rangeCount > 0 && root.contains(sel.anchorNode))
+      ? sel.getRangeAt(0)
+      : (savedRangeRef.current && root.contains(savedRangeRef.current.startContainer))
+        ? savedRangeRef.current.cloneRange()
+        : null;
+    if (targetRange) {
+      targetRange.deleteContents();
+      targetRange.insertNode(chip);
+      targetRange.setStartAfter(chip);
+      targetRange.collapse(true);
+      savedRangeRef.current = targetRange.cloneRange();
+      sel?.removeAllRanges();
+      sel?.addRange(targetRange);
     } else {
       root.appendChild(chip);
     }
     syncFromDom();
     highlightChipElement({ kind: "math", chipId: chip.dataset.chipId ?? "", tex: "$x$" });
+  }
+
+  function toggleInsertRefPanel() {
+    if (disabled) return;
+    captureCaret();
+    if (!insertRefOpen) {
+      highlightChipElement(null);
+      setInsertRefSearch("");
+      setInsertRefCat("all");
+      setInsertCiteKeys([]);
+      if (insertRefTab === "cite" && availableCites.length === 0 && availableLabels.length > 0) {
+        setInsertRefTab("ref");
+      }
+      setInsertRefOpen(true);
+    } else {
+      setInsertRefOpen(false);
+    }
+  }
+
+  function resolveVisualInsertRange(root: HTMLElement): Range {
+    const saved = savedRangeRef.current;
+    if (saved && root.contains(saved.startContainer) && root.contains(saved.endContainer)) {
+      return saved.cloneRange();
+    }
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0 && root.contains(sel.anchorNode)) {
+      return sel.getRangeAt(0).cloneRange();
+    }
+    const fallback = root.ownerDocument.createRange();
+    fallback.selectNodeContents(root);
+    fallback.collapse(false);
+    return fallback;
+  }
+
+  function getVisualTextBeforeRange(root: HTMLElement, range: Range): { text: string; textNode: Text | null; offset: number } {
+    if (range.startContainer.nodeType === Node.TEXT_NODE) {
+      const tn = range.startContainer as Text;
+      return { text: (tn.textContent ?? "").slice(0, range.startOffset), textNode: tn, offset: range.startOffset };
+    }
+    if (range.startContainer.nodeType === Node.ELEMENT_NODE && range.startOffset > 0) {
+      const prev = range.startContainer.childNodes[range.startOffset - 1];
+      if (prev && prev.nodeType === Node.TEXT_NODE) {
+        const tn = prev as Text;
+        const val = tn.textContent ?? "";
+        return { text: val, textNode: tn, offset: val.length };
+      }
+    }
+    if (root.lastChild && root.lastChild.nodeType === Node.TEXT_NODE && range.startContainer === root && range.startOffset === root.childNodes.length) {
+      const tn = root.lastChild as Text;
+      const val = tn.textContent ?? "";
+      return { text: val, textNode: tn, offset: val.length };
+    }
+    return { text: "", textNode: null, offset: 0 };
+  }
+
+  function insertCrossRefAtCaret(opt: LabelOption) {
+    if (disabled) return;
+    const existingPrefixRe = /(?:^|[\s(])(?:figures?|figs?\.|tables?|tabs?\.|eqs?\.|equations?|sections?|secs?\.|\\S|§)([\u00A0 ]?)$/i;
+
+    if (mode === "tex") {
+      const pos = savedTexSelRef.current?.start ?? textareaRef.current?.selectionStart ?? texDraft.length;
+      const end = savedTexSelRef.current?.end ?? textareaRef.current?.selectionEnd ?? pos;
+      let before = texDraft.slice(0, pos);
+      const after = texDraft.slice(end);
+      const hasExistingPrefix = existingPrefixRe.test(before);
+      let insertStr = "";
+      if (hasExistingPrefix) {
+        if (before.endsWith(" ")) before = before.slice(0, -1) + "~";
+        insertStr = `\\ref{${opt.key}}`;
+      } else {
+        const leadSpace = /[A-Za-z0-9)]$/.test(before) ? " " : "";
+        if (insertAutoPrefix) {
+          if (opt.category === "fig") insertStr = `${leadSpace}figure~\\ref{${opt.key}}`;
+          else if (opt.category === "tab") insertStr = `${leadSpace}table~\\ref{${opt.key}}`;
+          else if (opt.category === "eq") insertStr = `${leadSpace}\\eqref{${opt.key}}`;
+          else if (opt.category === "sec") insertStr = `${leadSpace}\\S\\ref{${opt.key}}`;
+          else insertStr = `${leadSpace}\\ref{${opt.key}}`;
+        } else {
+          insertStr = `${leadSpace}\\ref{${opt.key}}`;
+        }
+      }
+      const next = before + insertStr + after;
+      const newCaret = before.length + insertStr.length;
+      setTexDraft(next);
+      setInsertRefOpen(false);
+      savedTexSelRef.current = { start: newCaret, end: newCaret };
+      requestAnimationFrame(() => {
+        const ta = textareaRef.current;
+        if (!ta) return;
+        ta.focus();
+        ta.setSelectionRange(newCaret, newCaret);
+      });
+      return;
+    }
+
+    const root = editorRef.current;
+    if (!root) return;
+    const range = resolveVisualInsertRange(root);
+    range.deleteContents();
+    const { text: textBefore, textNode, offset } = getVisualTextBeforeRange(root, range);
+    const hasExistingPrefix = existingPrefixRe.test(textBefore);
+
+    let prefixText = "";
+    let cmd = "ref";
+    if (hasExistingPrefix) {
+      if (textBefore.endsWith(" ") && textNode && offset > 0) {
+        const full = textNode.textContent ?? "";
+        textNode.textContent = full.slice(0, offset - 1) + "\u00A0" + full.slice(offset);
+        range.setStart(textNode, offset);
+        range.collapse(true);
+      }
+      cmd = "ref";
+    } else {
+      const leadSpace = /[A-Za-z0-9)]$/.test(textBefore) ? " " : "";
+      if (insertAutoPrefix) {
+        if (opt.category === "fig") prefixText = `${leadSpace}figure\u00A0`;
+        else if (opt.category === "tab") prefixText = `${leadSpace}table\u00A0`;
+        else if (opt.category === "eq") { prefixText = leadSpace; cmd = "eqref"; }
+        else if (opt.category === "sec") prefixText = `${leadSpace}§`;
+        else prefixText = leadSpace;
+      } else {
+        prefixText = leadSpace;
+      }
+    }
+
+    const rawTex = `\\${cmd}{${opt.key}}`;
+    const chip = createChipElement(
+      root.ownerDocument,
+      { kind: "ref", raw: rawTex, cmd, key: opt.key },
+      macros,
+      citeMap,
+      labelMap
+    );
+
+    const frag = root.ownerDocument.createDocumentFragment();
+    if (prefixText) frag.appendChild(root.ownerDocument.createTextNode(prefixText));
+    frag.appendChild(chip);
+    range.insertNode(frag);
+
+    const afterRange = root.ownerDocument.createRange();
+    afterRange.setStartAfter(chip);
+    afterRange.collapse(true);
+    savedRangeRef.current = afterRange.cloneRange();
+    syncFromDom();
+    setInsertRefOpen(false);
+    requestAnimationFrame(() => {
+      root.focus();
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(afterRange);
+    });
+  }
+
+  function insertCitationsAtCaret(keysToInsert: string[]) {
+    if (disabled || keysToInsert.length === 0) return;
+    const rawTex = `\\${insertCiteCmd}{${keysToInsert.join(", ")}}`;
+
+    if (mode === "tex") {
+      const pos = savedTexSelRef.current?.start ?? textareaRef.current?.selectionStart ?? texDraft.length;
+      const end = savedTexSelRef.current?.end ?? textareaRef.current?.selectionEnd ?? pos;
+      const before = texDraft.slice(0, pos);
+      const after = texDraft.slice(end);
+      const leadSpace = /[A-Za-z0-9)]$/.test(before) ? " " : "";
+      const next = before + leadSpace + rawTex + after;
+      const newCaret = before.length + leadSpace.length + rawTex.length;
+      setTexDraft(next);
+      setInsertCiteKeys([]);
+      setInsertRefOpen(false);
+      savedTexSelRef.current = { start: newCaret, end: newCaret };
+      requestAnimationFrame(() => {
+        const ta = textareaRef.current;
+        if (!ta) return;
+        ta.focus();
+        ta.setSelectionRange(newCaret, newCaret);
+      });
+      return;
+    }
+
+    const root = editorRef.current;
+    if (!root) return;
+    const range = resolveVisualInsertRange(root);
+    range.deleteContents();
+    const { text: textBefore } = getVisualTextBeforeRange(root, range);
+    const leadSpace = /[A-Za-z0-9)]$/.test(textBefore) ? " " : "";
+    const chip = createChipElement(
+      root.ownerDocument,
+      { kind: "cite", raw: rawTex, cmd: insertCiteCmd, opts: "", keys: keysToInsert },
+      macros,
+      citeMap,
+      labelMap
+    );
+
+    const frag = root.ownerDocument.createDocumentFragment();
+    if (leadSpace) frag.appendChild(root.ownerDocument.createTextNode(leadSpace));
+    frag.appendChild(chip);
+    range.insertNode(frag);
+
+    const afterRange = root.ownerDocument.createRange();
+    afterRange.setStartAfter(chip);
+    afterRange.collapse(true);
+    savedRangeRef.current = afterRange.cloneRange();
+    syncFromDom();
+    setInsertCiteKeys([]);
+    setInsertRefOpen(false);
+    requestAnimationFrame(() => {
+      root.focus();
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(afterRange);
+    });
   }
 
   function updateActiveMathChip(nextTex: string) {
@@ -971,6 +1225,27 @@ export function MixedProseEditor({
         || (item.title?.toLowerCase().includes(q) ?? false);
     });
   }, [availableLabels, refChipSearch, refChipCat]);
+
+  const filteredInsertCites = useMemo(() => {
+    const q = insertRefSearch.trim().toLowerCase();
+    if (!q) return availableCites;
+    return availableCites.filter(item =>
+      item.label.toLowerCase().includes(q)
+      || item.key.toLowerCase().includes(q)
+      || (item.title?.toLowerCase().includes(q) ?? false)
+    );
+  }, [availableCites, insertRefSearch]);
+
+  const filteredInsertLabels = useMemo(() => {
+    const q = insertRefSearch.trim().toLowerCase();
+    return availableLabels.filter(item => {
+      if (insertRefCat !== "all" && item.category !== insertRefCat) return false;
+      if (!q) return true;
+      return item.key.toLowerCase().includes(q)
+        || (item.number?.toLowerCase().includes(q) ?? false)
+        || (item.title?.toLowerCase().includes(q) ?? false);
+    });
+  }, [availableLabels, insertRefSearch, insertRefCat]);
 
   return (
     <div className="space-y-2">
@@ -1081,6 +1356,24 @@ export function MixedProseEditor({
           >
             <Plus className="size-3" />公式
           </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            title="在光标处插入文献引用或文内交叉引用"
+            aria-expanded={insertRefOpen}
+            className={cn(
+              "h-6 gap-0.5 px-1.5 text-[11px] transition-colors",
+              insertRefOpen
+                ? "bg-primary/18 font-medium text-primary ring-1 ring-primary/45 hover:bg-primary/22"
+                : "text-muted-foreground hover:text-foreground"
+            )}
+            disabled={disabled}
+            onMouseDown={e => e.preventDefault()}
+            onClick={toggleInsertRefPanel}
+          >
+            <Plus className="size-3" />引用
+          </Button>
           {mode === "visual" ? (
             <Button
               type="button"
@@ -1127,12 +1420,16 @@ export function MixedProseEditor({
             phraseStyle.strike && "line-through",
             disabled && "opacity-55"
           )}
-          onInput={() => { syncFromDom(); }}
+          onInput={() => { syncFromDom(); captureCaret(); }}
+          onKeyUp={captureCaret}
+          onMouseUp={captureCaret}
+          onFocus={captureCaret}
           onPaste={event => {
             event.preventDefault();
             const plain = event.clipboardData.getData("text/plain");
             if (plain) document.execCommand("insertText", false, plain);
             syncFromDom();
+            captureCaret();
           }}
           onClick={event => {
             const chip = (event.target as HTMLElement).closest<HTMLSpanElement>("[data-atom-kind]");
@@ -1140,8 +1437,9 @@ export function MixedProseEditor({
               event.preventDefault();
               const kind = chip.dataset.atomKind as ActiveChipState["kind"];
               highlightChipElement({ kind, chipId: chip.dataset.chipId ?? "", tex: chip.dataset.tex ?? "" });
-            } else if (activeChip) {
-              highlightChipElement(null);
+            } else {
+              if (activeChip) highlightChipElement(null);
+              captureCaret();
             }
           }}
           onKeyDown={event => {
@@ -1149,7 +1447,7 @@ export function MixedProseEditor({
             if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
               event.preventDefault();
               handleSave();
-            } else if (event.key === "Enter" && !event.shiftKey && isShortSingleLine && !activeChip) {
+            } else if (event.key === "Enter" && !event.shiftKey && isShortSingleLine && !activeChip && !insertRefOpen) {
               event.preventDefault();
               handleSave();
             }
@@ -1163,7 +1461,10 @@ export function MixedProseEditor({
           rows={texRows}
           value={texDraft}
           disabled={disabled}
-          onChange={event => setTexDraft(event.target.value)}
+          onChange={event => { setTexDraft(event.target.value); captureCaret(); }}
+          onSelect={captureCaret}
+          onKeyUp={captureCaret}
+          onMouseUp={captureCaret}
           style={colorCss(phraseStyle.color) ? { color: colorCss(phraseStyle.color) } : undefined}
           className={cn(
             "[field-sizing:content] min-h-16 max-h-[min(24rem,62vh)] font-mono text-xs leading-relaxed",
@@ -1318,6 +1619,242 @@ export function MixedProseEditor({
         </div>
         );
       })()}
+
+      {/* Unified Insert Reference Sub-Panel (+ 引用) */}
+      {insertRefOpen && (
+        <div className="space-y-2 rounded-md border border-primary/40 bg-muted/40 p-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="inline-flex items-center gap-0.5 rounded-md border border-border/80 bg-muted/60 p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => { setInsertRefTab("cite"); setInsertRefSearch(""); }}
+                className={cn(
+                  "rounded px-2 py-0.5 font-medium transition-colors",
+                  insertRefTab === "cite"
+                    ? "bg-primary/18 text-primary ring-1 ring-primary/45"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+              >
+                文献引用 (.bib)
+              </button>
+              <button
+                type="button"
+                onClick={() => { setInsertRefTab("ref"); setInsertRefSearch(""); }}
+                className={cn(
+                  "rounded px-2 py-0.5 font-medium transition-colors",
+                  insertRefTab === "ref"
+                    ? "bg-primary/18 text-primary ring-1 ring-primary/45"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+              >
+                文内交叉引用 (图/表/式/节)
+              </button>
+            </div>
+            <Button
+              type="button"
+              size="icon"
+              variant="ghost"
+              aria-label="关闭插入引用面板"
+              className="size-5 shrink-0 text-muted-foreground hover:text-foreground"
+              onClick={() => setInsertRefOpen(false)}
+            >
+              <X className="size-3" />
+            </Button>
+          </div>
+
+          {insertRefTab === "cite" ? (
+            <div className="space-y-1.5">
+              <div className="grid grid-cols-2 gap-1 rounded-md border border-border bg-muted/40 p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => setInsertCiteCmd("citep")}
+                  className={cn(
+                    "rounded px-1.5 py-0.5 font-medium transition-colors",
+                    insertCiteCmd === "citep"
+                      ? "bg-primary/18 text-primary ring-1 ring-primary/45"
+                      : "text-muted-foreground hover:text-foreground"
+                  )}
+                >
+                  括号引用 \citep
+                </button>
+                <button
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => setInsertCiteCmd("citet")}
+                  className={cn(
+                    "rounded px-1.5 py-0.5 font-medium transition-colors",
+                    insertCiteCmd === "citet"
+                      ? "bg-primary/18 text-primary ring-1 ring-primary/45"
+                      : "text-muted-foreground hover:text-foreground"
+                  )}
+                >
+                  正文引用 \citet
+                </button>
+              </div>
+
+              {insertCiteKeys.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1 rounded border border-border/80 bg-card/70 p-1">
+                  {insertCiteKeys.map(key => {
+                    const label = citeMap.get(key)?.label ?? key;
+                    return (
+                      <Badge key={key} variant="accent" className="max-w-full gap-1 pr-1 text-[10px]">
+                        <span className="truncate">{label}</span>
+                        <button
+                          type="button"
+                          aria-label={`移除 ${label}`}
+                          onClick={() => setInsertCiteKeys(prev => prev.filter(k => k !== key))}
+                          className="inline-flex size-3 items-center justify-center rounded-full hover:bg-primary/15"
+                        >
+                          <X className="size-2.5" />
+                        </button>
+                      </Badge>
+                    );
+                  })}
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="ml-auto h-5 px-2 text-[11px]"
+                    disabled={disabled}
+                    onClick={() => insertCitationsAtCaret(insertCiteKeys)}
+                  >
+                    插入所选 ({insertCiteKeys.length})
+                  </Button>
+                </div>
+              )}
+
+              {availableCites.length > 0 ? (
+                <>
+                  <Input
+                    value={insertRefSearch}
+                    onChange={e => setInsertRefSearch(e.target.value)}
+                    placeholder="筛选作者、年份或标题…"
+                    className="h-7 text-xs"
+                  />
+                  <div className="max-h-36 divide-y divide-border/60 overflow-y-auto rounded border border-border bg-card">
+                    {filteredInsertCites.length > 0 ? filteredInsertCites.map(item => {
+                      const selected = insertCiteKeys.includes(item.key);
+                      return (
+                        <div
+                          key={item.key}
+                          className={cn(
+                            "flex items-center justify-between gap-2 px-2 py-1 transition-colors hover:bg-muted/70",
+                            selected && "bg-primary/10"
+                          )}
+                        >
+                          <button
+                            type="button"
+                            disabled={disabled}
+                            onClick={() => setInsertCiteKeys(prev =>
+                              prev.includes(item.key) ? prev.filter(k => k !== item.key) : [...prev, item.key]
+                            )}
+                            className="min-w-0 flex-1 text-left"
+                          >
+                            <div className="flex items-center gap-1.5">
+                              {selected && <Check className="size-3 shrink-0 text-primary" />}
+                              <span className="truncate text-xs font-medium text-foreground">{item.label}</span>
+                              <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{item.key}</span>
+                            </div>
+                            {item.title && (
+                              <p className="truncate text-[11px] text-muted-foreground" title={item.title}>
+                                {item.title}
+                              </p>
+                            )}
+                          </button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="h-5 shrink-0 px-1.5 text-[10px]"
+                            disabled={disabled}
+                            onClick={() => insertCitationsAtCaret([item.key])}
+                          >
+                            插入
+                          </Button>
+                        </div>
+                      );
+                    }) : (
+                      <p className="px-2 py-2.5 text-center text-[11px] text-muted-foreground">未找到匹配的参考文献</p>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <p className="py-2 text-center text-[11px] text-muted-foreground">未在当前项目的 .bib 中读取到参考文献。</p>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <div className="inline-flex items-center gap-0.5 rounded-md border border-border/80 bg-muted/50 p-0.5">
+                  {CAT_FILTER_TABS.map(tab => (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      onClick={() => setInsertRefCat(tab.key)}
+                      className={cn(
+                        "rounded px-1.5 py-0.5 text-[11px] transition-colors",
+                        insertRefCat === tab.key
+                          ? "bg-primary/18 font-medium text-primary ring-1 ring-primary/40"
+                          : "text-muted-foreground hover:text-foreground"
+                      )}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setInsertAutoPrefix(p => !p)}
+                  className={cn(
+                    "rounded border px-1.5 py-0.5 text-[10px] font-medium transition-colors",
+                    insertAutoPrefix
+                      ? "border-primary/45 bg-primary/15 text-primary"
+                      : "border-border bg-card text-muted-foreground hover:text-foreground"
+                  )}
+                >
+                  {insertAutoPrefix ? "自动带前缀 figure~/table~" : "仅编号 \\ref"}
+                </button>
+              </div>
+              {availableLabels.length > 0 ? (
+                <>
+                  <Input
+                    value={insertRefSearch}
+                    onChange={e => setInsertRefSearch(e.target.value)}
+                    placeholder="筛选标签名、编号或标题…"
+                    className="h-7 text-xs"
+                  />
+                  <div className="max-h-36 divide-y divide-border/60 overflow-y-auto rounded border border-border bg-card">
+                    {filteredInsertLabels.length > 0 ? filteredInsertLabels.map(item => (
+                      <button
+                        key={item.key}
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => insertCrossRefAtCaret(item)}
+                        className="flex w-full items-center justify-between gap-2 px-2 py-1.5 text-left text-xs transition-colors hover:bg-muted/70"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <Badge variant="outline" className="shrink-0 px-1 py-0 text-[10px]">
+                              {CATEGORY_LABELS[item.category]}{item.number ? ` ${item.number}` : ""}
+                            </Badge>
+                            <span className="truncate font-mono text-[11px] font-medium text-foreground">{item.key}</span>
+                          </div>
+                          {item.title && <p className="truncate text-[11px] text-muted-foreground">{item.title}</p>}
+                        </div>
+                        <span className="shrink-0 text-[10px] text-primary">插入</span>
+                      </button>
+                    )) : (
+                      <p className="px-2 py-2.5 text-center text-[11px] text-muted-foreground">未找到匹配的标签</p>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <p className="py-2 text-center text-[11px] text-muted-foreground">未在当前文档检测到交叉引用标签。</p>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Footer Action Bar */}
       <div className="flex items-center justify-between gap-2 pt-0.5">

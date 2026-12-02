@@ -2646,13 +2646,9 @@ class SyncIndex:
             result.update(cite_info)
         if ref_info:
             result.update(ref_info)
-        # Expose inline rich-chip metadata for mixed prose (formulas / citations / cross-refs / \note)
-        has_inline_math = ("$" in phrase_tex or r"\(" in phrase_tex or r"\[" in phrase_tex)
-        has_inline_cite = bool(_ANY_CITE_RE.search(phrase_tex))
-        has_inline_ref = bool(_ANY_REF_RE.search(phrase_tex))
-        if style_ctx["is_note"] or has_inline_math:
+        # Always expose inline rich-chip metadata on editable anchors for +公式 / +引用
+        if editable:
             result.setdefault("math_macros", dict(macros))
-        if style_ctx["is_note"] or has_inline_cite or has_inline_math or has_inline_ref:
             result.setdefault("available_cites", _format_available_cites(bib_map))
             result.setdefault("available_labels", _format_available_labels(label_map))
         return result
