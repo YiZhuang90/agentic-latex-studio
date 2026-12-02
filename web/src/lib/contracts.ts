@@ -1,0 +1,175 @@
+export type Rect = [number, number, number, number];
+export type Word = [number, number, number, number, string];
+export type Size = [number, number];
+export type OutlineEntry = [number, string, number];
+
+export interface DocumentState {
+  tex_path: string;
+  doc_mode: "normal" | "diff";
+  build_id: string | null;
+  normal_build_id: string | null;
+  diff_build_id: string | null;
+  page_count: number;
+  target_journal?: string;
+  page_limit?: number | null;
+  page_sizes_bp: Size[];
+  page_fps: string[];
+  timing_ms: number;
+  pass_count: number;
+  used_fmt: boolean;
+  workshop_conflict_warning: string | null;
+}
+export interface SourceLocation {
+  file: string | null;
+  line: number | null;
+}
+export interface Diagnostic extends SourceLocation { message: string }
+export interface OverfullBox extends SourceLocation { line_end: number | null; excess_pt: number }
+export interface Diagnostics {
+  error_count: number;
+  warnings_count: number;
+  errors: Diagnostic[];
+  first_error: Diagnostic | null;
+  overfull_boxes: OverfullBox[];
+  undefined_citations: string[];
+  undefined_refs: string[];
+  warnings?: Diagnostic[];
+}
+export interface Projection {
+  page: number | null;
+  rects_bp: Rect[];
+  resolved_line_range: [number, number] | null;
+}
+export interface Focus {
+  seq: number;
+  build_id: string;
+  page: number;
+  rects_bp: Rect[];
+  note: string;
+}
+export interface Anchor {
+  editable?: boolean;
+  edit_span?: [number, number];
+  phrase_span?: [number, number];
+  phrase_tex?: string;
+  file: string;
+  file_uri: string;
+  line_start: number;
+  line_end: number;
+  tex_snippet: string;
+  context_before?: string;
+  context_after?: string;
+  selected_text: string;
+  source_sha256: string;
+  confidence: number;
+  build_id: string;
+  crop_data_uri?: string;
+}
+export interface Annotation extends Partial<Anchor>, Partial<Projection> {
+  id: string;
+  tex_file?: string;
+  line?: number;
+  comment?: string;
+  instruction?: string;
+  status?: string;
+  resolved?: boolean;
+}
+export interface CheckpointEntry {
+  id: string;
+  epoch_ms: number;
+  created_at: string;
+  kind: "baseline" | "pre_agent" | "agent" | "auto" | "manual" | "restore_backup";
+  label: string;
+  label_auto: boolean;
+  main_rel: string;
+  source_sha256: string | null;
+  tree_sha256: string;
+  build_id: string | null;
+  prev_id: string | null;
+  stats: { added_lines: number; deleted_lines: number };
+  file_count: number;
+  changed_files: string[];
+  deleted_rels: string[];
+  skipped_rels: string[];
+}
+export interface CheckpointListResponse {
+  checkpoints_seq: number;
+  head_id: string | null;
+  current_tree_sha256: string;
+  entries: CheckpointEntry[];
+}
+export interface RestorePreview {
+  checkpoint: CheckpointEntry;
+  overwrite_files: string[];
+  dirty_current: boolean;
+}
+export interface StateStamp {
+  checkpoints_seq?: number;
+  checkpoint_head_id?: string | null;
+  checkpoint_count?: number;
+  state_seq: number;
+  changed: boolean;
+  stale_source: boolean;
+  build_in_progress: boolean;
+}
+export interface ProjectSummary {
+  project_dir: string;
+  project_name: string;
+  main_tex: string;
+  main_rel: string;
+  target_journal?: string;
+  updated_at?: string;
+}
+export interface StudioState extends StateStamp {
+  available_tex_files: string[];
+  recent_tex_files?: string[];
+  workspace_dir?: string | null;
+  has_project_file?: boolean;
+  projects?: ProjectSummary[];
+  active_doc: DocumentState | null;
+  diagnostics: Diagnostics | null;
+  layout_alerts?: LayoutAlert[];
+  outline: OutlineEntry[];
+  annotations: Annotation[];
+  focus_target: Focus | null;
+  text_layer: Word[][] | null;
+}
+export interface LayoutAlert {
+  kind: string;
+  severity: "warning" | "info";
+  page: number;
+  crop_box_bp: Rect;
+  fingerprint: string;
+  message: string;
+}
+export type SuperpowerMode = "checkup_all" | "checkup_visual" | "checkup_figure" | "checkup_symbol"
+  | "checkup_dimension" | "gatekeeper" | "citation_claim" | "citation_audit";
+export interface SuperpowerPacket {
+  packet_id: string;
+  title: string;
+  user_prompt: string;
+  sections: string[];
+}
+export interface Raster {
+  build_id: string;
+  page: number;
+  page_fp: string;
+  width_px: number;
+  height_px: number;
+  page_width_bp: number;
+  page_height_bp: number;
+  clip_bp: Rect | null;
+  cache_hit: boolean;
+  render_ms: number;
+  view_epoch: number;
+  data_uri: string;
+}
+export interface Selection {
+  rect: Rect;
+  rects?: Rect[];
+  anchorRect?: Rect;
+  text: string;
+  box: boolean;
+  jump: boolean;
+}
+

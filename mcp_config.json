@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "latex_studio": {
+      "command": "C:\\Python313\\python.exe",
+      "args": [
+        "-u",
+        "${PLUGIN_ROOT}/server/mcp_server.py"
+      ],
+      "env": {
+        "LATEX_STUDIO_DATA_DIR": "${PLUGIN_DATA}",
+        "LATEX_STUDIO_APP_HTML": "${PLUGIN_ROOT}/dist/app.html"
+      }
+    }
+  }
+}

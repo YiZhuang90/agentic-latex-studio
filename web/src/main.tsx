@@ -1,0 +1,1618 @@
+import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
+import { AlertCircle, Atom, BookOpen, CheckCircle2, ChevronLeft, ChevronRight, FolderOpen, FolderPlus, Info, Maximize, Minus, PanelRight, Plus, RefreshCw, Search, Sparkles, X } from "lucide-react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createRoot } from "react-dom/client";
+import { z } from "zod/v4";
+import { PdfPageSurface } from "./components/PdfPageSurface";
+import { Alert } from "./components/ui/alert";
+import { Badge } from "./components/ui/badge";
+import { Button } from "./components/ui/button";
+import { Card, CardContent, CardHeader } from "./components/ui/card";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./components/ui/dialog";
+import { Input } from "./components/ui/input";
+import { Label } from "./components/ui/label";
+import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "./components/ui/popover";
+import { ResizableHandle } from "./components/ui/resizable";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./components/ui/select";
+import { Separator } from "./components/ui/separator";
+import { Tabs, TabsList, TabsTrigger } from "./components/ui/tabs";
+import { Textarea } from "./components/ui/textarea";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./components/ui/tooltip";
+import type { Anchor, Annotation, CheckpointEntry, CheckpointListResponse, Focus, Projection, Rect, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, Word } from "./lib/contracts";
+import { Scheduler } from "./lib/scheduler";
+import { anchorMarkdown, filename, formatOutline, projectLabel, searchPage } from "./lib/selection";
+import { cn } from "./lib/utils";
+import "./index.css";
+
+const app = new App({ name: "LaTeX Studio", version: "1.0.0" }, {}, { autoResize: false });
+const scheduler = new Scheduler(app);
+const tool = {
+  state: "latex_studio_app_get_state",
+  compile: "latex_studio_app_compile",
+  sync: "latex_studio_app_synctex_lookup",
+  annotations: "latex_studio_app_annotations",
+  checkpoints: "latex_studio_app_checkpoints",
+  superpower: "latex_studio_app_prepare_superpower",
+  directEdit: "latex_studio_app_direct_edit",
+  project: "latex_studio_app_project",
+};
+const projectTemplates = {
+  article: "通用单栏期刊 (Article)",
+  twocolumn: "双栏期刊 / 会议 (Two-Column)",
+  report: "长篇报告 / 学位论文 (Report)",
+};
+type ProjectTemplate = keyof typeof projectTemplates;
+type ProjectResult =
+  | { status: "opened"; workspace_dir: string; tex_path: string }
+  | { status: "choose_main"; workspace_dir: string; candidates: string[] };
+const checkpointKinds = {
+  agent: ["Agent 改稿", "accent"],
+  manual: ["手动存档", "outline"],
+  baseline: ["初始基线", "default"],
+  pre_agent: ["改前基线", "default"],
+  restore_backup: ["回退备份", "warning"],
+  auto: ["自动草稿", "default"],
+} as const satisfies Record<CheckpointEntry["kind"], readonly [string, string]>;
+const emptyWords: Word[] = [];
+const presets = ["精简润色", "检查公式符号", "修复排版溢出", "搜支撑/反驳文献"];
+const checkups = [
+  ["版面视觉", "checkup_visual"], ["图文一致", "checkup_figure"],
+  ["符号一致", "checkup_symbol"], ["量纲一致", "checkup_dimension"],
+] as const;
+const superpowerInfos: Record<string, { title: string; desc: string }> = {
+  checkup_all: { title: "一键全检", desc: "串联运行版面视觉、图文一致、符号一致与量纲一致四项核查，生成完整体检报告（只读不改稿）。" },
+  checkup_visual: { title: "版面视觉", desc: "检测正文超宽溢出、尾页异常留白及公式/图表排版拥挤，并引导 Agent 对可疑区域截图复核。" },
+  checkup_figure: { title: "图文一致", desc: "提取全部图片、图注与正文引用句并关联数据脚本，排查换图后正文数值、趋势描述或子图编号 (a)(b) 漂移。" },
+  checkup_symbol: { title: "符号一致", desc: "解析自定义物理量宏与全文公式，排查宏与手写裸符号混用、正斜体下标不统一及符号未定义先使用。" },
+  checkup_dimension: { title: "量纲一致", desc: "提取全文行间方程与标度律关系及上下文定义，逐式推导核查量纲齐次性与无量纲数组合。" },
+  gatekeeper: { title: "投稿门禁", desc: "结合输入的目标期刊规范，核查篇幅与摘要字数、残留标红草稿（如 \\note{}）、图片有效 DPI、字体嵌入与文献字段完整性。" },
+  citation_claim: { title: "论断正反方检索", desc: "调用真实学术文献库检索支撑该论断与提出反例/适用边界的论文，返回经工具验证的 DOI/arXiv 与 BibTeX。" },
+  citation_placeholders: { title: "核验待填处引文", desc: "聚焦稿件标红待填标记周边及核心定量论断处的引文，核实转述准确性与待填数值来源（快速省额度）。" },
+  citation_full: { title: "全文引文核验", desc: "逐条提取全文所有引用句与 ref.bib 条目做地毯式核对（覆盖最全，耗时相对较长）。" },
+};
+const manualOption = "__manual_path__";
+const unresolved = (entry: Annotation) => entry.status !== "resolved" && !entry.resolved;
+
+function syncTheme() {
+  const context = app.getHostContext();
+  const theme = context?.theme ?? "light";
+  applyDocumentTheme(theme);
+  document.documentElement.classList.toggle("dark", theme === "dark");
+  if (context?.styles?.variables) applyHostStyleVariables(context.styles.variables);
+}
+
+async function copyText(text: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const field = document.createElement("textarea");
+    const focused = document.activeElement as HTMLElement | null;
+    field.value = text;
+    field.style.cssText = "position:fixed;opacity:0;pointer-events:none;";
+    (focused?.closest('[role="dialog"]') ?? document.body).append(field);
+    field.select();
+    const copied = document.execCommand("copy");
+    field.remove();
+    focused?.focus();
+    if (!copied) throw new Error("当前窗口无法访问剪贴板");
+  }
+}
+
+function Studio() {
+  const [state, setState] = useState<StudioState>();
+  const latest = useRef<StudioState | undefined>(undefined);
+  const [ready, setReady] = useState(false);
+  const [capabilities, setCapabilities] = useState({ message: false, context: false, links: false });
+  const [feedback, setFeedback] = useState<{ text: string; error?: boolean }>();
+  const [bubbleOpen, setBubbleOpen] = useState(false);
+  const [working, setWorking] = useState(false);
+  const [compileMenuOpen, setCompileMenuOpen] = useState(false);
+  const [dialog, setDialog] = useState<"open_project" | "create_project" | "path" | "diff">();
+  const [pathInput, setPathInput] = useState("");
+  const [projectPath, setProjectPath] = useState("");
+  const [mainChoices, setMainChoices] = useState<{ directory: string; files: string[] }>();
+  const [parentDir, setParentDir] = useState("");
+  const [useExistingDir, setUseExistingDir] = useState(false);
+  const [projectName, setProjectName] = useState("");
+  const [paperTitle, setPaperTitle] = useState("");
+  const [template, setTemplate] = useState<ProjectTemplate>("article");
+  const [projectJournal, setProjectJournal] = useState("");
+  const [comparison, setComparison] = useState("");
+  const [page, setPage] = useState(1);
+  const [pageInput, setPageInput] = useState("1");
+  const [zoom, setZoom] = useState(1);
+  const [interactionMode, setInteractionMode] = useState<"text" | "box" | "edit">("text");
+  const boxMode = interactionMode === "box";
+  const [editDraft, setEditDraft] = useState<{ id: number; text: string }>();
+  const [drawer, setDrawer] = useState(false);
+  const [drawerWidth, setDrawerWidth] = useState(336);
+  const [drawerHeight, setDrawerHeight] = useState(260);
+  const [isSideLayout, setIsSideLayout] = useState(() => window.matchMedia("(min-width: 850px)").matches);
+  const [bodySize, setBodySize] = useState({ width: 960, height: 640 });
+  const bodyFrame = useRef<HTMLDivElement>(null);
+  const [tab, setTab] = useState("annotations");
+  const [history, setHistory] = useState<{ path: string; data: CheckpointListResponse }>();
+  const [checkpointLabel, setCheckpointLabel] = useState("");
+  const [restorePreview, setRestorePreview] = useState<{ path: string; preview: RestorePreview }>();
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [superpowersOpen, setSuperpowersOpen] = useState(false);
+  const [claim, setClaim] = useState("");
+  const [targetJournal, setTargetJournal] = useState("");
+  const [activeInfo, setActiveInfo] = useState<string | null>(null);
+  const [ignoredLayoutAlerts, setIgnoredLayoutAlerts] = useState<Set<string>>(() => new Set());
+  const [query, setQuery] = useState("");
+  const [match, setMatch] = useState(0);
+  const [base, setBase] = useState(620);
+  const [epoch, setEpoch] = useState(0);
+  const motion = useRef(0);
+  const motionTimer = useRef<number | undefined>(undefined);
+  const viewport = useRef<HTMLDivElement>(null);
+  const searchField = useRef<HTMLInputElement>(null);
+  const [grounded, setGrounded] = useState<{
+    id: number;
+    status: "resolving" | "ready" | "error";
+    anchor?: Anchor;
+    error?: string;
+    page: number;
+    selection: Selection;
+    document: string;
+  }>();
+  const lookupSeq = useRef(0);
+  const pendingLookup = useRef<Promise<Anchor | undefined> | undefined>(undefined);
+  const [comment, setComment] = useState("");
+  const [composing, setComposing] = useState(false);
+  const [pulse, setPulse] = useState<{ build: string; page: number; rects: Rect[]; key: number }>();
+  const [agentNote, setAgentNote] = useState("");
+  const lastFocus = useRef(-1);
+  const pulseKey = useRef(0);
+  const operation = useRef(false);
+  const selectedDoc = useRef<{ path?: string; mode: "normal" | "diff"; workspace?: string }>({ mode: "normal" });
+  const activity = useRef({ dialog: false, grounded: false });
+  const [loadingSelection, setLoadingSelection] = useState(false);
+  const doc = state?.active_doc;
+  const count = doc?.page_count ?? 0;
+  const canPoll = () => !operation.current && !activity.current.dialog && !activity.current.grounded;
+  const diagnostics = state?.diagnostics;
+  const annotations = state?.annotations ?? [];
+  const pending = annotations.filter(unresolved);
+  const workspaceDir = state?.workspace_dir ?? selectedDoc.current.workspace;
+  const files = workspaceDir ? (state?.available_tex_files ?? []) : [];
+
+  function report(error: unknown, prefix: string) {
+    setBubbleOpen(false);
+    setFeedback({ text: `${prefix}：${error instanceof Error ? error.message : String(error)}`, error: true });
+  }
+
+  function publish(next: StudioState) {
+    const prev = latest.current;
+    if (prev && next.state_seq < prev.state_seq) return;
+    if (prev?.active_doc?.build_id !== next.active_doc?.build_id) {
+      scheduler.setView(next.active_doc?.build_id ?? null, motion.current);
+    }
+    if (prev?.build_in_progress && !next.build_in_progress && !operation.current) {
+      setBubbleOpen(false);
+      if ((next.diagnostics?.error_count ?? 0) > 0) {
+        const msg = next.diagnostics?.first_error?.message;
+        setFeedback({ text: msg ? `自动编译报错：${msg}` : "自动编译存在错误，可打开诊断查看。", error: true });
+      } else if (next.active_doc && prev.active_doc?.build_id !== next.active_doc.build_id) {
+        setFeedback({ text: `已自动更新（${((next.active_doc.timing_ms ?? 0) / 1000).toFixed(1)}s）` });
+      }
+    }
+    latest.current = next;
+    setState(next);
+  }
+
+  async function refresh(lane: "poll" | "interactive" = "interactive", workspace?: string) {
+    const current = selectedDoc.current;
+    const ws = workspace ?? current.workspace;
+    const next = await scheduler.call<StudioState>(tool.state, {
+      isolated: true,
+      include_text_layer: true,
+      ...(current.path && { tex_path: current.path, doc_mode: current.mode }),
+      ...(ws && { workspace_dir: ws }),
+    }, lane);
+    if (selectedDoc.current === current) publish(next);
+  }
+
+  useEffect(() => {
+    let live = true;
+    let connected = false;
+    let received = false;
+    let workspace: string | undefined;
+    let fallback: number | undefined;
+    let polling = false;
+    app.ontoolinput = ({ arguments: args }) => {
+      workspace = typeof args?.workspace_dir === "string" ? args.workspace_dir : undefined;
+      if (typeof args?.tex_path === "string" && args.tex_path.trim()) {
+        selectedDoc.current = { path: args.tex_path.trim(), mode: "normal", workspace };
+      } else if (workspace) {
+        selectedDoc.current = { mode: "normal", workspace };
+      }
+    };
+    app.ontoolresult = ({ structuredContent, isError }) => {
+      received = true;
+      if (isError) setFeedback({ text: "Agent 发起的操作失败，请检查诊断或重试。", error: true });
+      const compact = structuredContent as Partial<StudioState> | undefined;
+      if (compact && "workspace_dir" in compact) {
+        workspace = compact.workspace_dir ?? undefined;
+        selectedDoc.current = {
+          path: compact.active_doc?.tex_path,
+          mode: compact.active_doc?.doc_mode ?? "normal",
+          workspace,
+        };
+      }
+      const focus = compact?.focus_target;
+      if (focus && latest.current?.active_doc?.build_id === focus.build_id && focus.seq > (latest.current.focus_target?.seq ?? -1)) {
+        publish({ ...latest.current, focus_target: focus });
+      }
+      if (connected) void refresh("interactive", workspace).catch(error => report(error, "读取文档失败"));
+    };
+    app.onhostcontextchanged = syncTheme;
+    void (async () => {
+      try {
+        await app.connect();
+        if (!live) return;
+        connected = true;
+        syncTheme();
+        const caps = app.getHostCapabilities();
+        setCapabilities({ message: !!caps?.message, context: !!caps?.updateModelContext, links: !!caps?.openLinks });
+        setReady(true);
+        if (received) await refresh("interactive", workspace);
+        else fallback = window.setTimeout(() => {
+          if (!received) void refresh("interactive", workspace).catch(error => report(error, "读取文档失败"));
+        }, 250);
+      } catch (error) {
+        if (live) report(error, connected ? "读取文档失败" : "连接宿主失败");
+      }
+    })();
+
+    const timer = window.setInterval(async () => {
+      if (!connected || polling || scheduler.controlBusy || !canPoll()) return;
+      polling = true;
+      try {
+        const before = latest.current;
+        if (!before || before.build_in_progress) {
+          await refresh("poll");
+          return;
+        }
+        const current = selectedDoc.current;
+        const stamp = await scheduler.call<StateStamp>(tool.state, {
+          isolated: true,
+          auto_compile: true,
+          since_seq: before.state_seq,
+          since_checkpoints_seq: before.checkpoints_seq,
+          ...(current.workspace && { workspace_dir: current.workspace }),
+          ...(current.path && { tex_path: current.path, doc_mode: current.mode }),
+        }, "poll");
+        if (!live || latest.current !== before || !canPoll()) return;
+        if (stamp.changed) await refresh("poll");
+        else if (stamp.stale_source !== before.stale_source || stamp.build_in_progress !== before.build_in_progress) {
+          publish({ ...before, ...stamp });
+        }
+      } catch (error) {
+        if (live) report(error, "同步文档失败");
+      } finally {
+        polling = false;
+      }
+    }, 1500);
+
+    return () => { live = false; window.clearTimeout(fallback); window.clearInterval(timer); };
+  }, []);
+
+  useLayoutEffect(() => {
+    activity.current = { dialog: !!dialog || !!restorePreview, grounded: !!grounded };
+  }, [dialog, restorePreview, grounded]);
+
+  const historyPath = doc?.tex_path;
+  const historyData = history?.path === historyPath ? history?.data : undefined;
+  useEffect(() => {
+    if (!drawer || tab !== "history" || !historyPath || working) return;
+    let active = true;
+    void scheduler.call<CheckpointListResponse>(tool.checkpoints, { action: "list", tex_path: historyPath })
+      .then(data => { if (active) setHistory({ path: historyPath, data }); })
+      .catch(error => { if (active) report(error, "读取版本失败"); });
+    return () => { active = false; };
+  }, [drawer, tab, historyPath, state?.checkpoints_seq, state?.stale_source, working]);
+
+  function settleViewport() {
+    const next = ++motion.current;
+    scheduler.setView(latest.current?.active_doc?.build_id ?? null, next);
+    window.clearTimeout(motionTimer.current);
+    motionTimer.current = window.setTimeout(() => setEpoch(next), 80);
+  }
+
+  useLayoutEffect(() => {
+    const element = viewport.current;
+    if (!element) return;
+    const update = () => {
+      setBase(Math.max(1, element.clientWidth - 32));
+      settleViewport();
+    };
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    window.addEventListener("resize", update);
+    update();
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", update);
+      window.clearTimeout(motionTimer.current);
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    const media = window.matchMedia("(min-width: 850px)");
+    const syncMedia = () => setIsSideLayout(media.matches);
+    syncMedia();
+    media.addEventListener("change", syncMedia);
+    const frame = bodyFrame.current;
+    const observer = frame ? new ResizeObserver(() => {
+      setBodySize({ width: frame.clientWidth, height: frame.clientHeight });
+    }) : undefined;
+    if (frame && observer) {
+      observer.observe(frame);
+      setBodySize({ width: frame.clientWidth, height: frame.clientHeight });
+    }
+    return () => {
+      media.removeEventListener("change", syncMedia);
+      observer?.disconnect();
+    };
+  }, []);
+
+  function goTo(target: number, rect?: Rect, behavior: ScrollBehavior = "smooth") {
+    const frame = viewport.current;
+    const node = frame?.querySelector<HTMLElement>(`[data-page="${target}"]`);
+    if (!frame || !node) return;
+    const bounds = node.getBoundingClientRect();
+    const container = frame.getBoundingClientRect();
+    const dimensions = latest.current?.active_doc?.page_sizes_bp[target - 1];
+    const ratio = dimensions ? bounds.width / dimensions[0] : 1;
+    const top = frame.scrollTop + bounds.top - container.top;
+    const left = frame.scrollLeft + bounds.left - container.left;
+    frame.scrollTo({
+      top: rect ? top + (rect[1] + rect[3] / 2) * ratio - frame.clientHeight / 2 : top - 16,
+      left: rect ? left + (rect[0] + rect[2] / 2) * ratio - frame.clientWidth / 2 : frame.scrollLeft,
+      behavior,
+    });
+    setPage(target);
+  }
+
+  function highlight(build: string, target: number, rects: Rect[]) {
+    setPulse({ build, page: target, rects, key: ++pulseKey.current });
+    goTo(target, rects[0]);
+  }
+
+  useLayoutEffect(() => {
+    goTo(1, undefined, "instant");
+    setPage(1);
+  }, [doc?.tex_path, doc?.doc_mode]);
+
+  useLayoutEffect(() => {
+    const focus: Focus | null | undefined = state?.focus_target;
+    if (!focus || focus.seq <= lastFocus.current || !doc || focus.build_id !== doc.build_id || !doc.page_sizes_bp[focus.page - 1]) return;
+    lastFocus.current = focus.seq;
+    setAgentNote(focus.note);
+    highlight(focus.build_id, focus.page, focus.rects_bp);
+  }, [state?.focus_target, doc]);
+
+  useLayoutEffect(() => {
+    lookupSeq.current++;
+    setGrounded(undefined);
+    window.getSelection()?.removeAllRanges();
+  }, [doc?.tex_path, doc?.doc_mode]);
+
+  useEffect(() => setPageInput(String(page)), [page]);
+
+  useEffect(() => {
+    if (!feedback || feedback.error || bubbleOpen) return;
+    const timer = window.setTimeout(() => setFeedback(undefined), 4800);
+    return () => window.clearTimeout(timer);
+  }, [feedback, bubbleOpen]);
+
+  function onScroll() {
+    settleViewport();
+    const frame = viewport.current;
+    if (!frame) return;
+    const midpoint = frame.getBoundingClientRect().top + Math.min(48, frame.clientHeight / 2);
+    const pages = frame.querySelectorAll<HTMLElement>("[data-page]");
+    let low = 0;
+    let high = pages.length - 1;
+    while (low <= high) {
+      const middle = Math.floor((low + high) / 2);
+      if (pages[middle].getBoundingClientRect().bottom < midpoint) low = middle + 1;
+      else high = middle - 1;
+    }
+    if (pages.length) setPage(Number(pages[Math.min(low, pages.length - 1)].dataset.page));
+  }
+
+  function changeZoom(value: number) {
+    const next = Math.max(0.5, Math.min(4, Math.round(value * 100) / 100));
+    if (next === zoom) return;
+    const current = page;
+    settleViewport();
+    setZoom(next);
+    requestAnimationFrame(() => goTo(current, undefined, "instant"));
+  }
+
+  const matches = useMemo(() => {
+    const normalized = query.trim().replace(/\s+/g, " ").toLowerCase();
+    if (!normalized || !searchOpen) return [];
+    return (state?.text_layer ?? []).flatMap((words, i) =>
+      searchPage(words, normalized).map(rects => ({ page: i + 1, rects })));
+  }, [state?.text_layer, query, searchOpen]);
+
+  const selectedMatch = matches.length ? Math.min(match, matches.length - 1) : 0;
+
+  const searchOverlays = useMemo(() => {
+    const byPage = new Map<number, Rect[]>();
+    for (const item of matches) {
+      const rects = byPage.get(item.page) ?? [];
+      rects.push(...item.rects);
+      byPage.set(item.page, rects);
+    }
+    return byPage;
+  }, [matches]);
+
+  function stepMatch(offset: number) {
+    if (!matches.length || !doc?.build_id) return;
+    const index = (selectedMatch + offset + matches.length) % matches.length;
+    setMatch(index);
+    const target = matches[index];
+    highlight(doc.build_id, target.page, target.rects);
+  }
+
+  useEffect(() => {
+    setMatch(0);
+    if (matches.length && doc?.build_id) highlight(doc.build_id, matches[0].page, matches[0].rects);
+  }, [query, searchOpen]);
+
+  useEffect(() => {
+    function shortcut(event: KeyboardEvent) {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f" && !activity.current.dialog && !activity.current.grounded) {
+        event.preventDefault();
+        setSearchOpen(true);
+        requestAnimationFrame(() => searchField.current?.select());
+      }
+    }
+    window.addEventListener("keydown", shortcut);
+    return () => window.removeEventListener("keydown", shortcut);
+  }, []);
+
+  async function run(prefix: string, work: () => Promise<void>) {
+    if (operation.current) return;
+    operation.current = true;
+    setWorking(true);
+    setFeedback(undefined);
+    try { await work(); } catch (error) { report(error, prefix); }
+    finally { operation.current = false; setWorking(false); }
+  }
+
+  function compile(args: Record<string, unknown>) {
+    void run("编译失败", async () => {
+      const workspace = selectedDoc.current.workspace;
+      const result = await scheduler.call<{ status?: string; tex_path?: string; doc_mode?: "normal" | "diff" }>(
+        tool.compile, { ...args, ...(workspace && { workspace_dir: workspace }) });
+      const nextPath = result.tex_path ?? (typeof args.tex_path === "string" ? args.tex_path : selectedDoc.current.path);
+      const nextMode = result.doc_mode ?? (args.doc_mode === "diff" || args.old_target ? "diff" : (args.doc_mode === "normal" ? "normal" : selectedDoc.current.mode));
+      selectedDoc.current = { path: nextPath, mode: nextMode, workspace: dialog === "path" ? undefined : workspace };
+      setDialog(undefined);
+      await refresh();
+      setBubbleOpen(false);
+      if (result.status === "error" || (latest.current?.diagnostics?.error_count ?? 0) > 0) {
+        const firstErr = latest.current?.diagnostics?.first_error?.message;
+        setFeedback({ text: firstErr ? `编译报错：${firstErr}` : "编译失败，可打开诊断面板查看日志。", error: true });
+      } else if (latest.current?.active_doc) {
+        setFeedback({ text: `编译完成（${((latest.current.active_doc.timing_ms ?? 0) / 1000).toFixed(1)}s）` });
+      }
+    });
+  }
+
+  function showOpenProject() {
+    setProjectPath("");
+    setMainChoices(undefined);
+    setFeedback(undefined);
+    setDialog("open_project");
+  }
+
+  function showCreateProject(initializeHere = false) {
+    setUseExistingDir(initializeHere);
+    setParentDir(initializeHere ? workspaceDir ?? "" : "");
+    setProjectName("");
+    setPaperTitle("");
+    setTemplate("article");
+    setProjectJournal("");
+    setFeedback(undefined);
+    setDialog("create_project");
+    if (!initializeHere) void run("读取项目设置失败", async () => {
+      const result = await scheduler.call<{ default_parent: string }>(tool.project, { action: "list" });
+      setParentDir(result.default_parent);
+    });
+  }
+
+  function browseFolder(initialDir: string, select: (path: string) => void) {
+    void run("选择文件夹失败", async () => {
+      const result = await scheduler.call<{ path: string }>(tool.project, {
+        action: "pick_folder", project_dir: initialDir,
+      });
+      if (result.path) select(result.path);
+    });
+  }
+
+  function changeProject(args: Record<string, unknown>, errorMessage: string) {
+    void run(errorMessage, async () => {
+      const result = await scheduler.call<ProjectResult>(tool.project, args);
+      if (result.status === "choose_main") {
+        setProjectPath(result.workspace_dir);
+        setMainChoices({ directory: result.workspace_dir, files: result.candidates });
+        setDialog("open_project");
+        return;
+      }
+      selectedDoc.current = { path: result.tex_path, mode: "normal", workspace: result.workspace_dir };
+      setDialog(undefined);
+      await refresh();
+      if ((latest.current?.diagnostics?.error_count ?? 0) > 0) {
+        setFeedback({ text: latest.current?.diagnostics?.first_error?.message ?? "编译失败，请查看诊断。", error: true });
+      }
+    });
+  }
+
+  function openProject(directory: string, main?: string) {
+    changeProject({ action: "open_project", project_dir: directory, ...(main && { main_tex: main }) }, "打开项目失败");
+  }
+
+  function createCheckpoint(path: string) {
+    void run("存档失败", async () => {
+      const data = await scheduler.call<CheckpointListResponse>(tool.checkpoints, {
+        action: "create", tex_path: path, label: checkpointLabel.trim(),
+      });
+      setHistory({ path, data });
+      setCheckpointLabel("");
+      await refresh();
+    });
+  }
+
+  function previewCheckpoint(path: string, id: string) {
+    void run("读取回退预览失败", async () => {
+      const preview = await scheduler.call<RestorePreview>(tool.checkpoints, {
+        action: "preview_restore", tex_path: path, checkpoint_id: id,
+      });
+      setRestorePreview({ path, preview });
+    });
+  }
+
+  function restoreCheckpoint() {
+    if (!restorePreview) return;
+    const { path, preview } = restorePreview;
+    void run("回退失败", async () => {
+      const data = await scheduler.call<CheckpointListResponse>(tool.checkpoints, {
+        action: "restore", tex_path: path, checkpoint_id: preview.checkpoint.id,
+      });
+      selectedDoc.current = { ...selectedDoc.current, path, mode: "normal" };
+      setRestorePreview(undefined);
+      setHistory({ path, data });
+      setBubbleOpen(false);
+      setFeedback({ text: "已回退至所选版本" });
+      await refresh();
+    });
+  }
+
+  function compileCurrent(clean = false) {
+    if (!doc) return;
+    compile(doc.doc_mode === "diff" ? { tex_path: doc.tex_path, doc_mode: "diff", full_clean: clean }
+      : { tex_path: doc.tex_path, full_clean: clean });
+  }
+
+  async function jumpSource(anchor: Anchor) {
+    try {
+      const result = await app.request({
+        method: "com.google.antigravity/toggle-aux-pane",
+        params: { tabType: "fileView", uri: anchor.file_uri },
+      } as unknown as Parameters<App["request"]>[0], z.object({ isError: z.boolean().optional() }).passthrough(), { timeout: 4_000 });
+      if ("isError" in result && result.isError) throw new Error("宿主未能打开源文件");
+    } catch {
+      if (capabilities.links) {
+        try {
+          const result = await app.openLink({ url: anchor.file_uri });
+          if (!result.isError) return;
+        } catch { /* Continue to the clipboard fallback. */ }
+      }
+      await copyText(`${anchor.file}:${anchor.line_start}`);
+      setFeedback({ text: "无法打开源码，已复制文件路径和行号。" });
+    }
+  }
+
+  function lookupAnchor(reqId: number, build: string, texPath: string, target: number, selection: Selection, forEdit = false) {
+    const [x, y, width, height] = selection.rect;
+    const task = scheduler.call<Anchor>(tool.sync, {
+      build_id: build, tex_path: texPath, direction: "inverse", page: target,
+      x_bp: x + width / 2, y_bp: y + height / 2,
+      ...(width > 0 && height > 0 && { rect_bp: selection.rect }),
+      ...(selection.text && { selected_text: selection.text.slice(0, 6000) }),
+      crop_preview: selection.box && !forEdit,
+    }).then(anchor => {
+      if (lookupSeq.current !== reqId || latest.current?.active_doc?.tex_path !== texPath) return undefined;
+      if (anchor.build_id && anchor.build_id !== build) void refresh("poll");
+      setGrounded(prev => prev?.id === reqId ? { ...prev, status: "ready", anchor, error: undefined } : prev);
+      if (forEdit) {
+        requestAnimationFrame(() => {
+          const el = document.getElementById("direct-edit-input") as HTMLInputElement | HTMLTextAreaElement | null;
+          el?.focus();
+          el?.select();
+        });
+      }
+      return anchor;
+    }).catch(error => {
+      if (lookupSeq.current === reqId) {
+        const message = error instanceof Error ? error.message : String(error);
+        setGrounded(prev => prev?.id === reqId ? { ...prev, status: "error", error: message } : prev);
+      }
+      return undefined;
+    });
+    pendingLookup.current = task;
+    return task;
+  }
+
+  function selectPdf(target: number, selection: Selection) {
+    const build = doc?.build_id;
+    if (!build || !doc || operation.current) return;
+    const [x, y, width, height] = selection.rect;
+    if (selection.jump) {
+      setLoadingSelection(true);
+      void run("SyncTeX 定位失败", async () => {
+        try {
+          const anchor = await scheduler.call<Anchor>(tool.sync, {
+            build_id: build, tex_path: doc.tex_path, direction: "inverse", page: target,
+            x_bp: x + width / 2, y_bp: y + height / 2,
+          });
+          if (latest.current?.active_doc?.tex_path !== doc.tex_path) return;
+          if (anchor.build_id && anchor.build_id !== build) void refresh("poll");
+          await jumpSource(anchor);
+        } finally {
+          setLoadingSelection(false);
+        }
+      });
+      return;
+    }
+    // Open the popover immediately (0 ms) and resolve SyncTeX asynchronously in background.
+    const reqId = ++lookupSeq.current;
+    setComment("");
+    setComposing(false);
+    setEditDraft(undefined);
+    setGrounded({ id: reqId, status: "resolving", page: target, selection, document: doc.tex_path });
+    window.getSelection()?.removeAllRanges();
+    void lookupAnchor(reqId, build, doc.tex_path, target, selection, interactionMode === "edit");
+  }
+
+  async function resolveCurrentPayload(current: NonNullable<typeof grounded>, noteText: string) {
+    let anchor = current.anchor;
+    if (!anchor && current.status === "resolving" && pendingLookup.current) {
+      anchor = await Promise.race([
+        pendingLookup.current,
+        new Promise<undefined>(resolve => window.setTimeout(() => resolve(undefined), 1800)),
+      ]);
+    }
+    const base = anchor ?? {
+      file: current.document,
+      tex_file: current.document,
+      page: current.page,
+      selected_text: current.selection.text,
+    };
+    return { anchor, markdown: anchorMarkdown(base, noteText) };
+  }
+
+  function forward(location: SourceLocation, searchText?: string) {
+    const build = doc?.build_id;
+    if (!build || !doc || (!location.line && !searchText)) return;
+    void run("SyncTeX 定位失败", async () => {
+      const projection = await scheduler.call<Projection>(tool.sync, {
+        build_id: build, tex_path: doc.tex_path, direction: "forward",
+        ...(location.file && { tex_file: location.file }),
+        ...(location.line && { line: location.line }),
+        ...(searchText && { search_text: searchText }),
+      });
+      if (latest.current?.active_doc?.tex_path !== doc.tex_path) return;
+      if (projection.page) highlight(latest.current?.active_doc?.build_id ?? build, projection.page, projection.rects_bp);
+      else setFeedback({ text: "当前 PDF 中未找到对应位置。" });
+    });
+  }
+
+  function mutate(action: "add" | "update" | "delete", path: string, annotation?: Record<string, unknown>, id?: string) {
+    void run("保存批注失败", async () => {
+      const result = await scheduler.call<{ annotations: Annotation[] }>(tool.annotations, {
+        action, tex_path: path, ...(annotation && { annotation }), ...(id && { annotation_id: id }),
+      });
+      if (latest.current?.active_doc?.tex_path === path) publish({ ...latest.current, annotations: result.annotations });
+      if (action === "add") {
+        setGrounded(undefined);
+        setTab("annotations");
+        setDrawer(true);
+        setFeedback({ text: "已保存批注。" });
+      }
+    });
+  }
+
+  function send(text: string, context = false) {
+    void run(context ? "挂载上下文失败" : "发送失败", async () => {
+      const content = [{ type: "text" as const, text }];
+      const result = context ? await app.updateModelContext({ content }) : await app.sendMessage({ role: "user", content });
+      if ("isError" in result && result.isError) throw new Error("宿主拒绝了请求");
+      setFeedback({ text: context ? "已挂载到下一条聊天消息。" : "已发给 Agent。" });
+      setGrounded(undefined);
+    });
+  }
+
+  function saveDirectEdit(current: NonNullable<typeof grounded>, replacement: string) {
+    const anchor = current.anchor;
+    const targetSpan = anchor?.phrase_span ?? anchor?.edit_span;
+    const originSnippet = anchor?.phrase_tex ?? anchor?.tex_snippet;
+    if (!anchor?.editable || !targetSpan || originSnippet === undefined || replacement === originSnippet) {
+      lookupSeq.current++;
+      setGrounded(undefined);
+      return;
+    }
+    // Dismiss the popup immediately (0 ms) while saving and recompiling in the background.
+    lookupSeq.current++;
+    setGrounded(undefined);
+    void run("直接修改失败", async () => {
+      await scheduler.call(tool.directEdit, {
+        tex_path: current.document,
+        target_file: anchor.file,
+        source_sha256: anchor.source_sha256,
+        edit_span: targetSpan,
+        original_snippet: originSnippet,
+        replacement,
+      });
+      selectedDoc.current = { ...selectedDoc.current, path: current.document, mode: "normal" };
+      await refresh();
+      setBubbleOpen(false);
+      const error = latest.current?.diagnostics?.first_error?.message;
+      if (error) {
+        setFeedback({ text: "重编报错：" + error, error: true });
+      }
+    });
+  }
+
+  function prepareSuperpower(mode: SuperpowerMode, args: Record<string, unknown> = {},
+                             fromSelection?: { anchor?: Anchor; page: number; selection: Selection }) {
+    if (working || building || !doc) return;
+    void run("科研增强请求失败", async () => {
+      if (fromSelection) {
+        const anchor = fromSelection.anchor ?? await pendingLookup.current;
+        if (latest.current?.active_doc?.tex_path !== doc.tex_path) return;
+        args = {
+          claim_text: fromSelection.selection.text,
+          tex_snippet: anchor?.tex_snippet?.slice(0, 1500),
+          line_start: anchor?.line_start,
+          page: fromSelection.page,
+        };
+      }
+      const prepared = await scheduler.call<SuperpowerPacket>(tool.superpower, { tex_path: doc.tex_path, mode, ...args });
+      if (capabilities.message) {
+        const result = await app.sendMessage({ role: "user", content: [{ type: "text", text: prepared.user_prompt }] });
+        if ("isError" in result && result.isError) throw new Error("宿主拒绝了请求");
+        setFeedback({ text: "已发送至对话区" });
+      } else {
+        await copyText(prepared.user_prompt);
+        setFeedback({ text: "已复制核查指令，可粘贴至项目对话区执行" });
+      }
+      setSuperpowersOpen(false);
+      setActiveInfo(null);
+      if (fromSelection) setGrounded(undefined);
+    });
+  }
+
+  function openDrawer(value: string) {
+    setDrawer(!drawer || tab !== value);
+    setTab(value);
+  }
+
+  const unavailable = !ready || working;
+  const building = !!state?.build_in_progress;
+  const superpowersDisabled = unavailable || building || !doc;
+  function infoBtn(key: string, label: string) {
+    return <button type="button" aria-label={label} aria-expanded={activeInfo === key}
+      onClick={event => {
+        event.stopPropagation();
+        event.preventDefault();
+        setActiveInfo(previous => previous === key ? null : key);
+      }}
+      className={cn("inline-flex size-5 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground",
+        activeInfo === key && "bg-primary/15 text-primary")}><Info className="size-3.5" /></button>;
+  }
+
+  function infoCallout(...keys: string[]) {
+    if (!activeInfo || !keys.includes(activeInfo)) return null;
+    const info = superpowerInfos[activeInfo];
+    return <div className="rounded-md border border-primary/30 bg-primary/5 px-2.5 py-2 text-[11px] leading-relaxed text-foreground">
+      <strong>{info.title}：</strong>{info.desc}
+    </div>;
+  }
+
+  function splitSuperpower(key: string, label: string, onClick: () => void) {
+    return <div key={key} className="flex items-center rounded-md border border-border bg-background pr-1 hover:bg-muted/50">
+      <Button size="sm" variant="ghost" className="min-w-0 flex-1 px-1 text-xs" disabled={superpowersDisabled}
+        onClick={onClick}>{label}</Button>
+      {infoBtn(key, label + "说明")}
+    </div>;
+  }
+
+  const layoutAlerts = (state?.layout_alerts ?? []).filter(alert =>
+    !ignoredLayoutAlerts.has(JSON.stringify([doc?.tex_path, alert.fingerprint])));
+  const icon = (label: string, children: ReactNode, action: () => void, disabled = false, pressed?: boolean, compact = false) =>
+    <Tooltip><TooltipTrigger asChild>
+      <Button variant={pressed ? "outline" : "ghost"} size="icon" className={compact ? "size-7 rounded-full" : undefined} aria-label={label} aria-pressed={pressed} onClick={action} disabled={disabled}>{children}</Button>
+    </TooltipTrigger><TooltipContent>{label}</TooltipContent></Tooltip>;
+  const hasNotice = !!(feedback || agentNote || loadingSelection);
+  const isErrorNotice = !!feedback?.error;
+  const noticeSummary = feedback?.error
+    ? "报错提示"
+    : loadingSelection
+      ? "定位源码…"
+      : feedback
+        ? feedback.text.replace(/[。！!]+$/, "")
+        : "Agent 定位";
+  const maxDrawerWidth = Math.max(220, Math.min(680, Math.floor(bodySize.width * 0.65)));
+  const maxDrawerHeight = Math.max(150, Math.floor(bodySize.height * 0.72));
+  const effectiveDrawerWidth = Math.min(Math.max(drawerWidth, 200), maxDrawerWidth);
+  const effectiveDrawerHeight = Math.min(Math.max(drawerHeight, 130), maxDrawerHeight);
+  const overfullBoxes = diagnostics?.overfull_boxes.filter(item => item.excess_pt > 2) ?? [];
+  const actionableDiagCount = (diagnostics?.error_count ?? 0) + overfullBoxes.length + (diagnostics?.undefined_citations.length ?? 0) + (diagnostics?.undefined_refs.length ?? 0);
+  const minorWarnings = diagnostics?.warnings ?? [];
+
+  function diagnosticRow(label: string, location?: SourceLocation, first = false) {
+    const content = <>
+      <span className="break-words">{label}</span>
+      {location?.file && <span className="block break-all text-xs text-muted-foreground" title={location.file}>
+        {filename(location.file)}{location.line ? ` · 第 ${location.line} 行` : ""}
+      </span>}
+    </>;
+    if (first) return <Alert variant="error">
+      <div className="mb-1 font-semibold">首个错误</div>
+      {location?.line ? <Button variant="danger" className="h-auto w-full justify-start whitespace-normal px-0 text-left" disabled={working || !doc?.build_id} onClick={() => forward(location)}><span>{content}</span></Button> : content}
+    </Alert>;
+    return location?.line
+      ? <Button variant="ghost" className="h-auto w-full justify-start whitespace-normal py-2 text-left" disabled={working || !doc?.build_id} onClick={() => forward(location)}><span>{content}</span></Button>
+      : <div className="rounded-md bg-muted px-3 py-2">{content}</div>;
+  }
+
+
+  return <TooltipProvider delayDuration={350}>
+    <div className="flex h-full min-h-0 flex-col">
+      <header className="shrink-0 border-b border-border bg-card px-3 py-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Select disabled={unavailable || building} value={doc?.tex_path ?? ""} onValueChange={value => {
+            if (value === manualOption) { setPathInput(doc?.tex_path ?? ""); setDialog("path"); }
+            else if (value === "__open_project__") showOpenProject();
+            else if (value === "__create_project__") showCreateProject();
+            else compile({ tex_path: value, doc_mode: "normal" });
+          }}>
+            <SelectTrigger aria-label="选择 LaTeX 文件" className="w-44 flex-1 sm:w-52 sm:flex-none"><SelectValue placeholder="选择项目 .tex 文件" /></SelectTrigger>
+            <SelectContent>
+              {[...new Set([...files, ...(doc ? [doc.tex_path] : [])])].map(file =>
+                <SelectItem key={file} value={file}><span title={file}>{projectLabel(file)}</span></SelectItem>)}
+              <SelectItem value="__open_project__">打开其他项目…</SelectItem>
+              <SelectItem value="__create_project__">新建论文项目…</SelectItem>
+              <SelectItem value={manualOption}>手动输入 .tex 路径…</SelectItem>
+            </SelectContent>
+          </Select>
+          <Tabs value={doc?.doc_mode ?? "normal"} onValueChange={value => {
+            if (!doc) return;
+            if (value === "diff") { setComparison(""); setDialog("diff"); }
+            else compile({ tex_path: doc.tex_path, doc_mode: "normal" });
+          }}>
+            <TabsList aria-label="文档视图">
+              <TabsTrigger value="normal" disabled={!doc || unavailable || building}>正文</TabsTrigger>
+              <TabsTrigger value="diff" disabled={!doc || unavailable || building} onClick={() => {
+                if (doc?.doc_mode === "diff") { setComparison(""); setDialog("diff"); }
+              }}>Diff 对比</TabsTrigger>
+            </TabsList>
+          </Tabs>
+          <Popover open={compileMenuOpen} onOpenChange={setCompileMenuOpen}>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <PopoverTrigger asChild>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    disabled={!doc || unavailable || building}
+                    aria-label={building ? "正在编译…" : "编译选项（保存源码自动增量编译）"}
+                  >
+                    <RefreshCw className={cn("size-4", building && "animate-spin text-primary")} />
+                  </Button>
+                </PopoverTrigger>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">{building ? "正在后台编译…" : "编译选项（保存源码自动编译）"}</TooltipContent>
+            </Tooltip>
+            <PopoverContent align="start" className="w-56 space-y-1 p-1.5 text-xs">
+              <Button size="sm" variant="ghost" className="h-auto w-full flex-col items-start gap-0.5 py-1.5 text-left font-normal" disabled={!doc || unavailable || building} onClick={() => {
+                setCompileMenuOpen(false);
+                compileCurrent(false);
+              }}>
+                <span className="font-medium text-foreground">立即增量重编</span>
+                <span className="text-[11px] text-muted-foreground">复用缓存快速刷新 PDF（日常自动触发）</span>
+              </Button>
+              <Button size="sm" variant="ghost" className="h-auto w-full flex-col items-start gap-0.5 py-1.5 text-left font-normal" disabled={!doc || unavailable || building} onClick={() => {
+                setCompileMenuOpen(false);
+                compileCurrent(true);
+              }}>
+                <span className="font-medium text-foreground">清理缓存并全量重编</span>
+                <span className="text-[11px] text-muted-foreground">清空 .aux / .bbl 从零重跑，修复缓存报错</span>
+              </Button>
+            </PopoverContent>
+          </Popover>
+          <Separator orientation="vertical" className="hidden sm:block" />
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <div className="inline-flex">
+                <Tabs value={interactionMode} onValueChange={value => setInteractionMode(value as "text" | "box" | "edit")}>
+                  <TabsList aria-label="PDF 交互模式">
+                    <TabsTrigger value="text">划词批注</TabsTrigger>
+                    <TabsTrigger value="box">框选区域</TabsTrigger>
+                    <TabsTrigger value="edit">直接改</TabsTrigger>
+                  </TabsList>
+                </Tabs>
+              </div>
+            </TooltipTrigger>
+            <TooltipContent side="bottom">按住 Alt + 拖拽可框选区域 · Ctrl + 单击跳转源码</TooltipContent>
+          </Tooltip>
+          {icon("查找（Ctrl+F）", <Search />, () => {
+            setSearchOpen(!searchOpen);
+            if (!searchOpen) requestAnimationFrame(() => searchField.current?.focus());
+          }, false, searchOpen)}
+          <Popover open={superpowersOpen} onOpenChange={open => {
+            if (open) setTargetJournal(doc?.target_journal ?? "");
+            else setActiveInfo(null);
+            setSuperpowersOpen(open);
+          }}>
+            <Tooltip>
+              <PopoverTrigger asChild><TooltipTrigger asChild>
+                <Button size="icon" variant="ghost" aria-label="科研增强" disabled={superpowersDisabled}>
+                  <Atom className="size-4 text-primary" />
+                </Button>
+              </TooltipTrigger></PopoverTrigger>
+              <TooltipContent>科研增强</TooltipContent>
+            </Tooltip>
+            <PopoverContent align="end" className="w-[min(21rem,calc(100vw-1.5rem))] space-y-3 p-3 text-xs">
+              <div className="flex items-center justify-between">
+                <h2 className="flex items-center gap-1 font-medium">深度体检 {infoBtn("checkup_all", "一键全检说明")}</h2>
+                <Button size="sm" disabled={superpowersDisabled} onClick={() => prepareSuperpower("checkup_all")}>一键全检</Button>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {checkups.map(([label, mode]) => splitSuperpower(mode, label, () => prepareSuperpower(mode)))}
+              </div>
+              {infoCallout("checkup_all", ...checkups.map(([, mode]) => mode))}
+              <Separator />
+              <div className="space-y-2">
+                <h2 className="flex items-center gap-1 font-medium">投稿门禁 {infoBtn("gatekeeper", "投稿门禁说明")}</h2>
+                {infoCallout("gatekeeper")}
+                <div className="flex items-center gap-2">
+                  <Label htmlFor="target-journal" className="shrink-0 text-xs">目标期刊</Label>
+                  <Input id="target-journal" className="h-8 min-w-0 flex-1 text-xs" placeholder="如 JFM Rapids、PRL、Nature（可留空）"
+                    value={targetJournal} maxLength={200} onChange={event => setTargetJournal(event.target.value)} disabled={superpowersDisabled} />
+                </div>
+                <Button size="sm" variant="default" className="w-full" disabled={superpowersDisabled}
+                  onClick={() => prepareSuperpower("gatekeeper", { target_journal: targetJournal })}>运行投稿前门禁核查</Button>
+              </div>
+              <Separator />
+              <div className="space-y-2">
+                <h2 className="flex items-center gap-1 font-medium">引文检索与核验 {infoBtn("citation_claim", "论断检索说明")}</h2>
+                {infoCallout("citation_claim", "citation_placeholders", "citation_full")}
+                <form className="flex gap-1.5" onSubmit={event => {
+                  event.preventDefault();
+                  if (claim.trim()) prepareSuperpower("citation_claim", { claim_text: claim.trim() });
+                }}>
+                  <Input className="h-8 min-w-0 text-xs" aria-label="科学论断" placeholder="输入科学论断，检索支撑与反驳论文…"
+                    value={claim} maxLength={6000} onChange={event => setClaim(event.target.value)} disabled={superpowersDisabled} />
+                  <Button size="sm" type="submit" disabled={superpowersDisabled || !claim.trim()}>检索</Button>
+                </form>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {splitSuperpower("citation_placeholders", "核验待填处引文",
+                    () => prepareSuperpower("citation_audit", { audit_scope: "placeholders" }))}
+                  {splitSuperpower("citation_full", "全文引文核验",
+                    () => prepareSuperpower("citation_audit", { audit_scope: "full" }))}
+                </div>
+              </div>
+            </PopoverContent>
+          </Popover>
+          <div className="ml-auto flex max-w-full flex-nowrap items-center gap-0.5 rounded-md border border-border/70 bg-muted/40 p-0.5">
+            <Button size="sm" variant={drawer && tab === "annotations" ? "outline" : "ghost"} className="h-7 px-2 text-xs" aria-pressed={drawer && tab === "annotations"} onClick={() => openDrawer("annotations")}>
+              <PanelRight className="size-3.5" />{pending.length ? `批注 (${pending.length})` : "批注"}
+            </Button>
+            <Button size="sm" variant={drawer && tab === "diagnostics" ? "outline" : "ghost"} className={cn("h-7 px-2 text-xs", (diagnostics?.error_count ?? 0) > 0 && "text-destructive")} aria-pressed={drawer && tab === "diagnostics"} onClick={() => openDrawer("diagnostics")}>
+              {actionableDiagCount > 0 ? `诊断 (${actionableDiagCount})` : "诊断"}
+            </Button>
+            <Button size="sm" variant={drawer && tab === "outline" ? "outline" : "ghost"} className="h-7 px-2 text-xs" aria-pressed={drawer && tab === "outline"} onClick={() => openDrawer("outline")}>大纲</Button>
+            <Button size="sm" variant={drawer && tab === "history" ? "outline" : "ghost"} className="h-7 px-2 text-xs" aria-pressed={drawer && tab === "history"} onClick={() => openDrawer("history")}>版本</Button>
+            {drawer && <Button size="icon" variant="ghost" className="size-7 text-muted-foreground hover:text-foreground" aria-label="收起详情面板" onClick={() => setDrawer(false)}><X className="size-3.5" /></Button>}
+          </div>
+        </div>
+      </header>
+
+      <div ref={bodyFrame} className="flex min-h-0 flex-1 flex-col min-[850px]:flex-row">
+        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+          {searchOpen && <form role="search" className="absolute top-2.5 right-3 z-20 flex flex-wrap items-center gap-1 rounded-lg border border-border/90 bg-card/95 p-1.5 shadow-lg backdrop-blur-md" onSubmit={event => {
+            event.preventDefault();
+            stepMatch(1);
+          }} onKeyDown={event => {
+            if (event.key === "Escape") setSearchOpen(false);
+            if (event.key === "Enter" && event.shiftKey) { event.preventDefault(); stepMatch(-1); }
+          }}>
+            <Input ref={searchField} className="h-7 w-44 text-xs sm:w-52" aria-label="搜索 PDF 文本" placeholder="搜索 PDF 文本…" value={query} onChange={event => setQuery(event.target.value)} />
+            <span className="px-1 text-xs tabular-nums text-muted-foreground" aria-live="polite">{matches.length ? `${selectedMatch + 1}/${matches.length}` : query.trim() ? "无匹配" : ""}</span>
+            {icon("上一处匹配", <ChevronLeft />, () => stepMatch(-1), !matches.length, undefined, true)}
+            {icon("下一处匹配", <ChevronRight />, () => stepMatch(1), !matches.length, undefined, true)}
+            {icon("关闭查找", <X />, () => setSearchOpen(false), false, undefined, true)}
+          </form>}
+          <main ref={viewport} onScroll={onScroll} aria-label="PDF 预览" className="min-h-0 min-w-0 flex-1 overflow-auto bg-muted">
+            {!doc?.build_id ? <div className="grid min-h-full place-items-center px-5 py-6">
+              <Card className="w-full max-w-lg">
+                <CardHeader className="text-center"><BookOpen aria-hidden className="mx-auto mb-3 size-7 text-primary" />{building ? "正在编译项目 PDF…" : "LaTeX Studio"}</CardHeader>
+                <CardContent className="space-y-3 text-sm text-muted-foreground">
+                  {!ready ? <p className="text-center">{feedback?.error ? "无法连接宿主" : "正在连接 LaTeX Studio…"}</p>
+                    : building ? <p className="text-center">正在生成 PDF 预览，请稍候。</p>
+                    : workspaceDir && files.length > 0 ? <>
+                      <p>{state?.has_project_file ? "选择要打开的主文档" :
+                        `选择「${filename(workspaceDir)}」的主文档（将创建 .latex-studio.json 供后续会话自动挂载）：`}</p>
+                      <div className="max-h-56 space-y-1 overflow-auto rounded-md border border-border bg-background p-1.5">
+                        {files.map(file => (
+                          <Button key={file} variant="ghost" size="sm" disabled={unavailable || building}
+                            className="h-auto w-full justify-between py-2 text-left font-normal"
+                            onClick={() => openProject(workspaceDir, file)}>
+                            <span className="truncate font-medium text-foreground" title={file}>{filename(file)}</span>
+                            <span className="ml-2 shrink-0 text-xs text-muted-foreground">打开</span>
+                          </Button>
+                        ))}
+                      </div>
+                      <div className="flex flex-wrap justify-center gap-2">
+                        <Button variant="outline" disabled={unavailable} onClick={showOpenProject}>打开其他项目…</Button>
+                        <Button variant="outline" disabled={unavailable} onClick={() => showCreateProject()}>新建项目…</Button>
+                      </div>
+                    </> : <>
+                    {workspaceDir && !state?.has_project_file && <div className="space-y-2 rounded-md border border-border bg-muted/50 p-3">
+                      <p>当前会话目录（{filename(workspaceDir)}）未关联 LaTeX Studio 项目</p>
+                      <Button size="sm" variant="outline" disabled={unavailable} onClick={() => showCreateProject(true)}>在此目录初始化新论文</Button>
+                    </div>}
+                    <div className="grid grid-cols-2 gap-2">
+                      <Button disabled={unavailable} onClick={showOpenProject}><FolderOpen className="size-4" />打开项目</Button>
+                      <Button variant="outline" disabled={unavailable} onClick={() => showCreateProject()}><FolderPlus className="size-4" />新建项目</Button>
+                    </div>
+                    {!!state?.projects?.length && <div className="space-y-2 border-t border-border pt-3">
+                      <p className="text-xs font-medium">已关联的 LaTeX 项目</p>
+                      <div className="max-h-56 divide-y divide-border overflow-auto">
+                        {state.projects.map(project => (
+                          <div key={project.project_dir} className="flex items-center justify-between gap-3 py-2">
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <strong className="break-all text-foreground">{project.project_name}</strong>
+                                <Badge variant="outline" className="max-w-full"><span className="truncate" title={project.main_rel}>{project.main_rel}</span></Badge>
+                              </div>
+                              <p className="truncate text-xs" title={project.project_dir}>{project.project_dir}</p>
+                            </div>
+                            <Button variant="outline" size="sm" disabled={unavailable}
+                              onClick={() => openProject(project.project_dir, project.main_tex)}>挂载</Button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>}
+                    {!workspaceDir && capabilities.message && <div className="text-center">
+                      <Button size="sm" variant="ghost" disabled={unavailable}
+                        onClick={() => send("请调用 open_latex_studio 并传入当前会话的 workspace_dir（不要跨项目传其他目录的 tex_path）：若该目录下已有 .latex-studio.json 则自动挂载，否则保持未关联状态。")}>
+                        检测当前对话所在工作区
+                      </Button>
+                    </div>}
+                  </>}
+                </CardContent>
+              </Card>
+            </div> : <div className="mx-auto flex w-max min-w-full flex-col items-center gap-4 p-4 pb-16">
+            {doc.page_sizes_bp.map((size, index) => {
+              const target = index + 1;
+              const currentAnchor = grounded?.page === target && grounded.document === doc.tex_path ? grounded : undefined;
+              return <PdfPageSurface key={`${doc.tex_path}:${target}`} build={doc.build_id!} page={target} fingerprint={doc.page_fps[index]}
+                size={size} baseWidth={base} zoom={zoom} epoch={epoch} viewport={viewport} scheduler={scheduler}
+                words={state?.text_layer?.[index] ?? emptyWords} boxMode={boxMode} interactive={!working}
+                matches={searchOverlays.get(target) ?? []}
+                annotations={pending.flatMap(entry => entry.page === target && entry.build_id === doc.build_id ? entry.rects_bp ?? [] : [])}
+                pulse={pulse?.page === target && pulse.build === doc.build_id ? pulse : undefined} onSelect={selectPdf}>
+                {currentAnchor && (() => {
+                  const { anchor, status, error, selection } = currentAnchor;
+                  const editing = interactionMode === "edit";
+                  const originSnippet = anchor?.phrase_tex ?? anchor?.tex_snippet ?? "";
+                  const targetSpan = anchor?.phrase_span ?? anchor?.edit_span;
+                  const draft = editDraft?.id === currentAnchor.id ? editDraft.text : (status === "resolving" ? selection.text : originSnippet);
+                  const canEdit = !!(anchor?.editable && targetSpan);
+                  const isCompactEdit = !draft.includes("\n") && originSnippet.length <= 56;
+                  const updateDraft = (text: string) => setEditDraft({ id: currentAnchor.id, text });
+                  const highlightRects = selection.rects?.length ? selection.rects : [selection.rect];
+                  const [ax, ay, aw, ah] = selection.anchorRect ?? selection.rect;
+                  return <>
+                    {highlightRects.map(([rx, ry, rw, rh], ri) => (
+                      rw > 0 && rh > 0 && (
+                        <div
+                          key={ri}
+                          className={cn(
+                            "pointer-events-none absolute rounded-[2px] bg-primary/26",
+                            selection.box && "border border-primary/70"
+                          )}
+                          style={{ left: `${rx / size[0] * 100}%`, top: `${ry / size[1] * 100}%`, width: `${rw / size[0] * 100}%`, height: `${rh / size[1] * 100}%` }}
+                        />
+                      )
+                    ))}
+                    <Popover open onOpenChange={open => { if (!open && !operation.current) { lookupSeq.current++; setGrounded(undefined); } }}>
+                      <PopoverAnchor data-pdf-control className="pointer-events-none absolute"
+                        style={{ left: `${ax / size[0] * 100}%`, top: `${ay / size[1] * 100}%`, width: `${aw / size[0] * 100}%`, height: `${ah / size[1] * 100}%` }} />
+                      <PopoverContent align="start" collisionPadding={8} aria-label="PDF 选区"
+                        onOpenAutoFocus={event => {
+                          event.preventDefault();
+                          document.getElementById(editing ? "direct-edit-input" : "annotation")?.focus();
+                        }}
+                        className={cn(
+                          "max-h-[var(--radix-popover-content-available-height)] overflow-auto",
+                          editing
+                            ? cn("p-1.5", isCompactEdit ? "w-[min(19rem,calc(100vw-1.5rem))]" : "w-[min(21rem,calc(100vw-1.5rem))] p-2")
+                            : "w-[min(21rem,calc(100vw-1.5rem))] space-y-2.5"
+                        )}>
+                        {editing ? (
+                          status === "error" || (status === "ready" && !canEdit) ? (
+                            <p className="px-1 py-0.5 text-xs text-muted-foreground" title={error}>
+                              {status === "error" ? "未定位到对应源码" : "此处由宏包生成，无法直接替换"}
+                            </p>
+                          ) : isCompactEdit ? (
+                            <form className="flex items-center gap-1.5" onSubmit={event => {
+                              event.preventDefault();
+                              if (status === "ready" && canEdit && !working) saveDirectEdit(currentAnchor, draft);
+                            }}>
+                              <Input
+                                id="direct-edit-input"
+                                aria-label="直接修改内容"
+                                value={draft}
+                                disabled={status !== "ready" || working}
+                                onChange={event => updateDraft(event.target.value)}
+                                className="h-7 min-w-0 flex-1 font-mono text-xs"
+                              />
+                              <Button size="sm" type="submit" className="h-7 shrink-0 px-2.5 text-xs" disabled={status !== "ready" || working}>
+                                确认
+                              </Button>
+                            </form>
+                          ) : (
+                            <div className="space-y-1.5">
+                              <Textarea
+                                id="direct-edit-input"
+                                aria-label="直接修改内容"
+                                value={draft}
+                                disabled={status !== "ready" || working}
+                                onChange={event => updateDraft(event.target.value)}
+                                className="min-h-16 font-mono text-xs leading-relaxed"
+                                onKeyDown={event => {
+                                  if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && !event.nativeEvent.isComposing) {
+                                    event.preventDefault();
+                                    if (status === "ready" && canEdit && !working) saveDirectEdit(currentAnchor, draft);
+                                  }
+                                }}
+                              />
+                              <div className="flex justify-end">
+                                <Button size="sm" className="h-7 px-2.5 text-xs" disabled={status !== "ready" || working}
+                                  onClick={() => saveDirectEdit(currentAnchor, draft)}>
+                                  确认
+                                </Button>
+                              </div>
+                            </div>
+                          )
+                        ) : <>
+                        {anchor?.crop_data_uri && <img src={anchor.crop_data_uri} alt="PDF 选区预览" className="max-h-24 max-w-full rounded border border-border object-contain" />}
+                        {status === "resolving" && <p className="text-xs text-muted-foreground">正在匹配对应 TeX 源码…</p>}
+                        {status === "error" && <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                          <span title={error}>未匹配到精确源码句（仍可直接按选文改稿）</span>
+                          <Button size="sm" variant="ghost" className="h-6 px-2 text-xs" onClick={() => {
+                            if (!doc?.build_id) return;
+                            const reqId = ++lookupSeq.current;
+                            setGrounded(prev => prev ? { ...prev, id: reqId, status: "resolving", error: undefined } : prev);
+                            void lookupAnchor(reqId, doc.build_id, currentAnchor.document, target, selection, false);
+                          }}>重试</Button>
+                        </div>}
+                        {anchor?.tex_snippet ? <details className="text-xs" open={selection.box || undefined}>
+                          <summary className="cursor-pointer rounded text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring">
+                            查看对应 TeX 源码（{filename(anchor.file)}）{state?.stale_source ? " · 源码已改动" : ""}
+                          </summary>
+                          <pre className="mt-1.5 max-h-32 overflow-auto rounded bg-muted p-2 text-foreground whitespace-pre-wrap">{anchor.tex_snippet}</pre>
+                        </details> : (selection.text && <p className="line-clamp-2 rounded bg-muted px-2 py-1.5 text-xs text-muted-foreground">{selection.text}</p>)}
+                        <div className="relative">
+                          <Textarea
+                            id="annotation"
+                            aria-label="修改要求"
+                            value={comment}
+                            onChange={event => setComment(event.target.value)}
+                            onCompositionStart={() => setComposing(true)}
+                            onCompositionEnd={() => setComposing(false)}
+                            onKeyDown={event => {
+                              if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && capabilities.message && comment.trim() && !working) {
+                                event.preventDefault();
+                                void (async () => {
+                                  const { markdown } = await resolveCurrentPayload(currentAnchor, comment.trim());
+                                  send(`请根据以下批注修改 LaTeX 源码。\n\n${markdown}`);
+                                })();
+                              }
+                            }}
+                            placeholder="直接输入修改意见，或点击下方快捷词…"
+                            className={!comment && !composing ? "min-h-24 pb-11" : "min-h-22"}
+                          />
+                          {!comment && !composing && (
+                            <div className="pointer-events-auto absolute right-2 bottom-1.5 left-2 flex flex-wrap items-center gap-1">
+                              {presets.map(preset => (
+                                <button
+                                  key={preset}
+                                  type="button"
+                                  disabled={preset === presets[3] && (superpowersDisabled || (!selection.text && !anchor?.tex_snippet && status !== "resolving"))}
+                                  onMouseDown={event => event.preventDefault()}
+                                  onClick={() => {
+                                    if (preset === presets[3]) {
+                                      prepareSuperpower("citation_claim", {}, currentAnchor);
+                                      return;
+                                    }
+                                    setComment(preset);
+                                    document.getElementById("annotation")?.focus();
+                                  }}
+                                  className="cursor-pointer rounded bg-muted/75 px-1.5 py-0.5 text-[11px] text-muted-foreground/85 transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+                                >
+                                  {preset}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                        <Separator />
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {capabilities.message && <Button size="sm" disabled={working || !comment.trim()} onClick={() => void (async () => {
+                            const { markdown } = await resolveCurrentPayload(currentAnchor, comment.trim());
+                            send(`请根据以下批注修改 LaTeX 源码。\n\n${markdown}`);
+                          })()}>直发 Agent</Button>}
+                          <Button size="sm" variant={capabilities.message ? "outline" : "default"} disabled={working || !comment.trim()}
+                            onClick={() => void (async () => {
+                              const { anchor: resolved } = await resolveCurrentPayload(currentAnchor, comment.trim());
+                              if (resolved) {
+                                const { crop_data_uri: _preview, ...source } = resolved;
+                                mutate("add", currentAnchor.document, { ...source, tex_file: resolved.file, line: resolved.line_start, comment: comment.trim(), status: "open" });
+                              } else {
+                                mutate("add", currentAnchor.document, {
+                                  file: currentAnchor.document, tex_file: currentAnchor.document, page: currentAnchor.page,
+                                  rects_bp: [selection.rect], selected_text: selection.text, comment: comment.trim(), status: "open",
+                                });
+                              }
+                            })()}>加入批注</Button>
+                          {capabilities.context && <Button size="sm" variant="ghost" className="ml-auto text-xs text-muted-foreground hover:text-foreground" disabled={working} onClick={() => void (async () => {
+                            const { markdown } = await resolveCurrentPayload(currentAnchor, comment.trim());
+                            send(markdown, true);
+                          })()}>引用到聊天框</Button>}
+                        </div>
+                        </>}
+                      </PopoverContent>
+                    </Popover>
+                  </>;
+                })()}
+              </PdfPageSurface>;
+            })}
+          </div>}
+          </main>
+          {(count > 0 || hasNotice) && (
+            <div className="pointer-events-none absolute inset-x-3 bottom-3 z-20 flex flex-col items-end gap-2 min-[640px]:grid min-[640px]:grid-cols-[1fr_auto_1fr] min-[640px]:items-center">
+              <div className="hidden min-[640px]:block" />
+              {count > 0 ? (
+                <div role="toolbar" aria-label="PDF 导航与缩放" className="pointer-events-auto flex items-center gap-0.5 self-center rounded-full border border-border/85 bg-card/90 px-2 py-1 shadow-lg backdrop-blur-md">
+                  {icon("上一页", <ChevronLeft />, () => goTo(Math.max(1, page - 1)), page <= 1, undefined, true)}
+                  <form className="flex items-center gap-1 px-0.5 text-xs tabular-nums text-muted-foreground" onSubmit={event => {
+                    event.preventDefault();
+                    const next = Number(pageInput);
+                    if (count && Number.isInteger(next)) {
+                      const target = Math.min(count, Math.max(1, next));
+                      setPageInput(String(target));
+                      goTo(target);
+                    } else setPageInput(String(page));
+                  }}>
+                    <Input className="h-6 w-10 rounded-md px-1 text-center text-xs" aria-label="页码" inputMode="numeric" value={count ? pageInput : ""} disabled={!count} onChange={event => setPageInput(event.target.value)} onBlur={() => setPageInput(String(page))} />
+                    <span>/ {count}</span>
+                  </form>
+                  {icon("下一页", <ChevronRight />, () => goTo(Math.min(count, page + 1)), page >= count, undefined, true)}
+                  <Separator orientation="vertical" className="mx-1 h-4" />
+                  {icon("适应宽度", <Maximize />, () => changeZoom(1), !count, undefined, true)}
+                  {icon("缩小", <Minus />, () => changeZoom(zoom - 0.25), !count || zoom <= 0.5, undefined, true)}
+                  <span className="min-w-10 text-center text-xs tabular-nums text-foreground">{Math.round(zoom * 100)}%</span>
+                  {icon("放大", <Plus />, () => changeZoom(zoom + 0.25), !count || zoom >= 4, undefined, true)}
+                </div>
+              ) : <div className="hidden min-[640px]:block" />}
+              {hasNotice && (
+                <div className="pointer-events-auto justify-self-end">
+                  <Popover open={bubbleOpen} onOpenChange={setBubbleOpen}>
+                    <PopoverTrigger asChild>
+                      <button
+                        type="button"
+                        aria-label={isErrorNotice ? "查看报错详情" : "查看通知详情"}
+                        className={cn(
+                          "inline-flex max-w-48 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium shadow-lg backdrop-blur-md transition-colors focus-visible:outline-2 focus-visible:outline-ring",
+                          isErrorNotice
+                            ? "border-destructive/65 bg-destructive/15 text-destructive hover:bg-destructive/25 dark:bg-destructive/25 dark:text-red-300"
+                            : agentNote
+                              ? "border-primary/60 bg-primary/15 text-primary hover:bg-primary/25"
+                              : "border-emerald-500/55 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 dark:text-emerald-300"
+                        )}
+                      >
+                        {isErrorNotice ? <AlertCircle className="size-3.5 shrink-0" /> : agentNote ? <Sparkles className="size-3.5 shrink-0" /> : <CheckCircle2 className="size-3.5 shrink-0" />}
+                        <span className="truncate">{noticeSummary}</span>
+                      </button>
+                    </PopoverTrigger>
+                    <PopoverContent side="top" align="end" collisionPadding={10} className="w-72 space-y-2.5 p-3 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className={cn("font-semibold", isErrorNotice ? "text-destructive" : agentNote ? "text-primary" : "text-foreground")}>
+                          {isErrorNotice ? "操作 / 定位报错" : agentNote ? "Agent 定位说明" : "状态提示"}
+                        </span>
+                        <Button size="icon" variant="ghost" className="size-6" aria-label="清除通知" onClick={() => {
+                          setFeedback(undefined);
+                          setAgentNote("");
+                          setBubbleOpen(false);
+                        }}><X className="size-3.5" /></Button>
+                      </div>
+                      {feedback && <p className={cn("leading-relaxed break-words", feedback.error ? "text-destructive" : "text-muted-foreground")}>{feedback.text}</p>}
+                      {agentNote && <p className="leading-relaxed break-words text-muted-foreground">{agentNote}</p>}
+                      {loadingSelection && <p className="text-muted-foreground">正在定位对应 LaTeX 源码…</p>}
+                      {isErrorNotice && (diagnostics?.error_count ?? 0) > 0 && (
+                        <div className="flex justify-end pt-0.5">
+                          <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => {
+                            setBubbleOpen(false);
+                            openDrawer("diagnostics");
+                          }}>查看编译诊断</Button>
+                        </div>
+                      )}
+                    </PopoverContent>
+                  </Popover>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+        {drawer && <>
+          <ResizableHandle
+            orientation={isSideLayout ? "vertical" : "horizontal"}
+            value={isSideLayout ? effectiveDrawerWidth : effectiveDrawerHeight}
+            min={isSideLayout ? 200 : 130}
+            max={isSideLayout ? maxDrawerWidth : maxDrawerHeight}
+            defaultValue={isSideLayout ? 336 : 260}
+            onChange={isSideLayout ? setDrawerWidth : setDrawerHeight}
+            label={isSideLayout ? "调整详情栏宽度（双击重置）" : "调整详情栏高度（双击重置）"}
+          />
+          <aside
+            aria-label="文档详情"
+            style={isSideLayout ? { width: effectiveDrawerWidth } : { height: effectiveDrawerHeight }}
+            className="shrink-0 overflow-auto bg-card"
+          >
+            {tab === "annotations" && <div className="space-y-2 p-3">
+              {capabilities.message && !!pending.length && <Button size="sm" className="w-full" disabled={working} onClick={() => send(
+                "请处理以下 LaTeX 待办批注。\n\n" + pending.map((entry, i) =>
+                  `### 批注 ${i + 1}\n${anchorMarkdown(entry, entry.comment ?? entry.instruction ?? "")}`).join("\n\n")
+              )}>汇总全部待办批注发给 Agent</Button>}
+              {!annotations.length && <p className="py-4 text-center text-sm text-muted-foreground">在 PDF 中选择文字或框选区域，即可添加批注。</p>}
+              {annotations.map(entry => <Card key={entry.id}>
+                <CardContent className="space-y-2 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-1">
+                    <Badge variant={unresolved(entry) ? "accent" : "default"}>{unresolved(entry) ? "待处理" : "已解决"}</Badge>
+                    <span className="min-w-0 break-all text-xs text-muted-foreground" title={entry.file ?? entry.tex_file}>{filename(entry.file ?? entry.tex_file ?? "")}{entry.line_start || entry.line ? ` · 第 ${entry.line_start ?? entry.line} 行` : ""}</span>
+                  </div>
+                  <Button variant="ghost" className="h-auto w-full justify-start whitespace-pre-wrap break-all px-0 text-left" disabled={working || !doc?.build_id || (!entry.page && !entry.line && !entry.line_start && !entry.selected_text)} onClick={() => {
+                    if (entry.page && entry.build_id && entry.build_id === doc?.build_id) highlight(entry.build_id, entry.page, entry.rects_bp ?? []);
+                    else forward({ file: entry.file ?? entry.tex_file ?? null, line: entry.line_start ?? entry.line ?? null }, entry.selected_text);
+                  }}>{entry.comment || entry.instruction || entry.selected_text || "查看批注位置"}</Button>
+                  <div className="flex gap-1">
+                    <Button variant="outline" size="sm" disabled={working || !doc} onClick={() => doc && mutate("update", doc.tex_path, { status: unresolved(entry) ? "resolved" : "open", resolved: unresolved(entry) }, entry.id)}>{unresolved(entry) ? "标为已解决" : "重新打开"}</Button>
+                    <Button variant="danger" size="sm" disabled={working || !doc} onClick={() => doc && mutate("delete", doc.tex_path, undefined, entry.id)}>删除</Button>
+                  </div>
+                </CardContent>
+              </Card>)}
+            </div>}
+            {tab === "diagnostics" && <div className="space-y-2.5 p-3">
+              {doc?.workshop_conflict_warning && <Alert variant="warning"><strong>检测到 LaTeX Workshop 编译冲突</strong><p className="mt-1 break-words">{doc.workshop_conflict_warning}</p></Alert>}
+              {diagnostics?.first_error && diagnosticRow(diagnostics.first_error.message, diagnostics.first_error, true)}
+              {diagnostics?.errors.slice(diagnostics.first_error ? 1 : 0).map((item, i) =>
+                <div key={i}>{diagnosticRow(item.message, item)}</div>)}
+              {overfullBoxes.map((item, i) =>
+                <div key={i}>{diagnosticRow(`排版溢出 Overfull \\hbox · 超出 ${item.excess_pt} pt`, item)}</div>)}
+              {diagnostics?.undefined_citations.map(item => <div key={item}>{diagnosticRow(`未定义文献引用：${item}`)}</div>)}
+              {diagnostics?.undefined_refs.map(item => <div key={item}>{diagnosticRow(`未定义交叉引用：${item}`)}</div>)}
+              {layoutAlerts.map((alert, index) => (
+                <div className="flex items-start gap-1 rounded-md border border-border px-2 py-1 text-xs" key={`${alert.fingerprint}-${index}`}>
+                  <button className="flex-1 py-1 text-left hover:underline" type="button"
+                    disabled={!doc?.build_id} onClick={() => doc?.build_id && highlight(doc.build_id, alert.page, [alert.crop_box_bp])}>
+                    <span className="mr-1 text-muted-foreground">{alert.severity === "warning" ? "提醒" : "信息"}</span>{alert.message}
+                  </button>
+                  <Button size="sm" variant="ghost" className="h-6 shrink-0 px-1.5 text-xs" onClick={() =>
+                    setIgnoredLayoutAlerts(previous => new Set([...previous, JSON.stringify([doc?.tex_path, alert.fingerprint])]))}>忽略</Button>
+                </div>
+              ))}
+              {!doc?.workshop_conflict_warning && actionableDiagCount === 0 && !layoutAlerts.length && (
+                <p className="py-3 text-center text-xs text-muted-foreground">正文无语法错误、排版溢出或缺失引用。</p>
+              )}
+              {minorWarnings.length > 0 && (
+                <details className="rounded-md border border-border bg-muted/35 p-2.5 text-xs">
+                  <summary className="cursor-pointer font-medium text-muted-foreground hover:text-foreground">
+                    底层宏包 / 字体提示 ({minorWarnings.length})
+                  </summary>
+                  <div className="mt-2 space-y-1.5 border-t border-border/60 pt-2">
+                    {minorWarnings.map((item, i) => (
+                      <div key={i} className="text-xs text-muted-foreground">{diagnosticRow(item.message, item)}</div>
+                    ))}
+                  </div>
+                </details>
+              )}
+            </div>}
+            {tab === "history" && <div className="space-y-2 p-3">
+              <form className="flex items-center gap-2" onSubmit={event => {
+                event.preventDefault();
+                if (historyPath) createCheckpoint(historyPath);
+              }}>
+                <Input className="h-8 min-w-0 text-xs" placeholder="存档备注（可选）" aria-label="存档备注" value={checkpointLabel}
+                  onChange={event => setCheckpointLabel(event.target.value)} disabled={!historyPath || working} />
+                <Button size="sm" className="shrink-0" type="submit" disabled={!historyPath || working}>存档</Button>
+              </form>
+              {historyData?.entries.map(entry => {
+                const matchesDisk = entry.tree_sha256 === historyData.current_tree_sha256;
+                const current = matchesDisk || (entry.id === historyData.head_id && !state?.stale_source);
+                const [kind, variant] = checkpointKinds[entry.kind];
+                const { added_lines: added, deleted_lines: removed } = entry.stats;
+                return <Card key={entry.id}>
+                  <CardContent className="space-y-2 p-2.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Badge variant={variant}>{kind}</Badge>
+                      {current && <Badge variant="accent">当前</Badge>}
+                      <time className="ml-auto text-xs tabular-nums text-muted-foreground">{entry.created_at.slice(5)}</time>
+                    </div>
+                    <p className="break-words text-sm">{entry.label}</p>
+                    {!!(added || removed) && <p className="text-xs tabular-nums text-muted-foreground">+{added} / -{removed}</p>}
+                    <div className="flex flex-wrap gap-1">
+                      {entry.kind === "agent" && historyData.entries.some(previous => previous.id === entry.prev_id) && <Button variant="outline" size="sm" className="h-7 px-2 text-xs" disabled={working}
+                        onClick={() => compile({ tex_path: historyPath, doc_mode: "diff", old_target: "checkpoint:" + entry.prev_id + ".." + entry.id })}>本次改动</Button>}
+                      <Button variant="outline" size="sm" className="h-7 px-2 text-xs" disabled={working || matchesDisk}
+                        onClick={() => compile({ tex_path: historyPath, doc_mode: "diff", old_target: "checkpoint:" + entry.id })}>与当前对比</Button>
+                      <Button variant="outline" size="sm" className="h-7 px-2 text-xs" disabled={working || matchesDisk || !historyPath}
+                        onClick={() => historyPath && previewCheckpoint(historyPath, entry.id)}>回退</Button>
+                    </div>
+                  </CardContent>
+                </Card>;
+              })}
+              {(!historyPath || historyData?.entries.length === 0) && <p className="py-3 text-center text-xs text-muted-foreground">暂无版本记录。</p>}
+            </div>}
+            {tab === "outline" && <div className="space-y-1 p-3">
+              {!state?.outline.length && <p className="py-4 text-center text-muted-foreground">当前 PDF 没有大纲。</p>}
+              {formatOutline(state?.outline ?? []).map((item, i) =>
+                <Button key={i} variant="ghost" className="h-auto w-full justify-start gap-2 whitespace-normal py-2 text-left"
+                  style={{ paddingInlineStart: 8 + item.level * 12 }}
+                  disabled={item.target < 1 || item.target > count} onClick={() => goTo(item.target)}>
+                  {item.number && <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">{item.number}</span>}
+                  <span className="min-w-0 break-words">{item.title}</span>
+                </Button>)}
+            </div>}
+          </aside>
+        </>}
+      </div>
+
+      <Dialog open={!!restorePreview} onOpenChange={open => { if (!open && !operation.current) setRestorePreview(undefined); }}>
+        <DialogContent>
+          <DialogTitle>确认回退到此版本</DialogTitle>
+          <DialogDescription>请先保存外部编辑器中尚未保存的标签页，再确认回退。</DialogDescription>
+          {restorePreview && <>
+            <p className="break-words text-sm">{restorePreview.preview.checkpoint.label}</p>
+            {restorePreview.preview.overwrite_files.length > 0 && <ul className="max-h-48 space-y-1 overflow-auto rounded-md border p-2 text-xs">
+              {restorePreview.preview.overwrite_files.map(file => <li key={file} className="break-all">{file}</li>)}
+            </ul>}
+            <div className="flex flex-wrap justify-end gap-2">
+              <Button size="sm" variant="outline" disabled={working} onClick={() => setRestorePreview(undefined)}>取消</Button>
+              <Button size="sm" disabled={working} onClick={restoreCheckpoint}>确认回退到此版本</Button>
+            </div>
+          </>}
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!dialog} onOpenChange={open => { if (!open && !operation.current) setDialog(undefined); }}>
+        <DialogContent onOpenAutoFocus={event => {
+          if (dialog === "open_project" || dialog === "create_project") return;
+          event.preventDefault();
+          document.getElementById(dialog === "diff" ? "comparison" : "tex-path")?.focus();
+        }}>
+          {dialog === "open_project" ? <>
+            <DialogTitle>打开项目</DialogTitle>
+            <DialogDescription>选择论文所在的文件夹或输入主 .tex 文件路径。</DialogDescription>
+            <form className="grid gap-3" onSubmit={event => {
+              event.preventDefault();
+              if (projectPath.trim()) openProject(projectPath.trim());
+            }}>
+              <Label htmlFor="project-folder">项目文件夹</Label>
+              <div className="flex gap-2">
+                <Input id="project-folder" value={projectPath} placeholder={"D:\\Projects\\Puff"} disabled={working}
+                  onChange={event => { setProjectPath(event.target.value); setMainChoices(undefined); }} />
+                <Button type="button" variant="outline" disabled={working} onClick={() => browseFolder(
+                  projectPath.trim() || workspaceDir || "", path => { setProjectPath(path); setMainChoices(undefined); })}>浏览…</Button>
+              </div>
+              {mainChoices && <div className="space-y-2 text-sm">
+                <p>检测到多个主文档，请选择默认挂载的 .tex（将写入 .latex-studio.json）：</p>
+                <div className="max-h-48 overflow-auto rounded-md border border-border p-1">
+                  {mainChoices.files.map(file => <Button key={file} type="button" variant="ghost" disabled={working}
+                    className="w-full justify-start" title={file} onClick={() => openProject(mainChoices.directory, file)}>
+                    <span className="truncate">{projectLabel(file)}</span>
+                  </Button>)}
+                </div>
+              </div>}
+              {feedback?.error && <Alert variant="error">{feedback.text}</Alert>}
+              {!mainChoices && <Button type="submit" disabled={working || !projectPath.trim()}>打开并绑定项目</Button>}
+            </form>
+          </> : dialog === "create_project" ? <>
+            <DialogTitle>新建论文项目</DialogTitle>
+            <DialogDescription>选择存放目录和排版模板，创建后即可预览 PDF。</DialogDescription>
+            <form className="grid gap-3" onSubmit={event => {
+              event.preventDefault();
+              if (!parentDir.trim() || (!useExistingDir && !projectName.trim())) return;
+              changeProject({
+                action: "create_project", parent_dir: parentDir.trim(), project_name: projectName.trim(),
+                paper_title: paperTitle.trim(), template, target_journal: projectJournal.trim(), use_existing_dir: useExistingDir,
+              }, "创建项目失败");
+            }}>
+              {useExistingDir ? <div className="space-y-2 rounded-md border border-border bg-muted/50 p-3">
+                <p className="text-sm">目标目录 <span className="break-all font-medium">{parentDir}</span></p>
+                <Button type="button" variant="outline" size="sm" disabled={working}
+                  onClick={() => setUseExistingDir(false)}>改为创建子文件夹</Button>
+              </div> : <>
+                <Label htmlFor="project-name">项目文件夹名称</Label>
+                <Input id="project-name" value={projectName} onChange={event => setProjectName(event.target.value)}
+                  placeholder="例如：CurvedPipe-2027" disabled={working} />
+                <Label htmlFor="project-parent">存放目录</Label>
+                <div className="flex gap-2">
+                  <Input id="project-parent" value={parentDir} onChange={event => setParentDir(event.target.value)} disabled={working} />
+                  <Button type="button" variant="outline" disabled={working}
+                    onClick={() => browseFolder(parentDir.trim(), setParentDir)}>浏览…</Button>
+                </div>
+              </>}
+              <Label htmlFor="paper-title">论文标题（可选）</Label>
+              <Input id="paper-title" value={paperTitle} onChange={event => setPaperTitle(event.target.value)}
+                placeholder="Manipulation of Pipe Flow Transition..." disabled={working} />
+              <Label htmlFor="project-template">排版模板</Label>
+              <Select value={template} onValueChange={value => setTemplate(value as ProjectTemplate)} disabled={working}>
+                <SelectTrigger id="project-template"><SelectValue /></SelectTrigger>
+                <SelectContent>{Object.entries(projectTemplates).map(([key, label]) =>
+                  <SelectItem key={key} value={key}>{label}</SelectItem>)}
+                </SelectContent>
+              </Select>
+              <Label htmlFor="project-journal">目标期刊（可选）</Label>
+              <Input id="project-journal" value={projectJournal} onChange={event => setProjectJournal(event.target.value)}
+                placeholder="如 JFM、PRL、IEEE…" disabled={working} />
+              {feedback?.error && <Alert variant="error">{feedback.text}</Alert>}
+              <Button type="submit" disabled={working || !parentDir.trim() || (!useExistingDir && !projectName.trim())}>创建项目并编译</Button>
+            </form>
+          </> : dialog === "diff" ? <>
+            <DialogTitle>Diff 对比</DialogTitle>
+            <DialogDescription>以当前文件为新版本，指定要对比的旧版本。</DialogDescription>
+            <form className="grid gap-3" onSubmit={event => {
+              event.preventDefault();
+              if (doc && comparison.trim()) compile({ tex_path: doc.tex_path, doc_mode: "diff", old_target: comparison.trim(), full_clean: false });
+            }}>
+              <Select disabled={working || !files.some(file => file !== doc?.tex_path)} onValueChange={setComparison}>
+                <SelectTrigger aria-label="选择对比文件"><SelectValue placeholder="从工作区选择对比文件" /></SelectTrigger>
+                <SelectContent>{files.filter(file => file !== doc?.tex_path).map(file => <SelectItem key={file} value={file}>{filename(file)}</SelectItem>)}</SelectContent>
+              </Select>
+              <Label htmlFor="comparison">文件路径或 Git 修订版本</Label>
+              <Input id="comparison" placeholder="HEAD:main_v2.tex" value={comparison} onChange={event => setComparison(event.target.value)} disabled={working} />
+              {feedback?.error && <Alert variant="error">{feedback.text}</Alert>}
+              <Button type="submit" disabled={working || !comparison.trim()}>{working ? "正在生成…" : "生成对比"}</Button>
+            </form>
+          </> : <>
+            <DialogTitle>打开 LaTeX 文件</DialogTitle>
+            <DialogDescription>输入工作区相对路径或完整路径。</DialogDescription>
+            <form className="grid gap-3" onSubmit={event => {
+              event.preventDefault();
+              if (pathInput.trim()) compile({ tex_path: pathInput.trim(), doc_mode: "normal" });
+            }}>
+              <Label htmlFor="tex-path">.tex 文件路径</Label>
+              <Input id="tex-path" value={pathInput} onChange={event => setPathInput(event.target.value)} placeholder="main.tex" disabled={working} />
+              {feedback?.error && <Alert variant="error">{feedback.text}</Alert>}
+              <Button type="submit" disabled={working || !pathInput.trim()}>{working ? "正在打开…" : "打开文件"}</Button>
+            </form>
+          </>}
+        </DialogContent>
+      </Dialog>
+    </div>
+  </TooltipProvider>;
+}
+
+createRoot(document.getElementById("root")!).render(<Studio />);

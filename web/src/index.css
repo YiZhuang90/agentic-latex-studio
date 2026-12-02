@@ -1,0 +1,80 @@
+@import "tailwindcss";
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-border: var(--border);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-ring: var(--ring);
+  --color-popover: var(--card);
+  --color-destructive: var(--destructive);
+  --color-warning: var(--warning);
+  --font-ui: var(--font-sans, system-ui), "Microsoft YaHei", sans-serif;
+}
+:root {
+  color-scheme: light;
+  --background: var(--color-background-primary, #fafafa);
+  --card: var(--color-background-primary, #fff);
+  --foreground: var(--color-text-primary, #18181b);
+  --muted: var(--color-background-secondary, #f0f0f2);
+  --muted-foreground: var(--color-text-secondary, #52525b);
+  --border: var(--color-border-primary, #d4d4d8);
+  --primary: #047857;
+  --primary-foreground: #fff;
+  --ring: #059669;
+  --warning: #92400e;
+  --destructive: #b91c1c;
+}
+:is(.dark, [data-theme="dark"]) {
+  color-scheme: dark;
+  --background: var(--color-background-primary, #18181b);
+  --card: var(--color-background-primary, #202024);
+  --foreground: var(--color-text-primary, #fafafa);
+  --muted: var(--color-background-secondary, #27272a);
+  --muted-foreground: var(--color-text-secondary, #a1a1aa);
+  --border: var(--color-border-primary, #3f3f46);
+  --primary: #6ee7b7;
+  --primary-foreground: #06261e;
+  --ring: #34d399;
+  --warning: #fcd34d;
+  --destructive: #fca5a5;
+}
+@layer base {
+  html, body, #root { height: 100%; overflow: hidden; }
+  body { @apply bg-background text-foreground font-ui text-sm; }
+  button:not(:disabled) { cursor: pointer; }
+}
+/* Minimal trackless scrollbars with no up/down/left/right arrow buttons */
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+  background: transparent;
+}
+*::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+*::-webkit-scrollbar-track,
+*::-webkit-scrollbar-track-piece,
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background-color: color-mix(in srgb, var(--muted-foreground) 32%, transparent);
+  border-radius: 9999px;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background-color: color-mix(in srgb, var(--muted-foreground) 55%, transparent);
+}
+@keyframes pdf-pulse {
+  0%, 100% { opacity: .65; }
+  50% { opacity: 1; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .pdf-pulse { animation: pdf-pulse 650ms ease-in-out 3; }
+}

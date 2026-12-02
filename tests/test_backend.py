@@ -1,0 +1,1089 @@
+"""Backend regressions and real stdio/worker integration tests."""
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import gzip
+import hashlib
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+from threading import Event
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import pymupdf as fitz
+from PIL import Image
+
+from server.annotations import Annotations
+from server.checkpoints import Checkpoints, validate_rel_path
+from server.compiler import Compiler, aux_hash, bibliography_key
+from server.differ import python_diff, tokenize
+from server.log_parser import parse_log
+from server.layout_guard import alert_delta, analyze_layout
+from server.mcp_server import RESOURCE, Studio, data_dir
+from server.projects import MANIFEST_NAME, ProjectRegistry, find_project_root, read_manifest
+from server.superpowers import draft_markers, parse_tex_macros
+from server.renderer import Renderer
+from server.render_worker import encode
+from server.synctex_engine import SyncIndex, locate_text
+from server.win_proc import Cancelled, run_tool
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class TemporaryCase(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name).resolve()
+
+
+def make_pdf(path, second="Second page", rotation=0):
+    with fitz.open() as document:
+        page = document.new_page(width=300, height=400)
+        page.insert_text((50, 50), "First page")
+        page.draw_rect(fitz.Rect(30, 70, 90, 130), color=None, fill=(1, 0, 0))
+        page.draw_rect(fitz.Rect(30, 270, 90, 330), color=None, fill=(0, 0, 1))
+        page.set_rotation(rotation)
+        page = document.new_page(width=300, height=400)
+        page.insert_text((50, 50), second)
+        document.save(path)
+
+
+def make_sync(path):
+    def sp(point):
+        return round(point * 65536 * 72.27 / 72)
+    rows = [
+        "SyncTeX Version:1", "Input:1:./main.tex", "Magnification:1000", "Unit:1",
+        f"X Offset:{sp(2)}", f"Y Offset:{sp(3)}", "Content:", "{1",
+        f"(1,3:{sp(48)},{sp(97)}:{sp(170)},{sp(10)},{sp(2)}",
+        f"x1,3:{sp(58)},{sp(97)}", ")", "}1",
+    ]
+    with gzip.open(path, "wt", encoding="utf-8") as stream:
+        stream.write("\n".join(rows))
+
+
+
+class LayoutAndSuperpowerTests(TemporaryCase):
+    def test_jfm_banner_no_false_positive(self):
+        with fitz.open() as pdf:
+            for index in range(9):
+                page = pdf.new_page()
+                if index == 3:
+                    page.insert_text((40, 80), "Focus on Fluids articles must not exceed this page length")
+            snapshot = SimpleNamespace(pdf=pdf.tobytes())
+        self.assertFalse(any(a["kind"] == "page_limit" for a in analyze_layout(snapshot)["layout_alerts"]))
+        alerts = analyze_layout(snapshot, page_limit=4)["layout_alerts"]
+        limits = [a for a in alerts if a["kind"] == "page_limit"]
+        self.assertEqual([(a["page"], a["severity"]) for a in limits], [(4, "warning")])
+        self.assertFalse(analyze_layout(snapshot, mode="diff", page_limit=4)["layout_alerts"])
+
+    def test_lineno_margin_ignored(self):
+        with fitz.open() as pdf:
+            page = pdf.new_page()
+            line = "A representative line of manuscript body text"
+            width = fitz.get_text_length(line)
+            for index in range(7):
+                y = 100 + index * 20
+                page.insert_text((28, y), str(index + 1))
+                page.insert_text((480 - width, y), line)
+            snapshot = SimpleNamespace(pdf=pdf.tobytes())
+            self.assertFalse(analyze_layout(snapshot)["layout_alerts"])
+            page.insert_text((515 - width, 260), line)
+            snapshot.pdf = pdf.tobytes()
+        warnings = analyze_layout(snapshot)["layout_alerts"]
+        self.assertEqual(len(warnings), 1)
+        warning = warnings[0]
+        self.assertEqual(warning["kind"], "margin_protrusion")
+        self.assertAlmostEqual(warning["excess_bp"], 35, delta=0.2)
+        x, y, width, height = warning["crop_box_bp"]
+        self.assertGreater(x + width, 515)
+        self.assertTrue(y < 260 < y + height < 280)
+
+    def test_layout_guard_delta_only(self):
+        studio = Studio(self.directory / "state")
+        self.addCleanup(studio.close)
+        path = self.directory / "main.tex"
+        path.write_text("", encoding="utf-8")
+        studio.select(path, "normal")
+        record = studio.documents[path]
+        record.snapshots["normal"] = "new-build"
+        old = dict(fingerprint="old", excess_bp=7, page=1, crop_box_bp=[0, 0, 10, 10],
+                   message="既有提示", severity="warning")
+        new = dict(old, fingerprint="new", message="新增提示")
+        fingerprint_values, _, _ = alert_delta([old], {})
+        _, alerts, count = alert_delta([dict(old, excess_bp=7.9), new], fingerprint_values)
+        self.assertEqual((alerts, count), ([new], 1))
+        guard = dict(agent_new_alerts=alerts, preexisting_count=count, inspect_targets=[])
+        result = dict(build_id="new-build", layout_guard=guard)
+        report = studio.take_layout_guard(path, result.copy())
+        self.assertEqual(report.count("[Layout Guard]"), 1)
+        self.assertIn("新增提示", report)
+        self.assertNotIn('既有提示"', report)
+        self.assertEqual(studio.take_layout_guard(path, result.copy()), "")
+        self.assertEqual(alert_delta([dict(old, excess_bp=8)], fingerprint_values)[1][0]["excess_bp"], 8)
+
+    def test_overfull_crop_uses_widest_rendered_line_and_masks_vector_labels(self):
+        path = self.directory / "main.tex"
+        source = "A long paragraph\n" + r"\begin{figure}" + "\n" + r"\end{figure}"
+        with fitz.open() as pdf:
+            page = pdf.new_page()
+            for index in range(8):
+                line = "Normal paragraph line"
+                page.insert_text((480 - fitz.get_text_length(line), 100 + index * 20), line)
+            page.insert_text((460, 290), "Overflowing formula")
+            page.insert_text((488, 390), "Vector axis label")
+            snapshot = SimpleNamespace(pdf=pdf.tobytes(), tex_path=path,
+                                       forward=lambda _, n: {"page": 1, "rects_bp": (
+                                           [[70, 80, 410, 232]] if n == 1 else [[430, 350, 155, 60]])})
+        diagnostics = {"overfull_boxes": [{"file": str(path), "line": 1, "excess_pt": 12.5}]}
+        report = analyze_layout(snapshot, diagnostics, tex_sources={str(path): source})
+        boxes = [a for a in report["layout_alerts"] if a["kind"] == "overfull_box"]
+        self.assertEqual(len(boxes), 1)
+        _, top, _, height = boxes[0]["crop_box_bp"]
+        self.assertTrue(245 < top < 290 < top + height < 320)
+        margins = [a for a in report["layout_alerts"] if a["kind"] == "margin_protrusion"]
+        self.assertEqual(len(margins), 1)
+        self.assertLess(margins[0]["crop_box_bp"][1], 290)
+
+    def test_agent_targets_starred_construct_edits_only(self):
+        path = self.directory / "main.tex"
+        old = "\n".join([r"% \includegraphics{hidden}", r"\begin{align*}", "x=1", r"\end{align*}", "prose"])
+        new = old.replace("hidden", "comment").replace("x=1", "x=2").replace("prose", "other prose")
+        with fitz.open() as pdf:
+            page = pdf.new_page()
+            snapshot = SimpleNamespace(pdf=pdf.tobytes(), tex_path=path,
+                                       page_sizes=[(page.rect.width, page.rect.height)],
+                                       forward=lambda _, n: {"page": 1, "rects_bp": [[75, n * 60, 120, 12]]})
+        options = {"old_tex": old, "new_tex": new}
+        self.assertEqual(analyze_layout(snapshot, origin="app", **options)["inspect_targets"], [])
+        targets = analyze_layout(snapshot, origin="agent", **options)["inspect_targets"]
+        self.assertEqual(len(targets), 1)
+        self.assertEqual(targets[0]["crop_box_bp"][1], 172)
+
+    def test_custom_red_macro_and_pdf_links(self):
+        source = r"""\documentclass[lineno]{jfm}
+\newcommand{\note}[1]{{\color{red}[#1]}}
+[0, 1] \note{value at $2.5\times 10^{-3}$}
+% \note{ignored}
+"""
+        file = str(self.directory / "main.tex")
+        with fitz.open() as pdf:
+            page = pdf.new_page()
+            for y, value, color in [(100, "JFM magenta", (1, 0, 1)), (150, "Linked citation", (1, 0, 0)),
+                                    (200, "Other draft", (1, 0, 0))]:
+                page.insert_text((40, y), value, color=color)
+            page.insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(35, 125, 170, 155), "uri": "https://example.test"})
+            snapshot = SimpleNamespace(pdf=pdf.tobytes(), inverse=lambda *a: {"file": file, "line_start": 5})
+        sources = {file: source}
+        markers = draft_markers(sources, parse_tex_macros(sources), snapshot)
+        self.assertEqual([(m["line"], m["text"]) for m in markers],
+                         [(3, r"value at $2.5\times 10^{-3}$"), (5, "Other draft")])
+
+    def test_symbol_macro_vs_literal(self):
+        path = self.directory / "main.tex"
+        path.write_text("\n".join([
+            r"\newcommand{\taud}{\tau_{\mathrm{d}}}", r"\begin{document}",
+            r"Use $\taud$ here.", r"Use $\tau_d$ and $\tau_{\text{d}}$ there.", r"\end{document}",
+        ]), encoding="utf-8")
+        studio = Studio(self.directory / "state")
+        self.addCleanup(studio.close)
+        _, packet = studio.prepare_superpower("checkup_symbol", str(path))
+        report, _ = studio.get_audit_packet(packet["packet_id"], "symbol")
+        self.assertIn("宏与字面量混用", report)
+        self.assertIn(r"\tau_d", report)
+        self.assertIn("main.tex:4", report)
+
+    def test_superpower_packet_pagination(self):
+        path = self.directory / "main.tex"
+        path.write_text("\n".join(r"\[x = " + "正" * 450 + r"\]" for _ in range(50)), encoding="utf-8")
+        studio = Studio(self.directory / "state")
+        self.addCleanup(studio.close)
+        _, result = studio.prepare_superpower("checkup_all", str(path))
+        self.assertLess(len(result["user_prompt"]), 280)
+        packet_id = result["packet_id"]
+        self.assertRegex(packet_id, r"^pkt_\d+_[0-9a-f]{6}$")
+        report, meta = studio.get_audit_packet(packet_id)
+        self.assertIn("请使用 section 分别读取", report)
+        self.assertIn("dimension", meta["sections"])
+        report, meta = studio.get_audit_packet(packet_id, "dimension")
+        self.assertLess(len(report.encode("utf-8")), 45_000)
+        self.assertEqual(meta["next_chunk"], 2)
+        path.write_text("changed", encoding="utf-8")
+        report, meta = studio.get_audit_packet(packet_id, "dimension", chunk=2)
+        self.assertTrue(meta["stale"])
+        self.assertTrue(report.startswith("⚠ 数据包已过时"))
+        self.assertLess(len(report.encode("utf-8")), 45_000)
+        for _ in range(studio.superpowers.max_packets):
+            studio.prepare_superpower("checkup_symbol", str(path))
+        with self.assertRaisesRegex(ValueError, "已过期"):
+            studio.get_audit_packet(packet_id)
+
+    def test_claim_context_and_report_only_citation_scopes(self):
+        path = self.directory / "main.tex"
+        path.write_text(r"""\documentclass[lineno]{jfm}
+\title{Fluid flow}
+\newcommand{\note}[1]{{\color{red}#1}}
+\begin{document}
+\begin{abstract}A study of boundary forces.\end{abstract}
+The force is \note{value} \cite{measured}.
+
+
+
+Other details are discussed by \cite{general}.
+\end{document}
+""", encoding="utf-8")
+        (self.directory / "sources.bib").write_text(
+            "@article{measured, author={Author}, title={Flow}, journal={JFM}, year={2025}}\n"
+            "@article{general, title={Details}}\n@article{unused, title={Unused}}", encoding="utf-8")
+        studio = Studio(self.directory / "state")
+        self.addCleanup(studio.close)
+        _, packet = studio.prepare_superpower("citation_claim", str(path), claim_text="Broken formula",
+                                             tex_snippet=r"Force scales as $\tau_d$.", page=4, line_start=6)
+        claim, _ = studio.get_audit_packet(packet["packet_id"])
+        for text in (r"$\tau_d$", "Fluid flow", "boundary forces", "measured", "第 4 页",
+                     "【支撑证据】", "【反例 / 适用边界与争议】", "Report-Only"):
+            self.assertIn(text, claim)
+        for scope in ("placeholders", "full"):
+            _, packet = studio.prepare_superpower("citation_audit", str(path), audit_scope=scope)
+            report, _ = studio.get_audit_packet(packet["packet_id"])
+            self.assertIn("页码、图号或公式编号", report)
+            self.assertIn(r"\cite{measured}", report)
+            self.assertEqual(r"\cite{general}" in report, scope == "full")
+        _, packet = studio.prepare_superpower("gatekeeper", str(path),
+                                             page_limit=4)
+        report, _ = studio.get_audit_packet(packet["packet_id"])
+        self.assertIn("上限：4", report)
+        self.assertIn("measured · 信息：缺少 doi", report)
+        self.assertNotIn("unused", report)
+
+    def test_gatekeeper_target_journal_persisted(self):
+        path = self.directory / "main.tex"
+        path.write_text(r"\documentclass{article}", encoding="utf-8")
+        data = self.directory / "data"
+        studio = Studio(data)
+        self.addCleanup(studio.close)
+        studio.select(path, "normal")
+        _, packet = studio.prepare_superpower("gatekeeper", str(path), target_journal="  JFM Rapids  ")
+        report, _ = studio.get_audit_packet(packet["packet_id"], "gatekeeper")
+        self.assertIn("目标期刊 / 栏目：JFM Rapids", report)
+        self.assertIn("Declaration of interests / Data availability", report)
+        self.assertEqual(studio.public_doc(path, "normal")["target_journal"], "JFM Rapids")
+        reloaded = Studio(data)
+        self.addCleanup(reloaded.close)
+        self.assertEqual(reloaded.public_doc(path, "normal")["target_journal"], "JFM Rapids")
+
+
+class CheckpointTests(TemporaryCase):
+    def setUp(self):
+        super().setUp()
+        self.checkpoints = Checkpoints(self.directory / "data", min_age_s=0)
+        self.main = self.directory / "main.tex"
+
+    def record(self, content, **options):
+        self.main.write_bytes(content)
+        return self.checkpoints.record(self.main, **options)
+
+    def test_baseline_crlf_round_trip_and_line_stats(self):
+        baseline = self.record(b"first\r\nsecond\r\n")
+        self.assertEqual(baseline["kind"], "baseline")
+        self.assertIsNone(baseline["prev_id"])
+        self.assertEqual(self.checkpoints.status(self.main)["checkpoints_seq"], 1)
+        changed = self.record(b"first\nchanged\n")
+        self.assertEqual(changed["stats"], {"added_lines": 1, "deleted_lines": 1})
+        lf = self.record(b"first\r\nchanged\r\n", origin="manual")
+        self.assertEqual(lf["stats"], {"added_lines": 0, "deleted_lines": 0})
+        self.main.write_bytes(b"")
+        self.assertIsNone(self.checkpoints.record(self.main))
+        self.checkpoints.restore(self.main, baseline["id"])
+        self.assertEqual(self.main.read_bytes(), b"first\r\nsecond\r\n")
+        self.assertEqual(self.checkpoints.list_entries(self.main)["entries"][0]["kind"], "restore_backup")
+
+    def test_poll_before_agent_compile_promotes_without_losing_pre_edit(self):
+        baseline = self.record(b"A")
+        before_agent = self.record(b"B")
+        polled = self.record(b"C")
+        agent = self.checkpoints.record(self.main, origin="agent", build_id="first-pass")
+        self.assertEqual(agent["id"], polled["id"])
+        self.assertEqual(agent["kind"], "agent")
+        self.assertEqual(agent["build_id"], "first-pass")
+        self.assertEqual(agent["prev_id"], before_agent["id"])
+        self.assertEqual(self.checkpoints.read_flattened_tex(self.main, before_agent["id"]), "B")
+        self.checkpoints.enrich_head_label(self.main, "  Reworked the introduction  ")
+        history = self.checkpoints.list_entries(self.main)
+        self.assertEqual([entry["id"] for entry in history["entries"]],
+                         [agent["id"], before_agent["id"], baseline["id"]])
+        self.assertEqual(history["entries"][0]["label"], "Agent：Reworked the introduction")
+
+    def test_only_subsequent_autos_coalesce(self):
+        self.record(b"A")
+        first = self.record(b"B")
+        second = self.record(b"C\n")
+        third = self.record(b"B\nD", origin="app")
+        self.assertNotEqual(third["id"], second["id"])
+        self.assertEqual(third["prev_id"], first["id"])
+        self.assertEqual(third["stats"], {"added_lines": 1, "deleted_lines": 0})
+        history = self.checkpoints.list_entries(self.main)
+        self.assertEqual(len(history["entries"]), 3)
+        self.assertNotIn(second["id"], [entry["id"] for entry in history["entries"]])
+
+    def test_restore_moves_head_without_creating_an_auto(self):
+        self.record(b"A")
+        target = self.record(b"B")
+        self.record(b"C", origin="agent")
+        result = self.checkpoints.restore(self.main, target["id"])
+        self.assertEqual(result["overwrite_files"], ["main.tex"])
+        status = self.checkpoints.status(self.main)
+        self.assertEqual(status["head_id"], target["id"])
+        self.assertEqual(self.checkpoints.record(self.main)["id"], target["id"])
+        self.assertEqual(self.checkpoints.status(self.main), status)
+        self.assertEqual(self.main.read_bytes(), b"B")
+
+    def test_restore_rejects_bad_paths_and_rolls_back_partial_replace(self):
+        for rel in ("", "../escape.tex", r"folder\..\escape.tex", r"C:foo", "file.tex:stream",
+                    "CON", "lpt9.tex", "folder/aux.sty", "/absolute.tex", r"\\host\share\x.tex"):
+            with self.subTest(rel=rel), self.assertRaises(ValueError):
+                validate_rel_path(rel, self.directory)
+
+        other = self.directory / "z.bib"
+        other.write_bytes(b"old bib")
+        baseline = self.record(b"old tex")
+        other.write_bytes(b"new bib")
+        self.record(b"new tex", origin="agent")
+        self.main.write_bytes(b"unsaved-on-disk edit")
+        unrelated = self.directory / "untracked.txt"
+        unrelated.write_bytes(b"unrelated")
+        status = self.checkpoints.status(self.main)
+        preview = self.checkpoints.preview_restore(self.main, baseline["id"])
+        self.assertTrue(preview["dirty_current"])
+        self.assertEqual(preview["overwrite_files"], ["main.tex", "z.bib"])
+
+        real_replace = os.replace
+
+        def replace(source, target):
+            if target == other:
+                raise PermissionError("file is locked")
+            return real_replace(source, target)
+
+        with patch("server.checkpoints.os.replace", side_effect=replace), patch("server.win_proc.time.sleep"):
+            with self.assertRaisesRegex(ValueError, "已完整恢复原状"):
+                self.checkpoints.restore(self.main, baseline["id"])
+
+        self.assertEqual(self.main.read_bytes(), b"unsaved-on-disk edit")
+        self.assertEqual(other.read_bytes(), b"new bib")
+        self.assertEqual(unrelated.read_bytes(), b"unrelated")
+        self.assertEqual(list(self.directory.glob(".latex-studio-restore-*.tmp")), [])
+        self.assertEqual(self.checkpoints.status(self.main), status)
+
+        blob = self.checkpoints.doc_dir(self.main) / "blobs" / baseline["files"]["z.bib"]
+        blob.write_bytes(b"corrupt")
+        with self.assertRaisesRegex(ValueError, "校验失败"):
+            self.checkpoints.restore(self.main, baseline["id"])
+        self.assertEqual(self.main.read_bytes(), b"unsaved-on-disk edit")
+
+    def test_multifile_checkpoint_diffs_through_model_and_app(self):
+        parts = self.directory / "parts"
+        parts.mkdir()
+        sub = parts / "sub.tex"
+        sub.write_bytes(b"Original phrase")
+        main = br"\documentclass{article}\begin{document}\input{parts/sub}% \include{ignored}" + b"\n\\end{document}"
+        baseline = self.record(main)
+        sub.write_bytes(b"Historical phrase")
+        agent = self.checkpoints.record(self.main, origin="agent")
+        sub.write_bytes(b"Live phrase")
+        studio = Studio(self.directory / "data")
+        self.addCleanup(studio.close)
+
+        def compile_diff(path, request, publish, *, prepare, **options):
+            self.assertEqual(path, self.main)
+            source = prepare(self.directory / "diff")
+            return publish({"status": "ok", "pass_count": 1, "diagnostics": {}},
+                           None, None, source, {}, None)
+
+        with patch.object(studio.compiler, "compile", side_effect=compile_diff), patch("server.differ.kpsewhich", return_value=None):
+            _, live = studio.diff("checkpoint:" + baseline["id"], str(self.main))
+            _, historical = studio.app_compile(str(self.main), doc_mode="diff",
+                                                old_target=f"checkpoint:{baseline['id']}..{agent['id']}")
+        live_tex = Path(live["diff_tex_path"]).read_text(encoding="utf-8")
+        historical_tex = Path(historical["diff_tex_path"]).read_text(encoding="utf-8")
+        self.assertIn(r"\DIFadd{Live}", live_tex)
+        self.assertIn(r"\DIFadd{Historical}", historical_tex)
+        self.assertIn(r"\DIFdel{Original}", historical_tex)
+        self.assertIn(r"% \include{ignored}", historical_tex)
+        self.assertNotEqual(live["diff_tex_path"], historical["diff_tex_path"])
+
+    def test_app_restore_waits_for_inflight_build_and_switches_to_normal(self):
+        baseline = self.record(b"original")
+        self.record(b"edited", origin="agent")
+        studio = Studio(self.directory / "data")
+        self.addCleanup(studio.close)
+        studio.select(self.main, "diff")
+        compilation_started = Event()
+        release = Event()
+        rebuilt = Event()
+        self.addCleanup(release.set)
+
+        def inflight(request):
+            compilation_started.set()
+            release.wait(5)
+            self.assertEqual(self.main.read_bytes(), b"edited")
+
+        def compile_normal(path, request, publish, **options):
+            self.assertFalse(options["diff"])
+            try:
+                self.assertEqual(path.read_bytes(), b"original")
+                return publish({"status": "ok", "pass_count": 1, "diagnostics": {}},
+                               None, None, path, {}, None)
+            finally:
+                rebuilt.set()
+
+        request = studio.compiler.submit(("inflight",), inflight)
+        self.assertTrue(compilation_started.wait(5))
+        with patch.object(studio.compiler, "compile", side_effect=compile_normal):
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                restored = executor.submit(studio.app_checkpoints, "restore", str(self.main), baseline["id"])
+                release.set()
+                request.final.result(timeout=5)
+                _, history = restored.result(timeout=5)
+            self.assertTrue(rebuilt.wait(5))
+            studio.compiler.wait_idle()
+        self.assertEqual(history["head_id"], baseline["id"])
+        self.assertEqual(studio.mode, "normal")
+        self.assertEqual(self.checkpoints.status(self.main)["checkpoint_count"], 2)
+
+    def test_concurrent_instances_and_retention_order(self):
+        baseline = self.record(b"base")
+        cases = [self.record(f"agent {i}".encode(), origin="agent") for i in range(26)]
+        pre_agent = self.record(b"before editing", origin="pre_agent")
+        auto = self.record(b"draft")
+        self.main.write_bytes(b"dirty disk")
+        self.checkpoints.restore(self.main, pre_agent["id"])
+        backup = self.checkpoints.list_entries(self.main)["entries"][0]
+        other = Checkpoints(self.directory / "data", min_age_s=0)
+
+        def milestone(i):
+            store = self.checkpoints if i % 2 else other
+            return store.record(self.main, origin="manual", label=f"milestone {i}")
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(milestone, range(30)))
+        self.assertEqual(len({entry["id"] for entry in results}), 30)
+        self.assertEqual(len(self.checkpoints.list_entries(self.main)["entries"]), 60)
+
+        milestone(30)
+        ids = {entry["id"] for entry in self.checkpoints.list_entries(self.main)["entries"]}
+        self.assertNotIn(auto["id"], ids)
+        self.assertIn(backup["id"], ids)
+        milestone(31)
+        ids = {entry["id"] for entry in self.checkpoints.list_entries(self.main)["entries"]}
+        self.assertNotIn(backup["id"], ids)
+        self.assertIn(cases[0]["id"], ids)
+        milestone(32)
+        ids = {entry["id"] for entry in self.checkpoints.list_entries(self.main)["entries"]}
+        self.assertNotIn(cases[0]["id"], ids)
+        self.assertTrue({baseline["id"], pre_agent["id"], *(entry["id"] for entry in cases[1:])} <= ids)
+        self.assertFalse((self.checkpoints.doc_dir(self.main) / "blobs" / auto["source_sha256"]).exists())
+
+
+class LogTests(TemporaryCase):
+    def test_wrapped_windows_paths_and_diagnostics(self):
+        path = r"C:\Users\Yi Zhuang\Documents\latex papers\conference submission\sections\long theory.tex"
+        wrapped = "(" + path
+        log = "\n".join([
+            wrapped[:79], wrapped[79:], "! Undefined control sequence.", r"l.42 \badmacro",
+            path + ":17: Missing dollar inserted.", r"Overfull \hbox (2.0pt too wide) in paragraph at lines 2--3",
+            r"Overfull \hbox (3.25pt too wide) in paragraph at lines 17--19",
+            "Package natbib Warning: Citation " + chr(96) + "avila2011' on page 1 undefined on input line 17.",
+            "LaTeX Warning: Reference " + chr(96) + "sec:missing' on page 1 undefined on input line 17.", ")",
+        ])
+        result = parse_log(log, cwd=self.directory)
+        self.assertEqual(result["errors"], [
+            {"file": path, "line": 42, "message": "Undefined control sequence."},
+            {"file": path, "line": 17, "message": "Missing dollar inserted."},
+        ])
+        self.assertEqual(result["overfull_boxes"], [{"file": path, "line": 17, "line_end": 19, "excess_pt": 3.25}])
+        self.assertEqual(result["undefined_citations"], ["avila2011"])
+        self.assertEqual(result["undefined_refs"], ["sec:missing"])
+
+    def test_recorder_file_stack_and_bibtex_log(self):
+        main = str(self.directory / "main.tex")
+        chapter = str(self.directory / "parts" / "included.tex")
+        result = parse_log(
+            "(./main.tex\n(included.tex\n! First\nl.9 broken\n)\n! Second\nl.11 broken\n)",
+            'Warning--I didn\'t find a database entry for "absent"',
+            f"PWD {self.directory}\nINPUT ./main.tex\nINPUT ./parts/included.tex",
+            self.directory,
+        )
+        self.assertEqual([entry["file"] for entry in result["errors"]], [chapter, main])
+        self.assertEqual(result["undefined_citations"], ["absent"])
+
+
+class CompilerTests(TemporaryCase):
+    def test_aux_lineno_stability(self):
+        stable = br"\newlabel{sec:theory}{{1}{2}}"
+        a = b"\n".join([stable, br"\@LN{1}{2}", br"\def\@LN{old}", b"lineno-FLM.sty"])
+        b = b"\n".join([stable, br"\@LN{5}{8}", br"\def\@LN{new}"])
+        self.assertEqual(aux_hash(a), aux_hash(b))
+        self.assertNotEqual(aux_hash(a), aux_hash(b.replace(stable, stable + b"x")))
+
+    def test_failed_compile_restores_exact_aux_files(self):
+        compiler = Compiler(self.directory)
+        self.addCleanup(compiler.close)
+        source = self.directory / "main.tex"
+        source.write_text("source", encoding="utf-8")
+        outputs = {}
+
+        def fake_tool(argv, **_):
+            output = Path(next(arg.split("=", 1)[1] for arg in argv if arg.startswith("-output-directory=")))
+            for suffix in ("aux", "out", "bbl"):
+                path = output / f"studio.{suffix}"
+                path.write_bytes(b"truncated")
+                outputs[suffix] = path
+            (output / "unexpected.aux").write_bytes(b"new")
+            (output / "studio.log").write_text("! Compilation failed\nl.3 error", encoding="utf-8")
+            return SimpleNamespace(returncode=1, stdout=b"", stderr=b"")
+
+        clean = {"aux": b"clean aux\n", "out": b"clean out\r\n", "bbl": b"clean bbl\n"}
+
+        def prepare(output):
+            for suffix, value in clean.items():
+                (output / f"studio.{suffix}").write_bytes(value)
+            return source
+
+        with (patch("server.compiler.shutil.which", return_value="pdflatex"),
+              patch("server.compiler.probe", return_value={}), patch("server.compiler.run_tool", side_effect=fake_tool)):
+            request = compiler.submit(1, lambda job: compiler.compile(
+                source, job, lambda info, *_: info, use_fmt=False, prepare=prepare))
+            result = request.final.result(timeout=5)
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["diagnostics"]["first_error"]["line"], 3)
+        self.assertEqual({suffix: path.read_bytes() for suffix, path in outputs.items()}, clean)
+        self.assertFalse(outputs["aux"].with_name("unexpected.aux").exists())
+
+    def test_bibliography_hash_includes_bib_and_bst_content(self):
+        aux = self.directory / "studio.aux"
+        aux.write_bytes(b"\\citation{entry}\n\\bibdata{refs}\n\\bibstyle{custom}")
+        bib, bst = self.directory / "refs.bib", self.directory / "custom.bst"
+        bib.write_bytes(b"refs")
+        bst.write_bytes(b"style")
+        first, files = bibliography_key(self.directory, self.directory)
+        self.assertEqual(files, [bib, bst])
+        bib.write_bytes(b"REFS")
+        second, _ = bibliography_key(self.directory, self.directory)
+        bst.write_bytes(b"STYLE")
+        third, _ = bibliography_key(self.directory, self.directory)
+        self.assertEqual(len({first, second, third}), 3)
+
+    def test_latest_wins(self):
+        compiler = Compiler(self.directory)
+        self.addCleanup(compiler.close)
+        started, release = Event(), Event()
+        self.addCleanup(release.set)
+
+        def running(request):
+            started.set()
+            if not release.wait(5):
+                raise RuntimeError("Test did not release first build")
+            if request.cancel.is_set():
+                raise Cancelled("Build superseded")
+
+        first = compiler.submit(1, running)
+        self.assertTrue(started.wait(5))
+        middle = compiler.submit(2, lambda request: "middle")
+        last = compiler.submit(3, lambda request: "latest")
+        release.set()
+        self.assertEqual(last.final.result(timeout=5), "latest")
+        for request in (first, middle):
+            with self.assertRaises(Cancelled):
+                request.final.result(timeout=5)
+
+    def test_progressive_bibliography_build_publishes_before_final_pass(self):
+        compiler = Compiler(self.directory)
+        self.addCleanup(compiler.close)
+        source = self.directory / "main.tex"
+        source.write_text("source", encoding="utf-8")
+        (self.directory / "refs.bib").write_text("bibliography", encoding="utf-8")
+        bibliography_started, release_bibliography = Event(), Event()
+        self.addCleanup(release_bibliography.set)
+        calls = []
+        success = SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+        def fake_tool(argv, **_):
+            if argv[0] == "bibtex":
+                calls.append("bibtex")
+                bibliography_started.set()
+                if not release_bibliography.wait(5):
+                    raise RuntimeError("Test did not release BibTeX")
+                Path(argv[1]).with_suffix(".bbl").write_bytes(b"clean bibliography")
+            else:
+                draft = "-draftmode" in argv
+                calls.append("draft" if draft else "latex")
+                output = Path(next(arg.split("=", 1)[1] for arg in argv if arg.startswith("-output-directory=")))
+                (output / "studio.aux").write_bytes(b"\\citation{entry}\n\\bibdata{refs}\n\\bibstyle{plain}")
+                if not draft:
+                    (output / "studio.pdf").write_bytes(b"fake PDF")
+            return success
+
+        def build(job):
+            return compiler.compile(source, job, lambda info, *_: info, use_fmt=False)
+
+        with (patch("server.compiler.shutil.which", side_effect=lambda name: name),
+              patch("server.compiler.probe", return_value={"draftmode": "-draftmode"}),
+              patch("server.compiler.run_tool", side_effect=fake_tool)):
+            request = compiler.submit(1, build)
+            self.assertEqual(request.first.result(timeout=5)["pass_count"], 1)
+            self.assertTrue(bibliography_started.wait(5))
+            self.assertFalse(request.final.done())
+            release_bibliography.set()
+            self.assertEqual(request.final.result(timeout=5)["pass_count"], 3)
+            self.assertEqual(compiler.submit(2, build).final.result(timeout=5)["pass_count"], 1)
+        self.assertEqual(calls, ["latex", "bibtex", "draft", "latex", "latex"])
+
+    def test_external_process_timeout_and_pipes(self):
+        result = run_tool([sys.executable, "-c", "import sys; print(sys.stdin.read() == ''); print('stderr', file=sys.stderr)"])
+        self.assertEqual(result.stdout.strip(), b"True")
+        self.assertEqual(result.stderr.strip(), b"stderr")
+        with self.assertRaises(subprocess.TimeoutExpired):
+            run_tool([sys.executable, "-c", "import time; time.sleep(15)"], timeout=0.2)
+
+
+class DiffTests(unittest.TestCase):
+    def test_balanced_prose_math_citations_and_figures(self):
+        begin = "\\documentclass{article}\n\\usepackage{natbib,graphicx}\n\\begin{document}\n"
+        figure = r"\begin{figure}\includegraphics[width=1cm]{figure}\caption{A {nested} caption}\end{figure}"
+        shared = r"The value $Re_c \approx 2040$ follows \citep{avila2011} and \citet{hof2023directed}."
+        old = begin + "Old prose.\n" + shared + "\n\\end{document}"
+        new = begin + "New passages.\n" + shared + "\n" + figure + "\n\\end{document}"
+        result, stats = python_diff(old, new, use_ulem=True)
+        self.assertIn(r"\DIFadd{New passages}", result)
+        self.assertIn(r"\DIFdel{Old prose}", result)
+        self.assertIn(shared, result)
+        self.assertIn(figure, result)
+        self.assertNotRegex(result, r"\\(?:sout|DIFdel|DIFadd)\{[^}]*\\cite")
+        self.assertEqual(result.count("{"), result.count("}"))
+        self.assertGreater(stats["insertions"], 0)
+        self.assertGreater(stats["deletions"], 0)
+        self.assertEqual(len(tokenize(figure)), 1)
+        self.assertIn(r"\DIFremoved", python_diff(new, old)[0])
+
+
+class PDFTests(TemporaryCase):
+    def setUp(self):
+        super().setUp()
+        self.source = self.directory / "main.tex"
+        self.source.write_text("\\documentclass{article}\n\\begin{document}\n"
+                               "This \\emph{laminar flow} threshold is~approximately two thousand \\citep{paper}.\n"
+                               "\\end{document}\n", encoding="utf-8")
+        self.sync = self.directory / "first.synctex.gz"
+        make_sync(self.sync)
+
+    def test_direct_edit_exact_span_crlf_and_sha_guard(self):
+        workspace = self.directory / "source"
+        workspace.mkdir()
+        path = workspace / self.source.name
+        decoded = (
+            "\\documentclass{article}\r\n\\begin{document}\r\n"
+            "Caf\u00e9 observers collected measurements under carefully controlled experimental conditions.  "
+            "Laminar flow persists.\r\n  Viscous forces dominate.  "
+            "Additional observations are available from the independent laboratory archives and supplementary files.\r\n"
+            "\\end{document}\r\n"
+        )
+        path.write_bytes(decoded.encode("utf-8"))
+        anchor = SyncIndex(path, self.sync).inverse(
+            1, 60, 95, [56, 89, 8, 15], "Laminar flow persists. Viscous forces dominate."
+        )
+        start, end = anchor["edit_span"]
+        self.assertTrue(anchor["editable"])
+        self.assertEqual(anchor["tex_snippet"], "Laminar flow persists.\r\n  Viscous forces dominate.")
+        self.assertEqual(decoded[start:end], anchor["tex_snippet"])
+        self.assertEqual(anchor["source_sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+
+        sub_anchor = SyncIndex(path, self.sync).inverse(1, 60, 95, [56, 89, 8, 15], "Viscous forces")
+        p_start, p_end = sub_anchor["phrase_span"]
+        self.assertEqual(sub_anchor["phrase_tex"], "Viscous forces")
+        self.assertEqual(decoded[p_start:p_end], "Viscous forces")
+        from server.synctex_engine import narrow_phrase_span
+        sample_sent = "In every case turbulence is confined to a structure about $20d$ long, the length of a puff."
+        m_start, m_end = narrow_phrase_span(sample_sent, "about 20d long")
+        self.assertEqual(sample_sent[m_start:m_end], "about $20d$ long")
+
+        studio = Studio(self.directory / "data")
+        self.addCleanup(studio.close)
+        studio.select(path, "normal")
+        args = {
+            "tex_path": str(path), "target_file": anchor["file"], "source_sha256": anchor["source_sha256"],
+            "edit_span": anchor["edit_span"], "original_snippet": anchor["tex_snippet"],
+            "replacement": "Flow persists.\n  Viscosity dominates.",
+        }
+        from server.mcp_server import dispatch
+        with patch.object(studio, "build") as build:
+            with self.assertRaisesRegex(ValueError, "未能在源码中唯一定位"):
+                studio.direct_edit(**{**args, "original_snippet": "Wrong text"})
+            studio.direct_edit(**{**args, "replacement": args["original_snippet"]})
+            build.assert_not_called()
+            rpc_res = dispatch(studio, "tools/call", {"name": "latex_studio_app_direct_edit", "arguments": args})
+            self.assertFalse(rpc_res.get("isError"), rpc_res)
+            build.assert_called_once_with(path, origin="app", note="直接改稿", wait=False)
+            with self.assertRaisesRegex(ValueError, "源码文件已在外部发生变动"):
+                studio.direct_edit(**args)
+            with self.assertRaisesRegex(ValueError, "只能直接修改主文档目录内"):
+                studio.direct_edit(**{**args, "target_file": str(self.source)})
+
+        expected = decoded[:start] + "Flow persists.\r\n  Viscosity dominates." + decoded[end:]
+        self.assertEqual(path.read_bytes(), expected.encode("utf-8"))
+        self.assertEqual(list(workspace.glob(".latex-studio-edit-*.tmp")), [])
+        versions = studio.checkpoints.list_entries(path)["entries"]
+        self.assertEqual(len(versions), 2)
+        self.assertEqual(versions[0]["label"], "直接修改源码")
+        self.assertEqual(versions[0]["kind"], "manual")
+
+    def test_structural_fingerprints_and_real_workers(self):
+        first, second = self.directory / "first.pdf", self.directory / "second.pdf"
+        make_pdf(first)
+        make_pdf(second, "Updated second page")
+        renderer = Renderer(self.directory)
+        self.addCleanup(renderer.close)
+        old = renderer.snapshot(first, self.sync, self.source)
+        new = renderer.snapshot(second, self.sync, self.source)
+        self.assertEqual(old.page_fps[0], new.page_fps[0])
+        self.assertNotEqual(old.page_fps[1], new.page_fps[1])
+        self.assertTrue(old.path.is_file())
+        first.unlink()
+        second.unlink()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            whole = pool.submit(renderer.render, old, 1, 1100)
+            clip = pool.submit(renderer.render, new, 1, 240, [30, 70, 60, 60])
+            whole, clip = whole.result(), clip.result()
+        self.assertEqual((whole["width_px"], whole["height_px"]), (1200, 1600))
+        self.assertEqual((clip["width_px"], clip["height_px"]), (240, 240))
+        for raster in (whole, clip):
+            self.assertLess(len(raster["data_uri"].encode()), 700_000)
+        image = Image.open(BytesIO(base64.b64decode(clip["data_uri"].split(",", 1)[1])))
+        red, green, blue = image.convert("RGB").getpixel((120, 120))
+        self.assertGreater(red, 230)
+        self.assertLess(max(green, blue), 25)
+        self.assertTrue(renderer.render(new, 1, 1200)["cache_hit"])
+        self.assertEqual(len({worker.process.pid for worker in renderer.workers if worker.process}), 2)
+
+    def test_synctex_coordinates_fuzzy_snippets_and_annotation_projection(self):
+        index = SyncIndex(self.source, self.sync)
+        forward = index.forward(search_text="laminar flow threshold is approximately two thousand", line=2)
+        self.assertEqual(forward["resolved_line_range"], [3, 3])
+        self.assertEqual(forward["page"], 1)
+        x, y, _, height = forward["rects_bp"][0]
+        self.assertAlmostEqual(x, 60, places=3)
+        self.assertAlmostEqual(y, 90, places=3)
+        self.assertAlmostEqual(height, 12, places=3)
+        inverse = index.inverse(1, 60, 95, [56, 89, 8, 15], "laminar flow threshold")
+        self.assertEqual((inverse["line_start"], inverse["line_end"]), (3, 3))
+        self.assertEqual(inverse["file_uri"].casefold(), self.source.as_uri().casefold())
+        self.assertIn(r"\emph", inverse["tex_snippet"])
+        bibliography = self.directory / "studio.bbl"
+        bibliography.write_text("Generated bibliography", encoding="utf-8")
+        index.by_page[1].append((1, str(bibliography), 1, [60, 93, 3, 4], "x"))
+        inverse = index.inverse(1, 61, 95, selected_text="laminar flow threshold")
+        self.assertEqual(Path(inverse["file"]), self.source)
+        annotations = Annotations(self.directory)
+        entries = annotations.apply("add", self.source, {"selected_text": "laminar flow threshold"})
+        restored = Annotations(self.directory).apply("list", self.source)
+        self.assertEqual(restored, entries)
+        self.assertEqual(annotations.project(restored, SimpleNamespace(forward=index.forward, build_id="new"))[0]["page"], 1)
+        self.assertIsNotNone(locate_text(["a long paragraph with a typo"], "a long paragraph with typo"))
+
+    def test_photo_like_webp_stays_under_wire_limit(self):
+        size = (1200, 1200)
+        noise = random.Random(4).randbytes(size[0] * size[1] * 3)
+        image = Image.frombytes("RGB", size, noise)
+        uri = b"data:image/webp;base64," + base64.b64encode(encode(image))
+        self.assertLess(len(uri), 700_000)
+        self.assertEqual(Image.open(BytesIO(base64.b64decode(uri.split(b",", 1)[1]))).format, "WEBP")
+
+    def test_rotated_page_coordinates_are_shared_by_sync_and_crop(self):
+        path = self.directory / "rotated.pdf"
+        make_pdf(path, rotation=90)
+        renderer = Renderer(self.directory)
+        self.addCleanup(renderer.close)
+        snapshot = renderer.snapshot(path, self.sync, self.source)
+        self.assertEqual(snapshot.page_sizes[0], [400, 300])
+        forward = snapshot.forward(line=3)
+        x, y, w, h = forward["rects_bp"][0]
+        self.assertAlmostEqual(x, 298, places=3)
+        self.assertAlmostEqual(y, 60, places=3)
+        self.assertEqual(snapshot.inverse(1, x + w / 2, y + h / 2)["line_start"], 3)
+        raster = renderer.render(snapshot, 1, 100, [280, 40, 40, 40])
+        image = Image.open(BytesIO(base64.b64decode(raster["data_uri"].split(",", 1)[1])))
+        self.assertEqual(image.convert("RGB").getpixel((50, 50)), (255, 0, 0))
+
+    def test_point_only_inverse_uses_pdf_words_to_disambiguate_sources(self):
+        pdf = self.directory / "words.pdf"
+        with fitz.open() as document:
+            page = document.new_page(width=300, height=400)
+            page.insert_text((50, 100), "laminar flow threshold")
+            document.save(pdf)
+        renderer = Renderer(self.directory)
+        self.addCleanup(renderer.close)
+        snapshot = renderer.snapshot(pdf, self.sync, self.source)
+        bibliography = self.directory / "studio.bbl"
+        bibliography.write_text("Generated bibliography", encoding="utf-8")
+        snapshot.index.by_page[1].append((1, str(bibliography), 1, [52, 93, 3, 4], "x"))
+        self.assertEqual(Path(snapshot.index.inverse(1, 53, 95)["file"]), bibliography)
+        result = snapshot.inverse(1, 53, 95)
+        self.assertEqual(Path(result["file"]), self.source)
+        self.assertEqual(result["selected_text"], "")
+
+
+class ProjectHubTests(TemporaryCase):
+    def setUp(self):
+        super().setUp()
+        self.data = self.directory / "data"
+        self.studio = self.new_session()
+
+    def new_session(self):
+        studio = Studio(self.data)
+        self.addCleanup(studio.close)
+        return studio
+
+    def make_project_with_two_mains(self):
+        project, first = self.studio.projects.create_project(self.directory, "Paper", target_journal="JFM")
+        alternate = project / "main_v2.tex"
+        shutil.copyfile(first, alternate)
+        self.studio.projects.write_manifest(project, alternate)
+        return project, first, alternate
+
+    def test_create_project_and_register(self):
+        with patch.object(self.studio, "build") as build:
+            _, result = self.studio.app_project("create_project", parent_dir=str(self.directory),
+                                                project_name="Paper", target_journal="JFM")
+        project = self.directory / "Paper"
+        main = project / "main.tex"
+        self.assertEqual(result["status"], "opened")
+        self.assertEqual(result["tex_path"], str(main))
+        build.assert_called_once_with(main, origin="app", wait=False)
+        self.assertTrue((project / "figures").is_dir())
+        for name in ("main.tex", "refs.bib", ".gitignore", MANIFEST_NAME):
+            self.assertTrue((project / name).is_file())
+        self.assertEqual(read_manifest(project)["target_journal"], "JFM")
+        self.assertEqual(self.studio.documents[main].target_journal, "JFM")
+        self.assertEqual(json.loads((self.data / "projects.json").read_text(encoding="utf-8")), [str(project)])
+        self.assertEqual(result["projects"], ProjectRegistry(self.data).list_projects())
+        self.assertEqual(result["projects"][0]["main_rel"], "main.tex")
+        with self.assertRaisesRegex(ValueError, "已存在"):
+            self.studio.projects.create_project(project, use_existing_dir=True)
+
+    @unittest.skipUnless(shutil.which("pdflatex") and shutil.which("bibtex"), "Requires pdflatex and BibTeX")
+    def test_starter_templates_compile_with_resolved_citations(self):
+        for template in ("article", "twocolumn", "report"):
+            with self.subTest(template=template):
+                _, main = self.studio.projects.create_project(
+                    self.directory, template, template=template, paper_title="Geometry & Flow")
+                result = self.studio.build(main, use_fmt=False, origin="app")
+                self.assertEqual(result["status"], "ok", result)
+                self.assertEqual(result["diagnostics"]["error_count"], 0, result)
+                self.assertFalse(result["diagnostics"]["undefined_citations"], result)
+                self.assertGreater(self.studio.public_doc(main, "normal")["page_count"], 0)
+
+    def test_same_project_auto_mounts_in_independent_sessions(self):
+        project, first, alternate = self.make_project_with_two_mains()
+        for session in (self.studio, self.new_session()):
+            with patch.object(session, "ensure") as ensure:
+                _, opened = session.open(workspace_dir=str(project))
+            self.assertTrue(opened["has_project_file"])
+            self.assertEqual(set(opened["available_tex_files"]), {str(first), str(alternate)})
+            self.assertEqual(opened["active_doc"]["tex_path"], str(alternate))
+            self.assertEqual(opened["active_doc"]["target_journal"], "JFM")
+            ensure.assert_called_once_with(alternate, True, None)
+            state = session.state(workspace_dir=str(project), isolated=True)
+            self.assertEqual(state["active_doc"]["tex_path"], str(alternate))
+
+    def test_unrelated_workspace_never_mounts_active_project(self):
+        project, _, alternate = self.make_project_with_two_mains()
+        unrelated = self.directory / "ESP32"
+        unrelated.mkdir()
+        self.studio.select(alternate, "normal")
+        self.studio.scan(project)
+        _, opened = self.studio.open(workspace_dir=str(unrelated), compile_if_needed=False)
+        for state in (opened, self.studio.state(workspace_dir=str(unrelated), isolated=True)):
+            self.assertEqual(state["workspace_dir"], str(unrelated))
+            self.assertIsNone(state["active_doc"])
+            self.assertIsNone(state["focus_target"])
+            self.assertIsNone(state["diagnostics"])
+            self.assertFalse(state["has_project_file"])
+            self.assertFalse(state["build_in_progress"])
+            self.assertEqual(state["available_tex_files"], [])
+            self.assertEqual(state["recent_tex_files"], [])
+            self.assertEqual(state["projects"][0]["project_dir"], str(project))
+        self.assertEqual(self.studio.active, alternate)
+
+    def test_app_switch_updates_main_for_next_session(self):
+        project, first, alternate = self.make_project_with_two_mains()
+        self.studio.select(alternate, "normal")
+        before = read_manifest(project)
+        with patch.object(self.studio, "build", return_value={"status": "ok", "tex_path": str(first), "page_count": 1, "pass_count": 1}):
+            self.studio.app_compile(str(first), doc_mode="normal")
+        after = read_manifest(project)
+        self.assertEqual(after["main_tex"], "main.tex")
+        for field in ("created_at", "project_name", "target_journal"):
+            self.assertEqual(after[field], before[field])
+        _, opened = self.new_session().open(workspace_dir=str(project), compile_if_needed=False)
+        self.assertEqual(opened["active_doc"]["tex_path"], str(first))
+
+    def test_open_requires_choice_and_journal_update_keeps_main(self):
+        project, first, alternate = self.make_project_with_two_mains()
+        (project / MANIFEST_NAME).unlink()
+        _, choice = self.studio.app_project("open_project", project_dir=str(project))
+        self.assertEqual(choice["status"], "choose_main")
+        self.assertEqual(set(choice["candidates"]), {str(first), str(alternate)})
+        self.assertFalse((project / MANIFEST_NAME).exists())
+        with patch.object(self.studio, "build") as build:
+            _, opened = self.studio.app_project("open_project", project_dir=str(project), main_tex=alternate.name)
+        build.assert_called_once_with(alternate, origin="app", wait=False)
+        self.assertEqual(opened["tex_path"], str(alternate))
+        with patch.object(self.studio.superpowers, "prepare", return_value={"title": "Journal"}):
+            self.studio.prepare_superpower("gatekeeper", str(first), target_journal="PRL")
+        self.assertEqual(read_manifest(project)["main_tex"], alternate.name)
+        self.assertEqual(read_manifest(project)["target_journal"], "PRL")
+
+    def test_manifest_rejects_escapes_and_finds_nested_root(self):
+        project, _, _ = self.make_project_with_two_mains()
+        nested = project / "one" / "two" / "draft.tex"
+        nested.parent.mkdir(parents=True)
+        nested.touch()
+        self.studio.projects.write_manifest(project, nested)
+        self.assertEqual(read_manifest(project)["main_tex"], "one/two/draft.tex")
+        self.assertEqual(find_project_root(nested), project)
+        manifest = read_manifest(project)
+        for value in ("../outside.tex", "C:outside.tex", "/outside.tex", "one\\draft.tex", "draft.pdf"):
+            with self.subTest(path=value):
+                with self.assertRaises(ValueError):
+                    self.studio.projects.write_manifest(project, Path(value))
+                (project / MANIFEST_NAME).write_text(json.dumps({**manifest, "main_tex": value}), encoding="utf-8")
+                self.assertIsNone(read_manifest(project))
+                self.assertEqual(self.studio.projects.list_projects(), [])
+
+
+class IntegrationTests(TemporaryCase):
+    def test_stdio_mcp_with_four_concurrent_calls_and_resource_reload(self):
+        main = self.directory / "main_v2.tex"
+        main.write_text(r"\documentclass{article}", encoding="utf-8")
+        html = self.directory / "app.html"
+        shutil.copyfile(ROOT / "dist" / "app.html", html)
+        environment = dict(os.environ, LATEX_STUDIO_APP_HTML=str(html), LATEX_STUDIO_DATA_DIR=str(self.directory / "data"))
+        stderr_path = self.directory / "stderr.txt"
+        with stderr_path.open("w+b") as error_log, subprocess.Popen(
+            [sys.executable, "-u", str(ROOT / "server" / "mcp_server.py")], cwd=self.directory, env=environment,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=error_log,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ) as process:
+            def wire(number, method, params=None):
+                return json.dumps({"jsonrpc": "2.0", "id": number, "method": method, "params": params or {}}).encode() + b"\n"
+
+            def send(*requests):
+                process.stdin.write(b"".join(requests))
+                process.stdin.flush()
+
+            with ThreadPoolExecutor(max_workers=1) as reader:
+                def receive(count):
+                    future = reader.submit(lambda: [json.loads(process.stdout.readline()) for _ in range(count)])
+                    try:
+                        replies = future.result(timeout=12)
+                    except BaseException:
+                        process.kill()
+                        raise
+                    self.assertTrue(all(reply["jsonrpc"] == "2.0" for reply in replies))
+                    return {reply["id"]: reply for reply in replies}
+
+                send(wire(1, "initialize", {"protocolVersion": "2025-03-26"}))
+                self.assertEqual(receive(1)[1]["result"]["serverInfo"]["name"], "latex-studio")
+                send(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n',
+                     wire(2, "resources/list"), wire(3, "resources/read", {"uri": RESOURCE["uri"]}),
+                     wire(4, "tools/list"))
+                replies = receive(3)
+                self.assertEqual(replies[2]["result"]["resources"], [RESOURCE])
+                resource = replies[3]["result"]["contents"][0]
+                self.assertEqual(resource["mimeType"], "text/html;profile=mcp-app")
+                self.assertEqual(resource["text"], (ROOT / "dist" / "app.html").read_text(encoding="utf-8-sig"))
+                self.assertIn('<div id="root"></div>', resource["text"])
+                self.assertLess(len(resource["text"].encode("utf-8")), 1_048_576)
+                self.assertNotRegex(resource["text"], r"https?://[A-Za-z0-9]")
+                definitions = {tool["name"]: tool for tool in replies[4]["result"]["tools"]}
+                self.assertEqual(len(definitions), 15)
+                self.assertEqual(definitions["latex_studio_app_project"]["_meta"]["ui"]["visibility"], ["app"])
+                self.assertEqual(definitions["latex_studio_app_direct_edit"]["_meta"]["ui"]["visibility"], ["app"])
+                self.assertEqual(definitions["latex_studio_app_checkpoints"]["_meta"]["ui"]["visibility"], ["app"])
+                self.assertEqual(definitions["latex_studio_app_prepare_superpower"]["_meta"]["ui"]["visibility"], ["app"])
+                self.assertIn("model", definitions["latex_get_audit_packet"]["_meta"]["ui"]["visibility"])
+                opener = definitions["open_latex_studio"]
+                self.assertFalse(opener["inputSchema"].get("required"))
+                self.assertEqual(opener["_meta"]["ui"], {"resourceUri": RESOURCE["uri"], "visibility": ["model", "app"]})
+                self.assertEqual([item["type"] for item in opener["_meta"]["com.google.antigravity/ui"]["entrypoints"]],
+                                 ["aux_pane", "global"])
+                self.assertEqual(definitions["latex_studio_app_render_page"]["_meta"]["ui"]["visibility"], ["app"])
+                calls = [
+                    ("open_latex_studio", {}),
+                    ("latex_studio_app_get_state", {}),
+                    ("latex_studio_app_render_page", {"build_id": "missing", "page": 1}),
+                    ("latex_compile", {"tex_path": 3}),
+                ]
+                send(*(wire(i, "tools/call", {"name": name, "arguments": args})
+                       for i, (name, args) in enumerate(calls, 5)))
+                replies = receive(4)
+                opened = replies[5]["result"]["structuredContent"]
+                self.assertEqual(opened["available_tex_files"], [str(main)])
+                self.assertIsNone(opened["active_doc"])
+                self.assertIn("text_layer", replies[6]["result"]["structuredContent"])
+                self.assertTrue(replies[7]["result"]["isError"])
+                self.assertTrue(replies[8]["result"]["isError"])
+                html.write_text("<!doctype html><title>Updated UI</title>", encoding="utf-8")
+                send(wire(9, "resources/read", {"uri": RESOURCE["uri"]}), wire(10, "ping"))
+                replies = receive(2)
+                self.assertIn("Updated UI", replies[9]["result"]["contents"][0]["text"])
+                self.assertEqual(replies[10]["result"], {})
+            process.stdin.close()
+            self.assertEqual(process.wait(timeout=8), 0)
+
+    def test_data_directory_falls_back_for_unexpanded_config(self):
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(self.directory), "LATEX_STUDIO_DATA_DIR": "$" + "{PLUGIN_DATA}"}):
+            self.assertEqual(data_dir(), self.directory / "latex-studio")
+
+    def test_fast_state_path_reports_source_changes(self):
+        studio = Studio(self.directory)
+        self.addCleanup(studio.close)
+        path = self.directory / "main.tex"
+        path.write_text("initial", encoding="utf-8")
+        studio.select(path, "normal")
+        stamp = path.stat()
+        studio.documents[path].dependencies["normal"] = {path: (stamp.st_mtime_ns, stamp.st_size)}
+        with patch("server.mcp_server.discover", side_effect=AssertionError("Unexpected scan")):
+            first = studio.state(since_seq=studio.seq)
+            path.write_text("edited source", encoding="utf-8")
+            second = studio.state(since_seq=studio.seq)
+        self.assertEqual(first, {"changed": False, "state_seq": studio.seq, "stale_source": False,
+                                 "build_in_progress": False, "checkpoints_seq": 0,
+                                 "checkpoint_head_id": None, "checkpoint_count": 0})
+        self.assertTrue(second["stale_source"])
+        external = Checkpoints(self.directory).record(path)
+        third = studio.state(since_seq=studio.seq, since_checkpoints_seq=first["checkpoints_seq"])
+        self.assertTrue(third["changed"])
+        self.assertEqual(third["checkpoints_seq"], 1)
+        self.assertEqual(third["checkpoint_head_id"], external["id"])
+        self.assertEqual(third["checkpoint_count"], 1)
+
+    def test_powershell_installer_parses(self):
+        shell = shutil.which("powershell") or shutil.which("pwsh")
+        self.assertIsNotNone(shell, "PowerShell is needed to validate the Windows installer")
+        result = run_tool([shell, "-NoProfile", "-NonInteractive", "-Command",
+                           "$tokens = $null; $errors = $null; "
+                           "[void][System.Management.Automation.Language.Parser]::ParseFile("
+                           "(Join-Path (Get-Location) 'install_plugin.ps1'), [ref]$tokens, [ref]$errors); "
+                           "if ($errors.Count) { $errors | Out-String | Write-Error; exit 1 }"], cwd=ROOT, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+
+
+if __name__ == "__main__":
+    unittest.main()

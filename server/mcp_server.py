@@ -1,0 +1,1203 @@
+"""LaTeX Studio MCP server over newline-delimited JSON-RPC."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
+from dataclasses import dataclass, field
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+from threading import Lock, RLock
+import time
+import traceback
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from server.annotations import Annotations
+from server.checkpoints import Checkpoints
+from server.compiler import Compiler, file_stamp, read
+from server.differ import read_revision, write_diff
+from server.layout_guard import alert_delta, analyze_layout
+from server.projects import ProjectRegistry, data_dir, find_project_root, read_manifest
+from server.renderer import Renderer
+from server.superpowers import TITLES, SuperpowerEngine, manuscript_sources
+from server.synctex_engine import decode_source, is_content_source
+from server.win_proc import Cancelled, retry_file_op
+
+
+ROOT = Path(__file__).resolve().parent.parent
+URI = "ui://latex-studio/app.html"
+RESOURCE = {"uri": URI, "name": "LaTeX Studio", "mimeType": "text/html;profile=mcp-app",
+            "_meta": {"ui": {"prefersBorder": False}}}
+OPEN_META = {
+    "ui": {"resourceUri": URI, "visibility": ["model", "app"]},
+    "com.google.antigravity/ui": {"entrypoints": [
+        {"type": "aux_pane", "title": "LaTeX Studio"},
+        {"type": "global", "title": "LaTeX Studio"},
+    ]},
+}
+TOOLS = {}
+
+
+def prop(kind, **constraints):
+    return {"type": kind, **constraints}
+
+
+STRING = prop("string")
+INDEX = prop("integer", minimum=1)
+INTEGER = prop("integer")
+NUMBER = prop("number")
+RECT = prop("array", minItems=4, maxItems=4, items=NUMBER)
+
+
+def choice(*values, **constraints):
+    return prop("string", enum=list(values), **constraints)
+
+
+def tool(name, title, description, properties, required=(), app=False, meta=None, read_only=False):
+    def register(fn):
+        definition = {
+            "name": name, "title": title, "description": description,
+            "inputSchema": {"type": "object", "properties": properties, "additionalProperties": False},
+            "_meta": meta if meta is not None else {"ui": {"visibility": ["app"] if app else ["model", "app"]}},
+        }
+        if required:
+            definition["inputSchema"]["required"] = list(required)
+        if read_only:
+            definition["annotations"] = {"readOnlyHint": True}
+        TOOLS[name] = definition, fn
+        return fn
+    return register
+
+
+def app_html():
+    value = os.environ.get("LATEX_STUDIO_APP_HTML", "")
+    return Path(value) if value and "$" + "{" not in value else ROOT / "dist" / "app.html"
+
+
+_SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "build", "dist", "target", "out", ".pytest_cache"}
+
+
+def discover(workspace):
+    candidates = []
+    try:
+        for path in workspace.rglob("*.tex"):
+            rel_parts = path.relative_to(workspace).parts
+            if any(part.startswith(".") or part in _SKIP_DIRS for part in rel_parts):
+                continue
+            try:
+                resolved = path.resolve()
+                if resolved.is_relative_to(workspace) and re.search(
+                        rb"(?m)^(?![ \t]*%)[^\r\n]*?\\documentclass\b", resolved.read_bytes()):
+                    candidates.append((resolved.stat().st_mtime_ns, str(resolved)))
+            except (OSError, RuntimeError):
+                continue
+    except OSError:
+        pass
+    candidates.sort(reverse=True)
+    return list(dict.fromkeys(name for _, name in candidates))
+
+
+def discover_projects(extra_dirs=()):
+    roots = []
+    for candidate in (*extra_dirs, Path("D:/Projects"), Path.home() / "Projects", Path.home() / "Documents"):
+        try:
+            if candidate and Path(candidate).is_dir():
+                resolved = Path(candidate).resolve()
+                if resolved not in roots:
+                    roots.append(resolved)
+        except OSError:
+            continue
+    candidates = []
+    seen = set()
+
+    def walk(folder, depth):
+        if depth > 3:
+            return
+        try:
+            entries = list(folder.iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            if entry.name.startswith(".") or entry.name in _SKIP_DIRS:
+                continue
+            if entry.is_file() and entry.suffix.lower() == ".tex":
+                try:
+                    full = str(entry.resolve())
+                    if full not in seen and re.search(rb"(?m)^(?![ \t]*%)[^\r\n]*?\\documentclass\b", entry.read_bytes()):
+                        seen.add(full)
+                        candidates.append((entry.stat().st_mtime_ns, full))
+                except OSError:
+                    continue
+            elif entry.is_dir() and depth < 3:
+                walk(entry, depth + 1)
+
+    for root in roots:
+        walk(root, 0)
+    candidates.sort(reverse=True)
+    return [name for _, name in candidates[:40]]
+
+
+def source_path(value, workspace=None, *, allow_missing=False):
+    path = Path(value).expanduser()
+    if workspace and not path.is_absolute():
+        path = workspace / path
+    path = path.resolve()
+    if path.suffix.lower() != ".tex" or (not path.is_file() and (not allow_missing or path.exists())):
+        raise ValueError(f"Expected an existing .tex file: {path}")
+    return path
+
+
+@dataclass
+class Document:
+    snapshots: dict = field(default_factory=dict)
+    info: dict = field(default_factory=dict)
+    dependencies: dict = field(default_factory=dict)
+    hashes: dict = field(default_factory=dict)
+    last_attempted: dict = field(default_factory=dict)
+    old_target: str | None = None
+    diff_engine: str = "python"
+    focus: dict | None = None
+    focus_anchor: tuple | None = None
+    page_limit: int | None = None
+    target_journal: str = ""
+    layout_alerts: list = field(default_factory=list)
+    layout_sources: dict = field(default_factory=dict)
+    previous_layout_fingerprints: dict = field(default_factory=dict)
+    guard_reported_build_id: str | None = None
+    bibliography_logs: tuple = ("", "")
+
+
+class Studio:
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self.renderer = Renderer(directory)
+        self.compiler = Compiler(directory)
+        self.annotations = Annotations(directory)
+        self.checkpoints = Checkpoints(directory)
+        self.projects = ProjectRegistry(directory)
+        self.superpowers = SuperpowerEngine()
+        self.build_submission = RLock()
+        self.lock = RLock()
+        self.seq = int(time.time() * 1000)
+        self.active = None
+        self.mode = "normal"
+        self.documents = {}
+        self.focus = None
+        self.focus_anchor = None
+        self.workspace = Path.cwd()
+        self.available = []
+        self._load_session()
+
+    def _session_file(self):
+        return self.directory / "session.json"
+
+    def _save_session(self):
+        try:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            data = {
+                "docs": {
+                    str(p): {
+                        "snapshots": dict(doc.snapshots),
+                        "old_target": doc.old_target,
+                        "diff_engine": doc.diff_engine,
+                        "page_limit": doc.page_limit,
+                        "target_journal": doc.target_journal,
+                    }
+                    for p, doc in self.documents.items()
+                },
+            }
+            tmp = self._session_file().with_suffix(".tmp")
+            retry_file_op(lambda: tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8"))
+            retry_file_op(lambda: tmp.replace(self._session_file()))
+        except OSError:
+            pass
+
+    def _load_session(self):
+        sf = self._session_file()
+        if not sf.is_file():
+            return
+        try:
+            data = json.loads(retry_file_op(lambda: sf.read_text(encoding="utf-8")))
+            for p_str, info in (data.get("docs") or {}).items():
+                p = Path(p_str)
+                if p.is_file():
+                    doc = Document(
+                        snapshots=dict(info.get("snapshots") or {}),
+                        old_target=info.get("old_target"),
+                        diff_engine=info.get("diff_engine") or "python",
+                        page_limit=info.get("page_limit"),
+                        target_journal=info.get("target_journal", ""),
+                    )
+                    self.documents[p] = doc
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def resolve_snapshot(self, build_id, tex_path=None):
+        try:
+            return self.renderer.get(build_id)
+        except ValueError:
+            pass
+        # Fallback 1: active or specified document's current snapshot on disk/memory
+        candidate_path = None
+        if tex_path:
+            try:
+                candidate_path = source_path(tex_path, self.workspace)
+            except ValueError:
+                candidate_path = None
+        with self.lock:
+            target_path = candidate_path or self.active
+            target_mode = self.mode if target_path == self.active else "normal"
+        if target_path:
+            snap = self.snapshot_for(target_path, target_mode)
+            if snap:
+                return snap
+            # Fallback 2: compile on demand if snapshot directory was cleaned
+            outcome = self.build(target_path, wait=False, activate=(self.active is None))
+            if outcome.get("build_id"):
+                return self.renderer.get(outcome["build_id"])
+        # Fallback 3: most recent snapshot directory on disk
+        snap_root = self.renderer.root
+        if snap_root.is_dir():
+            dirs = sorted(
+                (d for d in snap_root.iterdir() if d.is_dir() and re.fullmatch(r"[0-9a-f]{32}", d.name) and (d / "doc.pdf").is_file()),
+                key=lambda d: d.stat().st_mtime_ns,
+                reverse=True,
+            )
+            if dirs:
+                return self.renderer.get(dirs[0].name)
+        raise ValueError("Build snapshot is unavailable. Compile the document again.")
+
+    def close(self):
+        self.compiler.close()
+        self.renderer.close()
+
+    def select(self, path, mode):
+        with self.lock:
+            self.documents.setdefault(path, Document())
+            if self.active != path or self.mode != mode:
+                self.active, self.mode = path, mode
+                self.focus = None
+                self.focus_anchor = None
+                self.seq += 1
+
+    def snapshot_for(self, path, mode):
+        document = self.documents.get(path)
+        snapshot = document.snapshots.get(mode) if document else None
+        if snapshot:
+            try:
+                return self.renderer.get(snapshot)
+            except ValueError:
+                pass
+        return None
+
+    def stale(self, path, mode):
+        record = self.documents.get(path)
+        inputs = record.dependencies.get(mode, {}) if record else {}
+        return bool(path and (not inputs or any(file_stamp(source) != stamp for source, stamp in inputs.items())))
+
+    def source_sig(self, path, mode):
+        record = self.documents.get(path)
+        deps = sorted((record.dependencies.get(mode) or {}).keys(), key=str) if record else []
+        return (file_stamp(path), tuple((str(source), file_stamp(source)) for source in deps))
+
+    def current_path(self, value=None):
+        if value:
+            return source_path(value, self.workspace)
+        with self.lock:
+            if self.active is None:
+                raise ValueError("Open a .tex document first")
+            return self.active
+
+    def public_doc(self, path, mode):
+        record = self.documents[path]
+        snapshot = self.snapshot_for(path, mode)
+        return {
+            "tex_path": str(path), "doc_mode": mode,
+            "normal_build_id": record.snapshots.get("normal") if self.snapshot_for(path, "normal") else None,
+            "diff_build_id": record.snapshots.get("diff") if self.snapshot_for(path, "diff") else None,
+            "build_id": snapshot.build_id if snapshot else None,
+            "page_count": len(snapshot.page_fps) if snapshot else 0,
+            "page_limit": record.page_limit,
+            "target_journal": record.target_journal,
+            "page_sizes_bp": snapshot.page_sizes if snapshot else [], "page_fps": snapshot.page_fps if snapshot else [],
+            **{key: record.info.get(mode, {}).get(key, default) for key, default in (
+                ("timing_ms", 0), ("pass_count", 0), ("used_fmt", False), ("workshop_conflict_warning", None)
+            )},
+        }
+
+    def scan(self, workspace):
+        candidates = discover(workspace)
+        with self.lock:
+            if workspace != self.workspace or candidates != self.available:
+                self.workspace, self.available = workspace, candidates
+                self.seq += 1
+
+    def project_journal(self, path, manifest, *, overwrite=False):
+        if manifest is not None:
+            with self.lock:
+                record = self.documents.setdefault(path, Document())
+                if overwrite or not record.target_journal:
+                    record.target_journal = manifest.get("target_journal", "")
+
+    def state(self, since_seq=None, include_text_layer=False, workspace_dir=None, tex_path=None, doc_mode=None,
+              isolated=False, auto_compile=False, *, compact=False, override_path=False, since_checkpoints_seq=None):
+        scoped_files = None
+        bound_workspace = None
+        trigger_auto = None
+        mounted = None
+        if workspace_dir:
+            directory = Path(workspace_dir).expanduser().resolve()
+            bound_workspace = str(directory)
+            if since_seq is None or include_text_layer:
+                scoped_files = discover(directory)
+            if isolated and not tex_path and not override_path:
+                manifest = read_manifest(directory)
+                if manifest and (directory / manifest["main_tex"]).is_file():
+                    mounted = (directory / manifest["main_tex"]).resolve()
+                    self.project_journal(mounted, manifest)
+            if not isolated:
+                self.scan(directory)
+        elif not isolated and not self.available and since_seq is None:
+            self.scan(self.workspace)
+        with self.lock:
+            if override_path:
+                path = tex_path
+                mode = doc_mode or "normal"
+            elif tex_path:
+                path = source_path(tex_path, Path(bound_workspace) if bound_workspace else self.workspace)
+                self.documents.setdefault(path, Document())
+                mode = doc_mode if doc_mode in ("normal", "diff") else (self.mode if path == self.active else "normal")
+            elif isolated or bound_workspace:
+                path, mode = mounted, "normal"
+            else:
+                path, mode = self.active, self.mode
+            if path and not bound_workspace and isolated:
+                bound_workspace = str(find_project_root(path) or path.parent)
+            busy = self.compiler.busy(path) if isolated and path else (not isolated and self.compiler.busy())
+            stale = self.stale(path, mode)
+            record = self.documents.get(path) if path else None
+            if auto_compile and path and mode == "normal" and stale and not busy and record and record.snapshots.get("normal"):
+                sig = self.source_sig(path, "normal")
+                if sig != record.last_attempted.get("normal"):
+                    stamps = [sig[0], *(item[1] for item in sig[1])]
+                    latest_mtime = max((s[0] for s in stamps if s), default=0)
+                    if time.time_ns() - latest_mtime >= 350_000_000:
+                        record.last_attempted["normal"] = sig
+                        trigger_auto = path
+                        busy = True
+            state = {"changed": since_seq != self.seq or include_text_layer or bool(trigger_auto),
+                     "state_seq": self.seq, "stale_source": stale, "build_in_progress": busy}
+            if path:
+                checkpoint_status = self.checkpoints.status(path)
+                state.update(checkpoints_seq=checkpoint_status["checkpoints_seq"],
+                             checkpoint_head_id=checkpoint_status["head_id"],
+                             checkpoint_count=checkpoint_status["checkpoint_count"])
+                if since_checkpoints_seq is not None and since_checkpoints_seq != state["checkpoints_seq"]:
+                    state["changed"] = True
+            if not state["changed"]:
+                return state
+            snapshot = self.snapshot_for(path, mode) if path else None
+            document = self.public_doc(path, mode) if path else None
+            diag = record.info.get(mode, {}).get("diagnostics") if record else None
+            layout_alerts = record.layout_alerts if record and mode == "normal" else []
+            focus = (record.focus if record and record.focus else (self.focus if path and path == self.active else None))
+            if scoped_files is not None:
+                files = scoped_files
+            elif bound_workspace:
+                files = discover(Path(bound_workspace))
+            elif isolated:
+                files = []
+            else:
+                files = self.available
+            recent_files = [str(p) for p in self.documents if p.is_file()] if not isolated and not bound_workspace else []
+        if trigger_auto is not None:
+            self.build(trigger_auto, activate=False, background=True, origin="auto", expected_sig=sig)
+        projects = self.projects.list_projects()
+        state.update(has_project_file=bool(bound_workspace and read_manifest(Path(bound_workspace))),
+                     projects=projects[:10] if compact else projects)
+        if compact:
+            if document:
+                document = {key: value for key, value in document.items() if key not in ("page_fps", "page_sizes_bp")}
+            if diag:
+                diag = {"error_count": diag["error_count"], "warnings_count": diag["warnings_count"],
+                        "first_error": {**diag["first_error"], "message": diag["first_error"]["message"][:600]}
+                        if diag["first_error"] else None}
+            state.update(available_tex_files=[name[:700] for name in files[:25]],
+                         recent_tex_files=[name[:700] for name in recent_files[:15]],
+                         workspace_dir=bound_workspace,
+                         active_doc=document, diagnostics=diag, focus_target=focus)
+            if len(json.dumps(state, ensure_ascii=False).encode("utf-8")) >= 59_000:
+                state.update(available_tex_files=[], recent_tex_files=[], diagnostics=None, projects=[])
+                if document:
+                    document["tex_path"] = document["tex_path"][:8000]
+            return state
+        entries = self.annotations.apply("list", path) if path else []
+        state.update(available_tex_files=files, recent_tex_files=recent_files, workspace_dir=bound_workspace,
+                     active_doc=document, diagnostics=diag, layout_alerts=layout_alerts,
+                     outline=snapshot.outline if snapshot else [], annotations=self.annotations.project(entries, snapshot),
+                     focus_target=focus, text_layer=snapshot.text_layer() if snapshot and include_text_layer else None)
+        return state
+
+    def build(self, path, *, full_clean=False, wait=True, use_fmt=True, diff=None, activate=True,
+              background=False, origin="auto", note=None, new_text=None, expected_sig=None):
+        with self.build_submission:
+            if expected_sig is not None:
+                with self.lock:
+                    if expected_sig != self.source_sig(path, "normal") or not self.stale(path, "normal"):
+                        return None
+            request = self._submit_build(path, full_clean, use_fmt, diff, activate, origin, note, new_text)
+        if background:
+            return request
+        return (request.final if wait else request.first).result()
+
+    def _submit_build(self, path, full_clean, use_fmt, diff, activate, origin, note, new_text):
+        mode = "diff" if diff else "normal"
+        if activate:
+            self.select(path, mode)
+        old, engine = diff if diff else (None, None)
+        revision = hashlib.sha256(json.dumps([old, new_text]).encode()).hexdigest() if diff else ""
+        with self.lock:
+            before = self.snapshot_for(path, mode)
+            document = self.documents.setdefault(path, Document())
+            document.last_attempted[mode] = self.source_sig(path, mode)
+            dependencies = tuple(document.dependencies.get(mode, ()))
+        key = (path, mode, full_clean, use_fmt, revision, engine, file_stamp(path),
+               tuple((file, file_stamp(file)) for file in dependencies), origin, note)
+        stats = {"insertions": 0, "deletions": 0}
+
+        def compile_job(request):
+            started_ns = time.time_ns()
+            before_stamps = {file: file_stamp(file) for file in dependencies}
+            with self.lock:
+                record = self.documents[path]
+                baseline_alerts = record.layout_alerts
+                baseline_values = record.previous_layout_fingerprints
+                baseline_sources = record.layout_sources
+
+            def prepare(directory):
+                # SyncTeX input paths stay valid across different diff revisions.
+                variant = hashlib.sha256((revision + engine).encode() + read(path)).hexdigest()
+                directory = directory.parent / "sources" / directory.name / variant
+                directory.mkdir(parents=True, exist_ok=True)
+                source, changes = write_diff(directory, old, path, engine, request.cancel, new_text=new_text)
+                stats.update(changes)
+                return source
+
+            def publish(info, pdf, synctex, source, inputs, source_hash):
+                snapshot = self.renderer.snapshot(pdf, synctex, source, path.parent) if pdf else None
+                with self.lock:
+                    focus = self.focus if snapshot and self.active == path and self.mode == mode else None
+                    anchor = self.focus_anchor if focus else None
+                projected = None
+                if anchor and (anchor[0] or anchor[1]):
+                    try:
+                        projected = snapshot.forward(None, *anchor)
+                    except (OSError, ValueError):
+                        pass
+                if request.cancel.is_set():
+                    raise Cancelled("Build superseded")
+                prior_pages = before.page_fps if before else []
+                pages = snapshot.page_fps if snapshot else prior_pages
+                dirty = [i + 1 for i, fp in enumerate(pages) if i >= len(prior_pages) or fp != prior_pages[i]]
+                guard = None
+                if mode == "normal":
+                    def build_matches(files):
+                        return (files.get(path.name) == source_hash and
+                                all(file_stamp(file) == stamp for file, stamp in inputs.items()) and
+                                all(file_stamp(file) == stamp for file, stamp in before_stamps.items()) and
+                                all(stamp is None or stamp[0] <= started_ns for stamp in inputs.values()))
+
+                    stale_build = (any(file_stamp(file) != stamp for file, stamp in inputs.items()) or
+                                   any(file_stamp(file) != stamp for file, stamp in before_stamps.items()) or
+                                   any(stamp and stamp[0] > started_ns for stamp in inputs.values()))
+                    self.checkpoints.record(path, dep_files=inputs.keys(), origin=origin, label=note,
+                                            build_id=snapshot.build_id if snapshot and not stale_build else None,
+                                            build_matches=build_matches)
+                    aux_text = "\n".join(read(aux).decode(errors="replace") for aux in sorted(synctex.parent.rglob("*.aux")))
+                    bibliography_logs = aux_text, read(synctex.with_name("studio.blg")).decode(errors="replace")
+                    if snapshot and not stale_build:
+                        sources = {str(path.parent / rel): raw.decode("utf-8", errors="replace")
+                                   for rel, raw in manuscript_sources(path, inputs).items() if rel.lower().endswith(".tex")}
+                        with self.lock:
+                            page_limit = self.documents[path].page_limit
+                        # Rescan only pages changed relative to the prior published build.
+                        guard = analyze_layout(snapshot, info["diagnostics"], dirty_pages=dirty if before else None,
+                                               page_limit=page_limit, tex_sources=sources,
+                                               old_tex=baseline_sources, origin=origin)
+                        analyzed_pages = set(guard["scanned_pages"])
+                        retained = [a for a in baseline_alerts if a["kind"] == "margin_protrusion"
+                                    and a["page"] <= len(pages) and a["page"] not in analyzed_pages
+                                    and a["page"] not in dirty]
+                        guard["layout_alerts"] = retained + guard["layout_alerts"]
+                        values, new_alerts, preexisting = alert_delta(guard["layout_alerts"], baseline_values)
+                        # A truncated scan cannot establish that an older warning disappeared.
+                        if guard["truncated"]:
+                            values = {**baseline_values, **values}
+                        if origin == "agent":
+                            guard["agent_new_alerts"] = new_alerts
+                            guard["preexisting_count"] = preexisting
+                with self.lock:
+                    record = self.documents.setdefault(path, Document())
+                    record.info[mode] = info
+                    if mode == "normal":
+                        record.bibliography_logs = bibliography_logs
+                        if guard:
+                            record.layout_alerts = guard["layout_alerts"]
+                            record.layout_sources = sources
+                            record.previous_layout_fingerprints = values
+                        elif snapshot and snapshot.build_id != record.snapshots.get(mode):
+                            record.layout_alerts = []
+                    if snapshot:
+                        previous = record.snapshots.get(mode)
+                        record.snapshots[mode] = snapshot.build_id
+                        record.dependencies[mode] = inputs
+                        record.hashes[mode] = source_hash
+                    record.last_attempted[mode] = self.source_sig(path, mode)
+                    if snapshot:
+                        if self.active == path and self.mode == mode and self.focus and self.focus["build_id"] == previous:
+                            target_page = projected["page"] if projected and self.focus is focus else self.focus["page"]
+                            if target_page and target_page <= len(snapshot.page_fps):
+                                rects = projected["rects_bp"] if projected and self.focus is focus else []
+                                self.focus = {**self.focus, "page": target_page, "rects_bp": rects,
+                                              "build_id": snapshot.build_id, "seq": self.seq + 1}
+                            else:
+                                self.focus = None
+                                self.focus_anchor = None
+                    self.seq += 1
+                    current = snapshot or self.snapshot_for(path, mode)
+                    sequence = self.seq
+                    self._save_session()
+                result = {**info, "build_id": current.build_id if current else None, "state_seq": sequence,
+                          "tex_path": str(path), "pdf_snapshot_path": str(current.path) if current else None,
+                          "page_count": len(pages), "dirty_pages": dirty if snapshot else [],
+                          "added_pages_delta": len(pages) - len(prior_pages) if snapshot else 0}
+                if guard and origin == "agent":
+                    result["layout_guard"] = {key: guard[key] for key in
+                                              ("agent_new_alerts", "preexisting_count", "inspect_targets")}
+                if diff:
+                    result.update(diff_tex_path=str(source), diff_stats=dict(stats))
+                if snapshot:
+                    self.renderer.warm(snapshot)
+                return result
+
+            return self.compiler.compile(path, request, publish, full_clean=full_clean, use_fmt=use_fmt,
+                                         diff=bool(diff), prepare=prepare if diff else None)
+
+        return self.compiler.submit(key, compile_job)
+
+    def focus_at(self, path, page=None, line=None, search_text=None, note=None):
+        with self.lock:
+            mode = self.mode if self.active == path else "normal"
+            snapshot = self.snapshot_for(path, mode)
+        result = {"page": page, "rects_bp": [], "resolved_line_range": None, "matched_snippet": ""}
+        if snapshot and (line or search_text):
+            result = snapshot.forward(path if mode == "normal" else None, line, search_text)
+            result["page"] = result["page"] or page
+        if result["page"] and snapshot and result["page"] > len(snapshot.page_fps):
+            raise ValueError("Page is outside the snapshot")
+        with self.lock:
+            if snapshot and result["page"] and self.active == path and self.mode == mode:
+                latest = self.snapshot_for(path, mode)
+                if latest and latest.build_id != snapshot.build_id:
+                    snapshot = latest
+                    if line or search_text:
+                        fallback = result["page"]
+                        result = snapshot.forward(path if mode == "normal" else None, line, search_text)
+                        result["page"] = result["page"] or page or fallback
+                self.seq += 1
+                focus_obj = {"seq": self.seq, "build_id": snapshot.build_id, "page": result["page"],
+                             "rects_bp": result["rects_bp"], "note": (note or "")[:1200]}
+                self.focus = focus_obj
+                self.focus_anchor = (line, search_text)
+                record = self.documents.setdefault(path, Document())
+                record.focus = focus_obj
+                record.focus_anchor = (line, search_text)
+        if note:
+            self.checkpoints.enrich_head_label(path, note)
+        return {"status": "ok" if snapshot and result["page"] else "unresolved",
+                "build_id": snapshot.build_id if snapshot else None, **result}
+
+    def ensure(self, path, compile_needed, note=None):
+        with self.lock:
+            snapshot = self.snapshot_for(path, "normal")
+            record = self.documents[path]
+            stale = self.stale(path, "normal")
+            known_hash = record.hashes.get("normal")
+        changed = not snapshot or stale or hashlib.sha256(read(path)).hexdigest() != known_hash
+        if changed and compile_needed:
+            return self.build(path, wait=False, origin="agent", note=note)
+        return None
+
+    @tool("open_latex_studio", "Open LaTeX Studio", "Open the PDF sidecar and optionally focus source or a page.", {
+        "tex_path": STRING, "workspace_dir": STRING, "page": INDEX, "search_text": STRING,
+        "line": INDEX, "highlight_note": STRING, "compile_if_needed": prop("boolean", default=True),
+    }, meta=OPEN_META)
+    def open(self, tex_path=None, workspace_dir=None, page=None, search_text=None, line=None,
+             highlight_note=None, compile_if_needed=True):
+        base_ws = Path(workspace_dir).expanduser().resolve() if workspace_dir else self.workspace
+        manifest = read_manifest(base_ws) if workspace_dir else None
+        path = None
+        effective_ws = str(base_ws) if workspace_dir else None
+        if tex_path:
+            path = source_path(tex_path, base_ws)
+            root = base_ws if manifest and path.is_relative_to(base_ws) else find_project_root(path)
+            if root:
+                manifest = self.projects.write_manifest(root, path)
+                effective_ws = str(root)
+            else:
+                manifest = None
+                if not workspace_dir or not path.is_relative_to(base_ws):
+                    effective_ws = str(path.parent)
+        elif manifest and (base_ws / manifest["main_tex"]).is_file():
+            path = (base_ws / manifest["main_tex"]).resolve()
+        elif not workspace_dir:
+            self.scan(self.workspace)
+        if path:
+            self.project_journal(path, manifest)
+            self.select(path, "normal")
+            if path.is_file():
+                self.checkpoints.record(path, origin="auto")
+            self.ensure(path, compile_if_needed, highlight_note)
+        if path and (page or line or search_text):
+            self.focus_at(path, page, line, search_text, highlight_note)
+        state = self.state(compact=True, workspace_dir=effective_ws, tex_path=path, override_path=True, isolated=bool(effective_ws))
+        return ("Opened LaTeX Studio" if path else "LaTeX Studio is ready to select a document"), state
+
+    @tool("latex_compile", "Compile LaTeX", "Compile a document and publish its PDF and diagnostics.", {
+        "tex_path": STRING, "full_clean": prop("boolean", default=False),
+        "wait_all_passes": prop("boolean", default=True), "use_fmt": prop("boolean", default=True), "note": STRING,
+    }, ("tex_path",))
+    def compile(self, tex_path, full_clean=False, wait_all_passes=True, use_fmt=True, note=None):
+        path = self.current_path(tex_path)
+        result = self.build(path, full_clean=full_clean, wait=wait_all_passes, use_fmt=use_fmt,
+                            origin="agent", note=note)
+        result = result.copy()
+        guard = self.take_layout_guard(path, result)
+        return self.build_summary(result) + guard, result
+
+    def take_layout_guard(self, path, result):
+        if not result or not result.get("layout_guard"):
+            return ""
+        guard = result.pop("layout_guard")
+        build_id = result["build_id"]
+        targets = []
+        warnings = [a for a in guard["agent_new_alerts"] if a["severity"] == "warning"]
+        info = [a for a in guard["agent_new_alerts"] if a["severity"] == "info"]
+        for candidate in [*warnings, *guard["inspect_targets"], *info]:
+            target = {"page": candidate["page"], "crop_box_bp": candidate["crop_box_bp"],
+                      "reason": candidate.get("message", candidate.get("reason"))}
+            if not any(item["page"] == target["page"] and item["crop_box_bp"] == target["crop_box_bp"] for item in targets):
+                targets.append(target)
+            if len(targets) == 3:
+                break
+        if not (targets or guard["preexisting_count"]):
+            return ""
+        with self.lock:
+            record = self.documents[path]
+            if record.guard_reported_build_id == build_id or record.snapshots.get("normal") != build_id:
+                return ""
+            record.guard_reported_build_id = build_id
+        result["layout_guard"] = {**guard, "agent_new_alerts": guard["agent_new_alerts"][:3],
+                                  "inspect_targets": targets}
+        report = f"\n[Layout Guard] 既有提示 {guard['preexisting_count']} 项。"
+        if targets:
+            report += (" 建议进行一次视觉抽检。只修复本次编辑引入的明确缺陷，最多自校一次，请勿改动无关段落。"
+                       f" build_id={build_id} inspect_targets={json.dumps(targets, ensure_ascii=False)}")
+        return report
+
+    @staticmethod
+    def build_summary(result):
+        if result["status"] == "error":
+            first = result["diagnostics"]["first_error"]
+            return first["message"][:600] if first else "LaTeX compilation failed"
+        return f"Compiled {result['page_count']} page(s) in {result['pass_count']} pass(es)"
+
+    @tool("latex_jump_and_highlight", "Jump and highlight", "Focus PDF content using source text or a line number.", {
+        "tex_path": STRING, "search_text": STRING, "line": INDEX, "page": INDEX, "note": STRING,
+        "compile_if_stale": prop("boolean", default=True),
+    }, ("tex_path",))
+    def jump(self, tex_path, search_text=None, line=None, page=None, note=None, compile_if_stale=True):
+        path = self.current_path(tex_path)
+        self.select(path, "normal")
+        build = self.ensure(path, compile_if_stale, note)
+        result = self.focus_at(path, page, line, search_text, note)
+        build = build.copy() if build else None
+        guard = self.take_layout_guard(path, build)
+        if guard:
+            result["layout_guard"] = build["layout_guard"]
+        return ("Focused the PDF" if result["status"] == "ok" else "No matching PDF location") + guard, result
+
+    @tool("latex_get_audit_packet", "Read manuscript audit packet",
+          "Read the report-only evidence packet. Use a named section and chunk when prompted.", {
+              "packet_id": STRING, "section": prop("string", default="all"), "chunk": INDEX,
+          }, ("packet_id",), read_only=True)
+    def get_audit_packet(self, packet_id, section="all", chunk=1):
+        payload = self.superpowers.get(packet_id, section, chunk)
+        return payload.pop("text"), payload
+
+    @tool("latex_studio_app_prepare_superpower", "准备科研增强数据包", "生成只读核查所需的预检数据包。", {
+        "tex_path": STRING, "mode": choice(*TITLES), "claim_text": STRING, "tex_snippet": STRING,
+        "page": INDEX, "line_start": INDEX, "audit_scope": choice("placeholders", "full", default="placeholders"),
+        "page_limit": prop("integer", minimum=0), "target_journal": STRING,
+    }, ("mode",), app=True)
+    def prepare_superpower(self, mode, tex_path=None, claim_text="", tex_snippet="", page=None,
+                           line_start=None, audit_scope="placeholders", page_limit=None, target_journal=None):
+        path = self.current_path(tex_path)
+        with self.lock:
+            record = self.documents.setdefault(path, Document())
+            snapshot = self.snapshot_for(path, "normal")
+            dependencies = tuple(record.dependencies.get("normal", ()))
+            diagnostics = record.info.get("normal", {}).get("diagnostics")
+            aux, blg = record.bibliography_logs
+            stale = bool(snapshot and self.stale(path, "normal"))
+            saved_limit = record.page_limit
+            saved_journal = record.target_journal
+        chosen_limit = (page_limit or None) if page_limit is not None else saved_limit
+        chosen_journal = target_journal.strip()[:200] if target_journal is not None else saved_journal
+        payload = self.superpowers.prepare(path, mode, snapshot=snapshot, dependencies=dependencies,
+                                           diagnostics=diagnostics, aux=aux, blg=blg, page_limit=chosen_limit,
+                                           claim_text=claim_text, tex_snippet=tex_snippet, page=page,
+                                           line_start=line_start, audit_scope=audit_scope, stale_build=stale,
+                                           target_journal=chosen_journal)
+        if page_limit is not None or target_journal is not None:
+            with self.lock:
+                if page_limit is not None:
+                    record.page_limit = chosen_limit
+                if target_journal is not None:
+                    root = find_project_root(path)
+                    if root and (manifest := read_manifest(root)):
+                        self.projects.write_manifest(root, root / manifest["main_tex"], target_journal=chosen_journal)
+                    record.target_journal = chosen_journal
+                self.seq += 1
+                self._save_session()
+        return payload["title"], payload
+
+    @tool("latex_inspect_region", "Inspect PDF region", "Save a rendered page or crop to a PNG file.", {
+        "tex_path": STRING, "build_id": STRING, "page": INDEX, "crop_box_bp": RECT,
+        "width_px": prop("integer", minimum=1, maximum=6000, default=1400),
+    }, ("page",))
+    def inspect(self, page, tex_path=None, build_id=None, crop_box_bp=None, width_px=1400):
+        if build_id:
+            snapshot = self.renderer.get(build_id)
+        else:
+            path = self.current_path(tex_path)
+            with self.lock:
+                snapshot = self.snapshot_for(path, self.mode if self.active == path else "normal")
+            if not snapshot:
+                raise ValueError("Compile the document before inspecting it")
+        raster = self.renderer.render(snapshot, page, width_px, crop_box_bp, png=True)
+        target = self.directory / "inspect" / f"inspect_{snapshot.build_id}_p{page}.png"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".png", delete=False) as stream:
+            tmp = Path(stream.name)
+            stream.write(raster["png"])
+        try:
+            retry_file_op(lambda: tmp.replace(target))
+        finally:
+            retry_file_op(lambda: tmp.unlink(missing_ok=True))
+        return f"Saved PDF region to {target}", {
+            **{key: raster[key] for key in ("page", "width_px", "height_px", "build_id")}, "png_path": str(target)
+        }
+
+    @tool("latex_diff", "Diff LaTeX revisions", "Compile a visual comparison with an older file or Git revision.", {
+        "old_target": STRING, "new_tex_path": STRING, "engine": choice("auto", "python", "latexdiff", default="python"),
+        "open_in_viewer": prop("boolean", default=True),
+    }, ("old_target", "new_tex_path"))
+    def diff(self, old_target, new_tex_path, engine="python", open_in_viewer=True, *, full_clean=False,
+             origin="agent"):
+        path = self.current_path(new_tex_path)
+        new_text = None
+        if old_target.startswith("checkpoint:"):
+            old_id, separator, new_id = old_target.removeprefix("checkpoint:").partition("..")
+            old = self.checkpoints.read_flattened_tex(path, old_id)
+            new_text = self.checkpoints.read_flattened_tex(path, new_id if separator else None)
+        else:
+            old_file = self.workspace / old_target
+            target = str(old_file) if old_file.is_file() else old_target
+            old = read_revision(target, path.parent)
+        result = self.build(path, full_clean=full_clean, use_fmt=False, diff=(old, engine), activate=open_in_viewer,
+                            origin=origin, new_text=new_text)
+        with self.lock:
+            document = self.documents[path]
+            document.old_target, document.diff_engine = old_target, engine
+        keys = ("status", "build_id", "diff_tex_path", "pdf_snapshot_path", "page_count", "diff_stats", "diagnostics")
+        return self.build_summary(result), {key: result[key] for key in keys}
+
+    @tool("latex_studio_app_get_state", "Get viewer state", "Read document, diagnostics, annotations and focus state.", {
+        "since_seq": INTEGER, "since_checkpoints_seq": INTEGER, "include_text_layer": prop("boolean", default=False), "workspace_dir": STRING,
+        "tex_path": STRING, "doc_mode": choice("normal", "diff"), "isolated": prop("boolean", default=False),
+        "auto_compile": prop("boolean", default=False),
+    }, app=True)
+    def get_state(self, **args):
+        return "Viewer state", self.state(**args)
+
+    @tool("latex_studio_app_project", "Manage LaTeX projects", "Open, create or list LaTeX projects.", {
+        "action": choice("list", "pick_folder", "open_project", "create_project"),
+        "project_dir": STRING, "main_tex": STRING, "parent_dir": STRING, "project_name": STRING,
+        "template": choice("article", "twocolumn", "report", default="article"),
+        "paper_title": STRING, "target_journal": STRING, "use_existing_dir": prop("boolean", default=False),
+    }, ("action",), app=True)
+    def app_project(self, action, project_dir=None, main_tex=None, parent_dir=None, project_name="",
+                    template="article", paper_title="", target_journal=None, use_existing_dir=False):
+        if action == "list":
+            default_parent = Path("D:/Projects")
+            return "LaTeX projects", {"projects": self.projects.list_projects(),
+                                      "default_parent": str(default_parent if default_parent.is_dir() else Path.home())}
+        if action == "pick_folder":
+            return "Project folder", self.projects.pick_folder(project_dir or parent_dir)
+        if action == "create_project":
+            if not parent_dir:
+                raise ValueError("请选择项目的存放目录")
+            project, chosen = self.projects.create_project(
+                parent_dir, project_name, template=template, paper_title=paper_title,
+                target_journal=target_journal or "", use_existing_dir=use_existing_dir)
+            manifest = read_manifest(project)
+        elif action == "open_project":
+            if not project_dir:
+                raise ValueError("请选择项目文件夹")
+            project = Path(project_dir).expanduser().resolve()
+            if project.is_file() and project.suffix.lower() == ".tex":
+                main_tex, project = str(project), project.parent
+            if not project.is_dir():
+                raise ValueError("所选项目文件夹不存在")
+            manifest = read_manifest(project)
+            if main_tex:
+                chosen = source_path(main_tex, project)
+                if not chosen.is_relative_to(project):
+                    raise ValueError("主文档必须是项目内的 .tex 文件")
+                if Path(main_tex).is_absolute():
+                    raw_main = Path(main_tex)
+                else:
+                    raw_main = project / main_tex
+                manifest = self.projects.write_manifest(project, raw_main, target_journal=target_journal)
+            elif manifest and (project / manifest["main_tex"]).is_file():
+                chosen = (project / manifest["main_tex"]).resolve()
+                self.projects.register(project)
+            else:
+                candidates = discover(project)
+                if not candidates:
+                    raise ValueError("该目录下未找到包含 \\documentclass 的 .tex 主文件，可使用「新建项目」初始化")
+                if len(candidates) > 1:
+                    return "Choose main document", {"status": "choose_main", "workspace_dir": str(project),
+                                                    "candidates": candidates}
+                chosen = Path(candidates[0])
+                manifest = self.projects.write_manifest(project, chosen, target_journal=target_journal)
+        else:
+            raise ValueError(f"Unknown project action: {action}")
+        self.project_journal(chosen, manifest, overwrite=True)
+        self.build(chosen, origin="app", wait=False)
+        return "Opened project", {"status": "opened", "workspace_dir": str(project), "tex_path": str(chosen),
+                                  "projects": self.projects.list_projects()}
+
+    @tool("latex_studio_app_render_page", "Render PDF page", "Render a page or viewport tile as WebP.", {
+        "build_id": STRING, "page": INDEX, "width_px": prop("integer", minimum=1, maximum=6000, default=1200),
+        "clip_bp": RECT, "view_epoch": INTEGER, "tex_path": STRING,
+    }, ("build_id", "page"), app=True)
+    def render(self, build_id, page, width_px=1200, clip_bp=None, view_epoch=None, tex_path=None):
+        return "Rendered PDF page", self.renderer.render(self.resolve_snapshot(build_id, tex_path), page, width_px, clip_bp, view_epoch)
+
+    @tool("latex_studio_app_synctex_lookup", "Look up SyncTeX", "Map source to PDF or PDF coordinates back to source.", {
+        "build_id": STRING, "direction": choice("inverse", "forward"), "page": INDEX,
+        "x_bp": NUMBER, "y_bp": NUMBER, "rect_bp": RECT, "selected_text": STRING,
+        "crop_preview": prop("boolean", default=False), "tex_file": STRING, "tex_path": STRING,
+        "line": INDEX, "search_text": STRING,
+    }, ("build_id", "direction"), app=True)
+    def synctex(self, build_id, direction, page=None, x_bp=None, y_bp=None, rect_bp=None, selected_text="",
+                crop_preview=False, tex_file=None, tex_path=None, line=None, search_text=None):
+        snapshot = self.resolve_snapshot(build_id, tex_path or tex_file)
+        if direction == "forward":
+            match = snapshot.forward(tex_file, line, search_text)
+            return "Source lookup", {key: match[key] for key in ("page", "rects_bp", "resolved_line_range")}
+        if not page or page > len(snapshot.page_fps):
+            raise ValueError("A valid PDF page is required")
+        if rect_bp:
+            x, y, w, h = rect_bp
+            if x_bp is None:
+                x_bp = x + w / 2
+            if y_bp is None:
+                y_bp = y + h / 2
+        if x_bp is None or y_bp is None:
+            raise ValueError("PDF coordinates or a selection rectangle are required")
+        result = snapshot.inverse(page, x_bp, y_bp, rect_bp, selected_text)
+        result["build_id"] = snapshot.build_id
+        if crop_preview:
+            try:
+                clip = rect_bp or [x_bp - 50, y_bp - 30, 100, 60]
+                raster = self.renderer.render(snapshot, page, 500, clip)
+                result["crop_data_uri"] = raster["data_uri"]
+            except Exception:
+                pass
+        return "PDF source lookup", result
+
+    @tool("latex_studio_app_compile", "Select or compile a document", "Compile a document or switch between normal and diff builds.", {
+        "tex_path": STRING, "full_clean": prop("boolean", default=False),
+        "doc_mode": choice("normal", "diff"), "old_target": STRING, "workspace_dir": STRING,
+    }, app=True)
+    def app_compile(self, tex_path=None, full_clean=False, doc_mode=None, old_target=None, workspace_dir=None):
+        workspace = Path(workspace_dir).expanduser().resolve() if workspace_dir else None
+        path = source_path(tex_path, workspace) if tex_path and workspace else self.current_path(tex_path)
+        if tex_path and doc_mode != "diff" and not old_target:
+            root = workspace if workspace and path.is_relative_to(workspace) and read_manifest(workspace) else find_project_root(path)
+            if root and (manifest := read_manifest(root)):
+                if (root / manifest["main_tex"]).resolve() != path:
+                    manifest = self.projects.write_manifest(root, path)
+                self.project_journal(path, manifest)
+        with self.lock:
+            current_mode = self.mode if not tex_path and self.active == path else "normal"
+        if doc_mode and not full_clean and not old_target:
+            with self.lock:
+                if self.snapshot_for(path, doc_mode):
+                    self.select(path, doc_mode)
+                    return "Switched PDF", self.public_doc(path, doc_mode)
+        if old_target or (doc_mode or current_mode) == "diff":
+            with self.lock:
+                record = self.documents.get(path)
+                target = old_target or (record.old_target if record else None)
+                engine = record.diff_engine if record and not old_target else "python"
+            if not target:
+                raise ValueError("An old revision is required for a diff")
+            return self.diff(target, str(path), engine=engine, full_clean=full_clean, origin="app")
+        outcome = self.build(path, full_clean=full_clean, wait=False, origin="app")
+        return self.build_summary(outcome), outcome
+
+    @tool("latex_studio_app_direct_edit", "直接修改源码片段", "校验源码指纹后原地替换选定 LaTeX 片段并重编。", {
+        "tex_path": STRING, "target_file": STRING, "source_sha256": STRING,
+        "edit_span": prop("array", minItems=2, maxItems=2, items=prop("integer", minimum=0)),
+        "original_snippet": STRING, "replacement": STRING,
+    }, ("tex_path", "target_file", "source_sha256", "edit_span", "original_snippet", "replacement"), app=True)
+    def direct_edit(self, tex_path, target_file, source_sha256, edit_span, original_snippet, replacement):
+        main_path = self.current_path(tex_path)
+        with self.build_submission:
+            file_path = Path(target_file).resolve()
+            if (not file_path.is_relative_to(main_path.parent.resolve()) or not file_path.is_file()
+                    or file_path.suffix.lower() not in (".tex", ".ltx", ".bib") or not is_content_source(file_path)):
+                raise ValueError("只能直接修改主文档目录内的 LaTeX 源码文件")
+            raw = file_path.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != source_sha256:
+                raise ValueError("源码文件已在外部发生变动，请重新选中后再修改")
+            decoded, encoding = decode_source(raw)
+            if (len(edit_span) != 2 or any(type(offset) is not int for offset in edit_span)
+                    or not 0 <= edit_span[0] <= edit_span[1] <= len(decoded)
+                    or decoded[slice(*edit_span)] != original_snippet):
+                raise ValueError("未能在源码中唯一定位该片段，请重新选择")
+            start, end = edit_span
+            normalized = replacement.replace("\r\n", "\n").replace("\r", "\n")
+            if "\r\n" in decoded:
+                normalized = normalized.replace("\n", "\r\n")
+            if replacement == original_snippet or normalized == original_snippet:
+                with self.lock:
+                    self.documents.setdefault(main_path, Document())
+                    return "源码片段未变更", self.public_doc(main_path, "normal")
+            try:
+                updated = (decoded[:start] + normalized + decoded[end:]).encode(encoding)
+            except UnicodeEncodeError as exc:
+                raise ValueError("替换文本包含源码编码无法保存的字符") from exc
+            with self.lock:
+                record = self.documents.get(main_path)
+                dependencies = tuple(record.dependencies.get("normal", ())) if record else ()
+            checkpoint_files = (*dependencies, file_path)
+            self.checkpoints.record(main_path, checkpoint_files, origin="auto")
+            with tempfile.NamedTemporaryFile(dir=file_path.parent, prefix=f".latex-studio-edit-{os.getpid()}-",
+                                             suffix=".tmp", delete=False) as stream:
+                tmp = Path(stream.name)
+            try:
+                tmp.write_bytes(updated)
+                if file_path.read_bytes() != raw:
+                    raise ValueError("源码文件已在外部发生变动，请重新选中后再修改")
+                retry_file_op(lambda: os.replace(tmp, file_path))
+            finally:
+                tmp.unlink(missing_ok=True)
+            self.checkpoints.record(main_path, checkpoint_files, origin="manual", label="直接修改源码")
+            self.build(main_path, origin="app", note="直接改稿", wait=False)
+        return "已保存修改并更新 PDF", self.public_doc(main_path, "normal")
+
+    @tool("latex_studio_app_checkpoints", "Manage local versions", "List, create, preview or restore checkpoints.", {
+        "action": choice("list", "create", "preview_restore", "restore"), "tex_path": STRING,
+        "checkpoint_id": STRING, "label": STRING,
+    }, ("action",), app=True)
+    def app_checkpoints(self, action, tex_path=None, checkpoint_id=None, label=None):
+        path = (source_path(tex_path, self.workspace, allow_missing=action != "create")
+                if tex_path else self.current_path())
+        if action in ("preview_restore", "restore") and not checkpoint_id:
+            raise ValueError("A checkpoint ID is required")
+        if action == "preview_restore":
+            return "Restore preview", self.checkpoints.preview_restore(path, checkpoint_id)
+        if action == "create":
+            with self.lock:
+                document = self.documents.get(path)
+                dependencies = tuple(document.dependencies.get("normal", ())) if document else ()
+            if self.checkpoints.record(path, dependencies, origin="manual", label=label or "手动存档") is None:
+                raise ValueError("无法读取稳定的 LaTeX 源文件")
+            with self.lock:
+                self.seq += 1
+        elif action == "restore":
+            with self.build_submission:
+                self.compiler.wait_idle()
+                self.checkpoints.restore(path, checkpoint_id)
+                with self.lock:
+                    document = self.documents.setdefault(path, Document())
+                    document.last_attempted["normal"] = None
+                    self.seq += 1
+                self.build(path, origin="app", wait=False, background=True)
+                return "Local versions", self.checkpoints.list_entries(path)
+        return "Local versions", self.checkpoints.list_entries(path)
+
+    @tool("latex_studio_app_annotations", "Manage annotations", "List or change persistent source-linked annotations.", {
+        "action": choice("list", "add", "update", "delete"), "tex_path": STRING,
+        "annotation": prop("object"), "annotation_id": STRING,
+    }, ("action",), app=True)
+    def annotation(self, action, tex_path=None, annotation=None, annotation_id=None):
+        path = self.current_path(tex_path)
+        with self.lock:
+            entries = self.annotations.apply(action, path, annotation, annotation_id)
+            if action != "list":
+                self.seq += 1
+            snapshot = self.snapshot_for(path, self.mode if path == self.active else "normal")
+        return "Annotations", {"annotations": self.annotations.project(entries, snapshot)}
+
+
+def validate(value, schema, field="arguments"):
+    kind = schema["type"]
+    expected = {"string": str, "integer": int, "boolean": bool, "array": list, "object": dict}
+    valid = (type(value) in (int, float) and abs(value) <= 1e12 and math.isfinite(value)
+             if kind == "number" else type(value) is expected[kind])
+    if not valid:
+        raise ValueError(f"{field} must be {kind}")
+    if "enum" in schema and value not in schema["enum"]:
+        raise ValueError(f"{field} is outside its allowed values")
+    if ("minimum" in schema and value < schema["minimum"]) or ("maximum" in schema and value > schema["maximum"]):
+        raise ValueError(f"{field} is out of range")
+    if kind == "array":
+        if not schema["minItems"] <= len(value) <= schema["maxItems"]:
+            raise ValueError(f"{field} must have {schema['minItems']} items")
+        for index, entry in enumerate(value):
+            validate(entry, schema["items"], f"{field}[{index}]")
+        if schema is RECT and (value[2] <= 0 or value[3] <= 0):
+            raise ValueError(f"{field} must have positive width and height")
+    if kind == "object" and "properties" in schema:
+        properties = schema["properties"]
+        for name in schema.get("required", ()):
+            if name not in value:
+                raise ValueError(f"Missing required argument: {name}")
+        for name, entry in value.items():
+            if name not in properties:
+                raise ValueError(f"Unknown argument: {name}")
+            validate(entry, properties[name], name)
+
+
+class RPCError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def dispatch(studio, method, params):
+    if method == "initialize":
+        return {"protocolVersion": params.get("protocolVersion", "2025-03-26"),
+                "capabilities": {"tools": {"listChanged": False},
+                                 "resources": {"subscribe": False, "listChanged": False}},
+                "serverInfo": {"name": "latex-studio", "version": "1.0.0"}}
+    if method == "ping":
+        return {}
+    if method == "resources/list":
+        return {"resources": [RESOURCE]}
+    if method == "resources/read":
+        if params.get("uri") != URI:
+            raise RPCError(-32002, "Resource not found")
+        return {"contents": [{**{key: value for key, value in RESOURCE.items() if key != "name"},
+                              "text": app_html().read_text(encoding="utf-8-sig")}]}
+    if method == "tools/list":
+        return {"tools": [definition for definition, _ in TOOLS.values()]}
+    if method == "tools/call":
+        try:
+            name = params.get("name")
+            if not isinstance(name, str) or name not in TOOLS:
+                raise ValueError("Unknown tool")
+            definition, function = TOOLS[name]
+            args = params.get("arguments", {})
+            validate(args, definition["inputSchema"])
+            summary, payload = function(studio, **args)
+            return {"content": [{"type": "text", "text": summary}], "structuredContent": payload}
+        except Exception as exc:
+            return {"content": [{"type": "text", "text": str(exc) or type(exc).__name__}], "isError": True}
+    raise RPCError(-32601, "Method not found")
+
+
+def error_response(request_id, code, message):
+    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
+
+
+def handle(studio, request):
+    if not isinstance(request, dict):
+        return error_response(None, -32600, "Invalid request")
+    request_id = request.get("id")
+    method = request.get("method")
+    if type(request_id) not in (str, int, type(None)):
+        return error_response(None, -32600, "Invalid request ID")
+    if request.get("jsonrpc") != "2.0" or not isinstance(method, str):
+        return error_response(request_id, -32600, "Invalid request")
+    if "id" not in request or method == "notifications/initialized":
+        return None
+    try:
+        params = request.get("params", {})
+        if not isinstance(params, dict):
+            raise RPCError(-32602, "Expected named parameters")
+        result = dispatch(studio, method, params)
+    except RPCError as exc:
+        return error_response(request_id, exc.code, str(exc))
+    except Exception:
+        traceback.print_exc()
+        return error_response(request_id, -32603, "Internal error")
+    return {"jsonrpc": "2.0", "id": request_id, "result": result}
+
+
+def main():
+    output = sys.stdout.buffer
+    write_lock = Lock()
+
+    def write(response):
+        if response is not None:
+            response_text = json.dumps(response, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+            encoded = response_text.encode("utf-8", errors="backslashreplace")
+            with write_lock:
+                output.write(encoded + b"\n")
+                output.flush()
+
+    with redirect_stdout(sys.stderr):
+        studio = Studio(data_dir())
+
+        def invalid_number(value):
+            raise ValueError(f"Invalid JSON number: {value}")
+
+        def finite_float(value):
+            parsed = float(value)
+            return parsed if math.isfinite(parsed) else invalid_number(value)
+
+        def process(row):
+            try:
+                request = json.loads(row.decode("utf-8"), parse_constant=invalid_number, parse_float=finite_float)
+            except (ValueError, UnicodeError):
+                write(error_response(None, -32700, "Parse error"))
+                return
+            if isinstance(request, list) and request:
+                responses = [response for item in request if (response := handle(studio, item)) is not None]
+                write(responses or None)
+            else:
+                write(handle(studio, request))
+
+        try:
+            with ThreadPoolExecutor(max_workers=6) as executor:
+                for row in sys.stdin.buffer:
+                    if row.strip():
+                        executor.submit(process, row)
+        finally:
+            studio.close()
+
+
+if __name__ == "__main__":
+    main()
