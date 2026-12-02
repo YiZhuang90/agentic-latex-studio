@@ -180,13 +180,15 @@ class Compiler:
             self.condition.notify()
         self.thread.join()
 
-    def compile(self, tex_path, request, publish, *, full_clean=False, use_fmt=True, diff=False, prepare=None):
+    def compile(self, tex_path, request, publish, *, full_clean=False, use_fmt=True, diff=False,
+                prepare=None, build_variant=None):
         started = time.perf_counter()
         executable = shutil.which("pdflatex")
         if not executable:
             raise ValueError("pdflatex was not found on PATH")
         flags = probe(executable)
-        directory = self.root / ("diff" if diff else "normal") / hashlib.sha256(
+        variant = build_variant or ("diff" if diff else "normal")
+        directory = self.root / variant / hashlib.sha256(
             os.path.normcase(str(tex_path)).encode()).hexdigest()[:24]
         if full_clean and directory.exists():
             retry_file_op(lambda: shutil.rmtree(directory))

@@ -1,7 +1,31 @@
 export type Rect = [number, number, number, number];
+export type BBox = [number, number, number, number];
 export type Word = [number, number, number, number, string];
 export type Size = [number, number];
 export type OutlineEntry = [number, string, number];
+
+export interface RenderedRemark {
+  id: string;
+  file: string;
+  line: number;
+  text: string;
+  page: number;
+  rects_bp: BBox[];
+  union_box_bp: BBox;
+  has_non_ascii_fallback?: boolean;
+}
+export type InsertKind = "cite" | "ref" | "inline_math" | "display_math" | "figure" | "remark";
+export interface InsertAnchor {
+  file: string;
+  line: number;
+  anchor_preview: string;
+  inline_char_offset?: number;
+  block_after_line?: number;
+  available_cites?: CiteOption[];
+  available_labels?: LabelOption[];
+  math_macros?: Record<string, string>;
+  available_figures?: string[];
+}
 
 export interface DocumentState {
   tex_path: string;
@@ -18,6 +42,9 @@ export interface DocumentState {
   pass_count: number;
   used_fmt: boolean;
   workshop_conflict_warning: string | null;
+  show_remarks?: boolean;
+  remarks_count?: number;
+  rendered_remarks?: RenderedRemark[];
 }
 export interface SourceLocation {
   file: string | null;
@@ -251,6 +278,9 @@ export interface StudioState extends StateStamp {
   annotations?: Annotation[];
   focus_target: Focus | null;
   text_layer?: Word[][] | null;
+  show_remarks?: boolean;
+  remarks_count?: number;
+  rendered_remarks?: RenderedRemark[];
 }
 export interface LayoutAlert {
   kind: string;

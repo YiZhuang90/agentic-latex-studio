@@ -1,7 +1,7 @@
 // Stock shadcn/ui primitives cannot position a raster, fluid text ribbons, and
 // interactive overlays in the same two-dimensional PDF coordinate system.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
-import type { Rect, Selection, Size, Word } from "../lib/contracts";
+import type { BBox, Rect, RenderedRemark, Selection, Size, Word } from "../lib/contracts";
 import { rasterBucket, Scheduler, StaleView } from "../lib/scheduler";
 import {
   buildPageLines,
@@ -31,9 +31,70 @@ interface Props {
   pageDistance: number;
   matches: Rect[];
   annotations: Rect[];
+  remarks?: RenderedRemark[];
+  activeRemarkId?: string;
   pulse?: { rects: Rect[]; key: number };
   onSelect: (page: number, selection: Selection) => void;
+  onRemarkClick?: (remark: RenderedRemark) => void;
+  onContextMenu?: (info: { page: number; x_bp: number; y_bp: number; clientX: number; clientY: number }) => void;
   children?: ReactNode;
+}
+
+type RemarkShape =
+  | { kind: "rect"; x: number; y: number; w: number; h: number }
+  | { kind: "path"; d: string };
+
+function buildRemarkContours(rects: BBox[]): RemarkShape[] {
+  const valid = rects.filter(([x0, y0, x1, y1]) => x1 > x0 && y1 > y0);
+  if (!valid.length) return [];
+  const sorted = [...valid].sort((a, b) => a[1] - b[1] || a[0] - b[0]);
+  const lines: BBox[] = [];
+  for (const b of sorted) {
+    const prev = lines[lines.length - 1];
+    if (prev) {
+      const ovY = Math.min(prev[3], b[3]) - Math.max(prev[1], b[1]);
+      const minH = Math.min(prev[3] - prev[1], b[3] - b[1]);
+      if (minH > 0 && ovY >= minH * 0.45) {
+        prev[0] = Math.min(prev[0], b[0]);
+        prev[1] = Math.min(prev[1], b[1]);
+        prev[2] = Math.max(prev[2], b[2]);
+        prev[3] = Math.max(prev[3], b[3]);
+        continue;
+      }
+    }
+    lines.push([b[0], b[1], b[2], b[3]]);
+  }
+  const clusters: BBox[][] = [];
+  for (const line of lines) {
+    const last = clusters[clusters.length - 1];
+    if (last && line[1] - last[last.length - 1][3] <= 18) last.push(line);
+    else clusters.push([line]);
+  }
+  const padX = 2.5;
+  const padY = 1.5;
+  return clusters.map(cluster => {
+    if (cluster.length === 1) {
+      const [x0, y0, x1, y1] = cluster[0];
+      return { kind: "rect", x: x0 - padX, y: y0 - padY, w: x1 - x0 + padX * 2, h: y1 - y0 + padY * 2 };
+    }
+    const n = cluster.length;
+    const xs0 = cluster.map(b => b[0] - padX);
+    const xs1 = cluster.map(b => b[2] + padX);
+    const topY = cluster[0][1] - padY;
+    const botY = cluster[n - 1][3] + padY;
+    const seams: number[] = [];
+    for (let i = 0; i < n - 1; i++) seams.push((cluster[i][3] + cluster[i + 1][1]) / 2);
+    const pts: string[] = [`M ${xs0[0]} ${topY}`, `L ${xs1[0]} ${topY}`];
+    for (let i = 0; i < n - 1; i++) {
+      pts.push(`L ${xs1[i]} ${seams[i]}`, `L ${xs1[i + 1]} ${seams[i]}`);
+    }
+    pts.push(`L ${xs1[n - 1]} ${botY}`, `L ${xs0[n - 1]} ${botY}`);
+    for (let i = n - 1; i >= 1; i--) {
+      pts.push(`L ${xs0[i]} ${seams[i - 1]}`, `L ${xs0[i - 1]} ${seams[i - 1]}`);
+    }
+    pts.push("Z");
+    return { kind: "path", d: pts.join(" ") };
+  });
 }
 
 function position(rect: Rect, size: Size) {
@@ -98,10 +159,15 @@ export function PdfPageSurface({
   pageDistance,
   matches,
   annotations,
+  remarks,
+  activeRemarkId,
   pulse,
   onSelect,
+  onRemarkClick,
+  onContextMenu,
   children,
 }: Props) {
+  const [hoveredRemarkId, setHoveredRemarkId] = useState<string | null>(null);
   const surface = useRef<HTMLElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const tileCanvas = useRef<HTMLCanvasElement>(null);
@@ -363,6 +429,14 @@ export function PdfPageSurface({
     }
   }
 
+  function contextMenu(event: MouseEvent<HTMLElement>) {
+    if (!interactive || !onContextMenu) return;
+    if (!event.currentTarget.contains(event.target as Node) || (event.target as HTMLElement).closest("[data-pdf-control]")) return;
+    event.preventDefault();
+    const [x_bp, y_bp] = coordinates(event.clientX, event.clientY, event.currentTarget);
+    onContextMenu({ page, x_bp, y_bp, clientX: event.clientX, clientY: event.clientY });
+  }
+
   return (
     <article
       ref={surface}
@@ -377,6 +451,7 @@ export function PdfPageSurface({
       onPointerMove={move}
       onPointerUp={finish}
       onDoubleClick={doubleClick}
+      onContextMenu={contextMenu}
       onPointerLeave={() => { if (!textDrag.current && overText) setOverText(false); }}
       onLostPointerCapture={() => { drag.current = null; setBox(null); cancelTextDrag(); }}
     >
@@ -387,6 +462,69 @@ export function PdfPageSurface({
       </div>}
       {matches.map((rect, i) => <div key={i} className="pointer-events-none absolute bg-brand/22" style={position(rect, size)} />)}
       {annotations.map((rect, i) => <div key={i} className="pointer-events-none absolute border-b-2 border-brand/65" style={position(rect, size)} />)}
+      {!!remarks?.length && (
+        <svg
+          viewBox={`0 0 ${size[0]} ${size[1]}`}
+          className="pointer-events-none absolute inset-0 size-full overflow-visible"
+          aria-label="页面备注高亮"
+        >
+          {remarks.map(remark => {
+            const shapes = buildRemarkContours(remark.rects_bp?.length ? remark.rects_bp : [remark.union_box_bp]);
+            const active = hoveredRemarkId === remark.id || activeRemarkId === remark.id;
+            const fill = active ? "rgba(139, 92, 246, 0.22)" : "rgba(139, 92, 246, 0.14)";
+            return (
+              <g
+                key={remark.id}
+                data-pdf-control=""
+                role="button"
+                tabIndex={0}
+                aria-label={`编辑备注：${remark.text}`}
+                className="pointer-events-auto cursor-pointer outline-none"
+                onMouseEnter={() => setHoveredRemarkId(remark.id)}
+                onMouseLeave={() => setHoveredRemarkId(prev => (prev === remark.id ? null : prev))}
+                onPointerDown={e => e.stopPropagation()}
+                onClick={e => { e.stopPropagation(); onRemarkClick?.(remark); }}
+                onKeyDown={e => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onRemarkClick?.(remark);
+                  }
+                }}
+              >
+                <title>{remark.text}</title>
+                {shapes.map((shape, si) =>
+                  shape.kind === "rect" ? (
+                    <rect
+                      key={si}
+                      x={shape.x}
+                      y={shape.y}
+                      width={shape.w}
+                      height={shape.h}
+                      rx={3}
+                      ry={3}
+                      fill={fill}
+                      stroke="#8b5cf6"
+                      strokeWidth={1.25}
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  ) : (
+                    <path
+                      key={si}
+                      d={shape.d}
+                      fill={fill}
+                      stroke="#8b5cf6"
+                      strokeWidth={1.25}
+                      strokeLinejoin="round"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  )
+                )}
+              </g>
+            );
+          })}
+        </svg>
+      )}
       {pulse?.rects.map((rect, i) => <div key={`${pulse.key}:${i}`} className="pdf-pulse pointer-events-none absolute rounded-sm bg-brand/28 ring-2 ring-brand/70" style={position(rect, size)} />)}
       {liveRibbons.map((ribbon, i) => (
         <div

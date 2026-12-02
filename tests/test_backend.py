@@ -1923,6 +1923,249 @@ class PDFTests(TemporaryCase):
         self.assertNotIn("secret review note", extracted)
         self.assertIn("secret review note", min_tex.read_text(encoding="utf-8"))
 
+    def test_remarks_extract_instrument_crud_and_pdflatex_compile(self):
+        from server.mcp_server import dispatch
+        from server.remarks import (
+            delete_remark_in_tex, extract_human_remarks, instrument_tex_with_remarks,
+            update_remark_in_tex,
+        )
+
+        ws = self.directory / "rem_ws"
+        ws.mkdir()
+        tex = ws / "paper.tex"
+        original_src = (
+            "\\documentclass{article}\n"
+            "% Preamble comment must be ignored\n"
+            "\\begin{document}\n"
+            "%%%%%%%%%%%%%%%%%%%%%%%%%%%%\n"
+            "% ---- section divider ----\n"
+            "% \\section{Commented Out Heading}\n"
+            "% \\includegraphics{old_fig.png}\n"
+            "Intro paragraph about pipe flow. % Double check the Reynolds number threshold across multiple lines of text so it wraps cleanly in the compiled PDF output\n"
+            "% 请确认这里的中文备注不会导致 pdflatex 报错\n"
+            "\\begin{equation}\n"
+            "  E = mc^2 % Check energy equation normalization\n"
+            "\\end{equation}\n"
+            "\\begin{verbatim}\n"
+            "% Not a remark inside verbatim\n"
+            "\\end{verbatim}\n"
+            "\\end{document}\n"
+        )
+        tex.write_text(original_src, encoding="utf-8")
+
+        # 1. Extraction filters preamble, decorative rules, commented commands, and verbatim
+        remarks = extract_human_remarks(original_src, str(tex))
+        self.assertEqual(len(remarks), 3)
+        self.assertEqual(remarks[0]["line"], 8)
+        self.assertIn("Reynolds number threshold", remarks[0]["text"])
+        self.assertFalse(remarks[0]["defer_after_env"])
+        self.assertEqual(remarks[1]["line"], 9)
+        self.assertIn("中文备注", remarks[1]["text"])
+        self.assertEqual(remarks[2]["line"], 11)
+        self.assertTrue(remarks[2]["defer_after_env"])
+
+        # 2. Instrumentation preserves 1:1 line count and safely handles CJK + equation defer
+        inst, meta = instrument_tex_with_remarks(original_src, file_path=str(tex), is_unicode_engine=False)
+        self.assertEqual(len(inst.splitlines()), len(original_src.splitlines()))
+        self.assertIn(r"\usepackage{xcolor}", inst)
+        self.assertFalse(meta[0]["has_non_ascii_fallback"])
+        self.assertTrue(meta[1]["has_non_ascii_fallback"])
+        self.assertIn(r"\textbf{Note \#2}", inst)
+        self.assertNotIn("中文备注", inst)
+        # Equation remark deferred after \end{equation}
+        self.assertIn(r"\end{equation}", inst)
+        self.assertGreater(inst.index("Check energy equation"), inst.index(r"\end{equation}"))
+
+        # 3. Live pdflatex compile via latex_studio_app_action(action="toggle_remarks", show_remarks=True)
+        studio = Studio(self.directory / "rem_data")
+        self.addCleanup(studio.close)
+        studio.select(tex, "normal")
+        studio.build(tex, wait=True, origin="app")
+
+        res_on = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_action",
+            "arguments": {"action": "toggle_remarks", "tex_path": str(tex), "show_remarks": True},
+        })
+        self.assertFalse(res_on.get("isError"), res_on)
+        st_on = res_on["structuredContent"]
+        self.assertTrue(st_on["show_remarks"])
+        self.assertTrue(st_on["active_doc"]["show_remarks"])
+        self.assertEqual(st_on["remarks_count"], 3)
+        self.assertEqual(len(st_on["rendered_remarks"]), 3)
+        # Multi-line wrapped remark #1 has valid [x0, y0, x1, y1] rects
+        r1 = st_on["rendered_remarks"][0]
+        self.assertEqual(r1["line"], 8)
+        self.assertEqual(r1["page"], 1)
+        self.assertGreaterEqual(len(r1["rects_bp"]), 1)
+        self.assertEqual(len(r1["union_box_bp"]), 4)
+        self.assertLess(r1["union_box_bp"][0], r1["union_box_bp"][2])
+        self.assertLess(r1["union_box_bp"][1], r1["union_box_bp"][3])
+        # CJK remark #2 keeps full UTF-8 text in metadata and compiled cleanly
+        r2 = st_on["rendered_remarks"][1]
+        self.assertTrue(r2["has_non_ascii_fallback"])
+        self.assertIn("中文备注", r2["text"])
+        # Original .tex on disk is 100% untouched!
+        self.assertEqual(tex.read_text(encoding="utf-8"), original_src)
+
+        # Toggle OFF switches back cleanly
+        res_off = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_action",
+            "arguments": {"action": "toggle_remarks", "tex_path": str(tex), "show_remarks": False},
+        })
+        self.assertFalse(res_off.get("isError"), res_off)
+        self.assertFalse(res_off["structuredContent"]["show_remarks"])
+        self.assertEqual(res_off["structuredContent"]["rendered_remarks"], [])
+        self.assertEqual(res_off["structuredContent"]["remarks_count"], 3)
+
+        # 4. CRUD: update inline & standalone remarks, then delete both
+        update_remark_in_tex(tex, 8, "Updated inline remark")
+        self.assertIn("Intro paragraph about pipe flow. % Updated inline remark", tex.read_text(encoding="utf-8"))
+        update_remark_in_tex(tex, 9, "更新后的中文备注")
+        self.assertIn("% 更新后的中文备注", tex.read_text(encoding="utf-8"))
+        delete_remark_in_tex(tex, 9)
+        self.assertNotIn("更新后的中文备注", tex.read_text(encoding="utf-8"))
+        delete_remark_in_tex(tex, 8)
+        after_del = tex.read_text(encoding="utf-8")
+        self.assertIn("Intro paragraph about pipe flow.", after_del)
+        self.assertNotIn("Updated inline remark", after_del)
+
+    def test_right_click_resolve_anchor_and_insert_all_six_kinds(self):
+        from server.mcp_server import dispatch
+
+        ws = self.directory / "ctx_ws"
+        ws.mkdir()
+        (ws / ".git").mkdir()
+        (ws / ".git" / "ignored.png").write_bytes(b"NO")
+        (ws / "figures").mkdir()
+        (ws / "figures" / "plot_a.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        (ws / "draft-eps-converted-to.pdf").write_bytes(b"%PDF")
+        (ws / "refs.bib").write_text(
+            "@article{hof2008, author={Hof, B.}, title={Repeller}, year={2008}}\n",
+            encoding="utf-8",
+        )
+        tex = ws / "manuscript.tex"
+        tex.write_text(
+            "\\documentclass{article}\n"
+            "\\newcommand{\\Rey}{\\mathit{Re}}\n"
+            "\\begin{document}\n"
+            "Turbulent puffs decay stochastically in curved pipes.\n\n"
+            "Next paragraph starts here.\n"
+            "\\label{sec:intro}\n"
+            "\\end{document}\n",
+            encoding="utf-8",
+        )
+
+        studio = Studio(self.directory / "ctx_data")
+        self.addCleanup(studio.close)
+        studio.select(tex, "normal")
+        studio.build(tex, wait=True, origin="app")
+
+        # 1. resolve_insert_anchor returns source-free preview + figures + cites + macros
+        res_anchor = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_action",
+            "arguments": {
+                "action": "resolve_insert_anchor",
+                "tex_path": str(tex),
+                "page": 1, "x_bp": 150.0, "y_bp": 135.0,
+                "selected_text": "curved pipes",
+            },
+        })
+        self.assertFalse(res_anchor.get("isError"), res_anchor)
+        anc = res_anchor["structuredContent"]
+        self.assertEqual(Path(anc["file"]).resolve(), tex.resolve())
+        self.assertNotIn("manuscript.tex", anc["anchor_preview"])
+        self.assertIn("curved pipes", anc["anchor_preview"])
+        self.assertEqual(anc["available_figures"], ["figures/plot_a.png"])
+        self.assertEqual(anc["available_cites"][0]["key"], "hof2008")
+        self.assertIn(r"\Rey", anc["math_macros"])
+
+        # 2. Insert all 6 kinds (mocking rebuild to stay fast, then asserting exact TeX output)
+        with patch.object(studio, "build") as mocked_build:
+            # 2a. cite
+            r_cite = dispatch(studio, "tools/call", {
+                "name": "latex_studio_app_action",
+                "arguments": {
+                    "action": "insert_at_anchor", "tex_path": str(tex),
+                    "file": str(tex), "line": 4, "inline_char_offset": anc["inline_char_offset"],
+                    "insert_kind": "cite", "payload": {"command": "citep", "keys": ["hof2008"]},
+                },
+            })
+            self.assertFalse(r_cite.get("isError"), r_cite)
+            self.assertIn(r"\citep{hof2008}", tex.read_text(encoding="utf-8"))
+
+            # 2b. ref
+            r_ref = dispatch(studio, "tools/call", {
+                "name": "latex_studio_app_action",
+                "arguments": {
+                    "action": "insert_at_anchor", "tex_path": str(tex),
+                    "file": str(tex), "line": 4,
+                    "insert_kind": "ref", "payload": {"key": "sec:intro", "prefix": "Section~"},
+                },
+            })
+            self.assertFalse(r_ref.get("isError"), r_ref)
+            self.assertIn(r"Section~\ref{sec:intro}", tex.read_text(encoding="utf-8"))
+
+            # 2c. inline_math
+            r_im = dispatch(studio, "tools/call", {
+                "name": "latex_studio_app_action",
+                "arguments": {
+                    "action": "insert_at_anchor", "tex_path": str(tex),
+                    "file": str(tex), "line": 4,
+                    "insert_kind": "inline_math", "payload": {"latex": r"\delta = d/D"},
+                },
+            })
+            self.assertFalse(r_im.get("isError"), r_im)
+            self.assertIn(r"$\delta = d/D$", tex.read_text(encoding="utf-8"))
+
+            # 2d. display_math
+            r_dm = dispatch(studio, "tools/call", {
+                "name": "latex_studio_app_action",
+                "arguments": {
+                    "action": "insert_at_anchor", "tex_path": str(tex),
+                    "file": str(tex), "line": 4, "block_after_line": 4,
+                    "insert_kind": "display_math", "payload": {"latex": "Re_c = 2040", "label": "eq:rec"},
+                },
+            })
+            self.assertFalse(r_dm.get("isError"), r_dm)
+            txt_dm = tex.read_text(encoding="utf-8")
+            self.assertIn(r"\begin{equation}", txt_dm)
+            self.assertIn(r"\label{eq:rec}", txt_dm)
+
+            # 2e. figure (also auto-injects \usepackage{graphicx})
+            r_fig = dispatch(studio, "tools/call", {
+                "name": "latex_studio_app_action",
+                "arguments": {
+                    "action": "insert_at_anchor", "tex_path": str(tex),
+                    "file": str(tex), "line": 4, "block_after_line": 4,
+                    "insert_kind": "figure",
+                    "payload": {
+                        "path": "figures/plot_a.png", "width": r"0.8\textwidth",
+                        "caption": "Lifetime curve.", "label": "fig:plot_a",
+                    },
+                },
+            })
+            self.assertFalse(r_fig.get("isError"), r_fig)
+            txt_fig = tex.read_text(encoding="utf-8")
+            self.assertIn(r"\usepackage{graphicx}", txt_fig)
+            self.assertIn(r"\includegraphics[width=0.8\textwidth]{figures/plot_a.png}", txt_fig)
+            self.assertIn(r"\caption{Lifetime curve.}", txt_fig)
+            self.assertIn(r"\label{fig:plot_a}", txt_fig)
+
+            # 2f. remark (auto-enables show_remarks=True!)
+            r_rem = dispatch(studio, "tools/call", {
+                "name": "latex_studio_app_action",
+                "arguments": {
+                    "action": "insert_at_anchor", "tex_path": str(tex),
+                    "file": str(tex), "line": 4,
+                    "insert_kind": "remark", "payload": {"text": "Add citation for weak curvature"},
+                    "show_remarks": True,
+                },
+            })
+            self.assertFalse(r_rem.get("isError"), r_rem)
+            self.assertIn("% Add citation for weak curvature", tex.read_text(encoding="utf-8"))
+            self.assertTrue(studio.documents[tex].show_remarks)
+            self.assertEqual(mocked_build.call_count, 6)
+
     def test_fix_diagnostics_batch_descending_spans_preamble_and_agent_prompt(self):
         from server.mcp_server import dispatch
 
@@ -2708,7 +2951,7 @@ class IntegrationTests(TemporaryCase):
                 self.assertLess(len(resource["text"].encode("utf-8")), 1_048_576)
                 self.assertNotRegex(resource["text"], r"https?://[A-Za-z0-9]")
                 definitions = {tool["name"]: tool for tool in replies[4]["result"]["tools"]}
-                self.assertEqual(len(definitions), 20)
+                self.assertEqual(len(definitions), 21)
                 self.assertEqual(definitions["latex_studio_app_project"]["_meta"]["ui"]["visibility"], ["app"])
                 self.assertEqual(definitions["latex_studio_app_direct_edit"]["_meta"]["ui"]["visibility"], ["app"])
                 self.assertEqual(definitions["latex_studio_app_checkpoints"]["_meta"]["ui"]["visibility"], ["app"])
@@ -2716,6 +2959,7 @@ class IntegrationTests(TemporaryCase):
                 self.assertEqual(definitions["latex_studio_app_proofread"]["_meta"]["ui"]["visibility"], ["app"])
                 self.assertEqual(definitions["latex_studio_app_fix_diagnostics"]["_meta"]["ui"]["visibility"], ["app"])
                 self.assertEqual(definitions["latex_studio_app_export"]["_meta"]["ui"]["visibility"], ["app"])
+                self.assertEqual(definitions["latex_studio_app_action"]["_meta"]["ui"]["visibility"], ["app"])
                 self.assertIn("model", definitions["latex_get_audit_packet"]["_meta"]["ui"]["visibility"])
                 self.assertIn("model", definitions["latex_get_proofread_chunks"]["_meta"]["ui"]["visibility"])
                 self.assertIn("model", definitions["latex_publish_proofread"]["_meta"]["ui"]["visibility"])

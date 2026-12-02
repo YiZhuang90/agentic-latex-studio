@@ -18,7 +18,7 @@ import { Separator } from "./components/ui/separator";
 import { Tabs, TabsList, TabsTrigger } from "./components/ui/tabs";
 import { Textarea } from "./components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./components/ui/tooltip";
-import type { AgentFixItem, AgyProjectItem, Anchor, Annotation, CheckpointEntry, CheckpointListResponse, ExportMode, ExportResponse, FixDiagnosticsResponse, Focus, LocalReplacementItem, ProjectListResponse, Projection, ProofreadCategory, ProofreadResponse, Rect, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, WarningItem, Word } from "./lib/contracts";
+import type { AgentFixItem, AgyProjectItem, Anchor, Annotation, CheckpointEntry, CheckpointListResponse, ExportMode, ExportResponse, FixDiagnosticsResponse, Focus, InsertAnchor, InsertKind, LocalReplacementItem, ProjectListResponse, Projection, ProofreadCategory, ProofreadResponse, Rect, RenderedRemark, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, WarningItem, Word } from "./lib/contracts";
 import { CitationEditor, VisualMathEditor } from "./lib/mathEdit";
 import { CrossRefEditor, MixedProseEditor } from "./lib/proseEdit";
 import { Scheduler } from "./lib/scheduler";
@@ -40,7 +40,19 @@ const tool = {
   proofread: "latex_studio_app_proofread",
   fixDiagnostics: "latex_studio_app_fix_diagnostics",
   export: "latex_studio_app_export",
+  action: "latex_studio_app_action",
 };
+function autoFigLabel(path: string): string {
+  const stem = filename(path).replace(/\.[^.]+$/, "").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+  return `fig:${stem || "figure"}`;
+}
+function extractStudioState(res: unknown): StudioState | undefined {
+  if (!res || typeof res !== "object") return undefined;
+  const obj = res as Record<string, unknown>;
+  if ("active_doc" in obj || "state_seq" in obj) return obj as unknown as StudioState;
+  if (obj.state && typeof obj.state === "object") return obj.state as StudioState;
+  return undefined;
+}
 const exportModes: readonly [ExportMode, string, string][] = [
   ["pdf", "成品 PDF", "导出当前编译 PDF，可选剥离红字与行号"],
   ["diff_pdf", "Diff 对比 PDF", "导出红删蓝增审稿对比版"],
@@ -278,6 +290,38 @@ function Studio() {
   const [exportResult, setExportResult] = useState<ExportResponse>();
   const [exportError, setExportError] = useState("");
   const [dockOpen, setDockOpen] = useState(false);
+  const [activeRemark, setActiveRemark] = useState<RenderedRemark>();
+  const [remarkDraft, setRemarkDraft] = useState("");
+  const [ctxMenu, setCtxMenu] = useState<{
+    page: number;
+    x_bp: number;
+    y_bp: number;
+    clientX: number;
+    clientY: number;
+    selectedText: string;
+    selectedAnchor?: {
+      page: number;
+      selection: Selection;
+      document: string;
+    };
+    status: "resolving" | "ready" | "error";
+    anchor?: InsertAnchor;
+  }>();
+  const ctxMenuSeq = useRef(0);
+  const [insertPopup, setInsertPopup] = useState<{
+    kind: InsertKind;
+    page: number;
+    x_bp: number;
+    y_bp: number;
+    anchor: InsertAnchor;
+  }>();
+  const [insertEqLabel, setInsertEqLabel] = useState("");
+  const [insertFigPath, setInsertFigPath] = useState("");
+  const [insertFigWidth, setInsertFigWidth] = useState("0.8\\textwidth");
+  const [insertFigCaption, setInsertFigCaption] = useState("");
+  const [insertFigLabel, setInsertFigLabel] = useState("");
+  const [insertRemarkText, setInsertRemarkText] = useState("");
+  const [importingFig, setImportingFig] = useState(false);
   const [pathInput, setPathInput] = useState("");
   const [projectPath, setProjectPath] = useState("");
   const [mainChoices, setMainChoices] = useState<{ directory: string; files: string[] }>();
@@ -1378,6 +1422,206 @@ function Studio() {
     });
   }
 
+  const showRemarks = !!(state?.show_remarks ?? doc?.show_remarks);
+  const remarksCount = state?.remarks_count ?? doc?.remarks_count ?? 0;
+  const renderedRemarks = state?.rendered_remarks ?? doc?.rendered_remarks ?? [];
+
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setCtxMenu(undefined); };
+    const onDown = (e: globalThis.PointerEvent) => {
+      if (!(e.target instanceof Element) || !e.target.closest("[data-pdf-ctxmenu]")) setCtxMenu(undefined);
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("pointerdown", onDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("pointerdown", onDown, true);
+    };
+  }, [ctxMenu]);
+
+  function runActionState(errMsg: string, args: Record<string, unknown>, okMsg?: string) {
+    if (!doc) return;
+    void run(errMsg, async () => {
+      const res = await scheduler.call<unknown>(tool.action, { tex_path: doc.tex_path, ...args });
+      const nextState = extractStudioState(res);
+      if (nextState) publish(nextState);
+      if (okMsg) setFeedback({ text: okMsg });
+    });
+  }
+
+  function toggleRemarks(next: boolean) {
+    if (!doc || unavailable || building) return;
+    setActiveRemark(undefined);
+    setCtxMenu(undefined);
+    setInsertPopup(undefined);
+    runActionState(next ? "显示备注失败" : "隐藏备注失败", { action: "toggle_remarks", show_remarks: next });
+  }
+
+  function saveRemarkEdit() {
+    if (!doc || !activeRemark || !remarkDraft.trim()) return;
+    const { file, line } = activeRemark;
+    const new_text = remarkDraft.trim();
+    setActiveRemark(undefined);
+    runActionState("保存备注失败", { action: "update_remark", file, line, new_text, show_remarks: true }, "已更新备注。");
+  }
+
+  function deleteActiveRemark() {
+    if (!doc || !activeRemark) return;
+    const { file, line } = activeRemark;
+    setActiveRemark(undefined);
+    runActionState("删除备注失败", { action: "delete_remark", file, line, show_remarks: true }, "已删除备注。");
+  }
+
+  function openContextMenu(info: { page: number; x_bp: number; y_bp: number; clientX: number; clientY: number }) {
+    if (!doc?.build_id || working) return;
+    const selectedText = grounded?.selection.text?.trim() || window.getSelection()?.toString().trim() || "";
+    const selectedAnchor = grounded && grounded.document === doc.tex_path
+      ? { page: grounded.page, selection: grounded.selection, document: grounded.document }
+      : undefined;
+    const reqId = ++ctxMenuSeq.current;
+    setActiveRemark(undefined);
+    setInsertPopup(undefined);
+    setCtxMenu({ ...info, selectedText, selectedAnchor, status: "resolving" });
+    void scheduler.call<InsertAnchor>(tool.action, {
+      action: "resolve_insert_anchor",
+      tex_path: doc.tex_path,
+      build_id: doc.build_id,
+      page: info.page,
+      x_bp: info.x_bp,
+      y_bp: info.y_bp,
+      ...(selectedText ? { selected_text: selectedText } : {}),
+    }).then(anchor => {
+      if (ctxMenuSeq.current !== reqId) return;
+      setCtxMenu(prev => (prev ? { ...prev, status: "ready", anchor } : prev));
+    }).catch(() => {
+      if (ctxMenuSeq.current !== reqId) return;
+      setCtxMenu(prev => (prev ? { ...prev, status: "error" } : prev));
+    });
+  }
+
+  function openInsertKind(kind: InsertKind) {
+    if (!ctxMenu?.anchor) return;
+    const { page: p, x_bp, y_bp, anchor } = ctxMenu;
+    setCtxMenu(undefined);
+    setGrounded(undefined);
+    setActiveRemark(undefined);
+    if (kind === "display_math") setInsertEqLabel("");
+    if (kind === "remark") setInsertRemarkText("");
+    if (kind === "figure") {
+      const firstFig = anchor.available_figures?.[0] ?? "";
+      setInsertFigPath(firstFig);
+      setInsertFigWidth("0.8\\textwidth");
+      setInsertFigCaption("");
+      setInsertFigLabel(firstFig ? autoFigLabel(firstFig) : "fig:");
+    }
+    setInsertPopup({ kind, page: p, x_bp, y_bp, anchor });
+  }
+
+  async function importFigureFromDisk() {
+    if (!doc || importingFig) return;
+    setImportingFig(true);
+    try {
+      const res = await scheduler.call<{ imported_path?: string; available_figures?: string[]; cancelled?: boolean; error?: string }>(tool.action, {
+        action: "import_figure",
+        tex_path: doc.tex_path,
+      });
+      if (res.error) throw new Error(res.error);
+      if (!res.cancelled && res.imported_path) {
+        const prevAuto = insertFigPath ? autoFigLabel(insertFigPath) : "fig:";
+        const nextFigs = res.available_figures?.length
+          ? res.available_figures
+          : [...new Set([...(insertPopup?.anchor.available_figures ?? []), res.imported_path])];
+        setInsertPopup(prev => prev ? { ...prev, anchor: { ...prev.anchor, available_figures: nextFigs } } : prev);
+        setInsertFigPath(res.imported_path);
+        if (!insertFigLabel || insertFigLabel === "fig:" || insertFigLabel === prevAuto) {
+          setInsertFigLabel(autoFigLabel(res.imported_path));
+        }
+      }
+    } catch (error) {
+      setFeedback({ text: `导入图像失败：${error instanceof Error ? error.message : String(error)}`, error: true });
+    } finally {
+      setImportingFig(false);
+    }
+  }
+
+  function submitInsert(kind: InsertKind, payload: Record<string, unknown>, enableRemarks = false) {
+    if (!doc || !insertPopup) return;
+    const { anchor } = insertPopup;
+    setInsertPopup(undefined);
+    runActionState("插入失败", {
+      action: "insert_at_anchor",
+      file: anchor.file,
+      line: anchor.line,
+      ...(anchor.inline_char_offset !== undefined ? { inline_char_offset: anchor.inline_char_offset } : {}),
+      ...(anchor.block_after_line !== undefined ? { block_after_line: anchor.block_after_line } : {}),
+      insert_kind: kind,
+      payload,
+      show_remarks: enableRemarks ? true : showRemarks,
+    }, kind === "remark" ? "已添加备注并高亮显示。" : "已插入并刷新预览。");
+  }
+
+  function openCtxSelection(forEdit: boolean) {
+    if (!ctxMenu || !doc?.build_id) return;
+    const info = ctxMenu;
+    setCtxMenu(undefined);
+    if (forEdit) setInteractionMode("edit");
+    else if (interactionMode === "edit") setInteractionMode("text");
+    const sel: Selection = info.selectedAnchor?.selection ?? {
+      rect: [Math.max(0, info.x_bp - 4), Math.max(0, info.y_bp - 4), 8, 8],
+      text: info.selectedText,
+      box: false,
+      jump: false,
+    };
+    const targetPage = info.selectedAnchor?.page ?? info.page;
+    const reqId = ++lookupSeq.current;
+    setComment("");
+    setComposing(false);
+    setGrounded({ id: reqId, status: "resolving", page: targetPage, selection: sel, document: doc.tex_path });
+    void lookupAnchor(reqId, doc.build_id, doc.tex_path, targetPage, sel, forEdit);
+  }
+
+  function makeSyntheticAnchor(a: InsertAnchor, kind: "cite" | "ref" | "inline_math" | "display_math"): Anchor {
+    const base: Anchor = {
+      file: a.file,
+      file_uri: "",
+      line_start: a.line,
+      line_end: a.line,
+      tex_snippet: "",
+      selected_text: "",
+      source_sha256: "",
+      confidence: 1,
+      build_id: doc?.build_id ?? "",
+      available_cites: a.available_cites ?? [],
+      available_labels: a.available_labels ?? [],
+      math_macros: a.math_macros ?? {},
+    };
+    if (kind === "cite") return { ...base, is_citation: true, cite_cmd: "citep", cite_keys: [], phrase_tex: "" };
+    if (kind === "inline_math") return { ...base, is_math: true, math_delim: ["$", "$"], math_inner: "" };
+    if (kind === "display_math") return { ...base, is_math: true, math_delim: ["", ""], math_inner: "" };
+    const first = (a.available_labels ?? [])[0];
+    if (!first) return { ...base, is_cross_ref: true, phrase_tex: "\\ref{}", ref_items: [] };
+    const prefix = first.category === "fig" ? "figure~" : first.category === "tab" ? "table~" : "";
+    const cmd = first.category === "eq" ? "eqref" : "ref";
+    const phrase = `${prefix}\\${cmd}{${first.key}}`;
+    return {
+      ...base,
+      is_cross_ref: true,
+      phrase_tex: phrase,
+      ref_items: [{
+        index: 0,
+        span_in_phrase: [0, phrase.length],
+        prefix,
+        cmd,
+        key: first.key,
+        category: first.category,
+        number: first.number,
+        target_page: first.target_page,
+        title: first.title,
+      }],
+    };
+  }
+
   useEffect(() => () => window.clearTimeout(checkpointFlashTimer.current), []);
 
   function toAgentItem(kind: string, message: string, location?: SourceLocation): AgentFixItem {
@@ -1550,16 +1794,16 @@ function Studio() {
                 <TooltipTrigger asChild>
                   <PopoverTrigger asChild>
                     <Button
-                      variant="outline"
+                      variant="ghost"
                       size="icon"
                       className={cn(
-                        "size-8 shrink-0 text-muted-foreground hover:text-foreground",
-                        (building || compileMenuOpen) && "border-input bg-accent text-foreground"
+                        "h-8 w-8 shrink-0 rounded-md text-muted-foreground hover:bg-accent/70 hover:text-foreground [&_svg]:size-4",
+                        (building || compileMenuOpen) && "bg-accent text-foreground"
                       )}
                       disabled={!doc || unavailable || building}
                       aria-label={building ? "正在编译…" : "编译选项（保存源码自动增量编译）"}
                     >
-                      <RefreshCw className={cn("size-3.5", building && "animate-spin text-foreground")} strokeWidth={1.75} />
+                      <RefreshCw className={cn("h-4 w-4", building && "animate-spin text-foreground")} strokeWidth={1.75} />
                     </Button>
                   </PopoverTrigger>
                 </TooltipTrigger>
@@ -1596,6 +1840,26 @@ function Studio() {
             </TabsList>
           </Tabs>
 
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                aria-pressed={showRemarks}
+                disabled={!doc || unavailable || building || doc.doc_mode === "diff"}
+                onClick={() => toggleRemarks(!showRemarks)}
+                className={cn(
+                  "inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-md border px-2 text-xs font-medium tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-45",
+                  showRemarks
+                    ? "border-violet-500/40 bg-violet-500/15 text-violet-700 hover:bg-violet-500/20 dark:text-violet-300"
+                    : "border-border/70 bg-transparent text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                )}
+              >
+                <span>备注{remarksCount > 0 ? ` ${remarksCount}` : ""}</span>
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom">{showRemarks ? "隐藏文内备注高亮" : "在正文中高亮显示备注"}</TooltipContent>
+          </Tooltip>
+
           <Separator orientation="vertical" className="mx-0.5 hidden h-5 bg-border sm:block" />
 
           {/* Zone 2: PDF Pointer Interaction Mode & Search */}
@@ -1618,19 +1882,19 @@ function Studio() {
             <TooltipTrigger asChild>
               <Button
                 size="icon"
-                variant="outline"
+                variant="ghost"
                 aria-label="查找（Ctrl+F）"
                 aria-pressed={searchOpen}
                 className={cn(
-                  "size-8 shrink-0 text-muted-foreground hover:text-foreground",
-                  searchOpen && "border-input bg-accent text-foreground"
+                  "h-8 w-8 shrink-0 rounded-md text-muted-foreground hover:bg-accent/70 hover:text-foreground [&_svg]:size-4",
+                  searchOpen && "bg-accent text-foreground"
                 )}
                 onClick={() => {
                   setSearchOpen(!searchOpen);
                   if (!searchOpen) requestAnimationFrame(() => searchField.current?.focus());
                 }}
               >
-                <Search className="size-3.5" strokeWidth={1.75} />
+                <Search className="h-4 w-4" strokeWidth={1.75} />
               </Button>
             </TooltipTrigger>
             <TooltipContent side="bottom">查找（Ctrl+F）</TooltipContent>
@@ -1861,12 +2125,25 @@ function Studio() {
               const target = index + 1;
               const pageDistance = Math.abs(target - page);
               const currentAnchor = grounded?.page === target && grounded.document === doc.tex_path ? grounded : undefined;
+              const pageRemarks = showRemarks ? renderedRemarks.filter(r => r.page === target) : [];
+              const pageActiveRemark = activeRemark?.page === target ? activeRemark : undefined;
+              const pageInsert = insertPopup?.page === target ? insertPopup : undefined;
               return <PdfPageSurface key={`${doc.tex_path}:${target}`} build={doc.build_id!} page={target} fingerprint={doc.page_fps?.[index] ?? ""}
                 size={size} baseWidth={base} zoom={zoom} epoch={epoch} viewport={viewport} scheduler={scheduler}
                 words={state?.text_layer?.[index] ?? emptyWords} boxMode={boxMode} interactive={!working}
                 inWindow={pageDistance <= 2} isCurrent={pageDistance === 0} pageDistance={pageDistance}
                 matches={searchOverlays.get(target) ?? []}
                 annotations={pending.flatMap(entry => entry.page === target && entry.build_id === doc.build_id ? entry.rects_bp ?? [] : [])}
+                remarks={pageRemarks}
+                activeRemarkId={pageActiveRemark?.id}
+                onRemarkClick={remark => {
+                  setCtxMenu(undefined);
+                  setInsertPopup(undefined);
+                  setGrounded(undefined);
+                  setActiveRemark(remark);
+                  setRemarkDraft(remark.text);
+                }}
+                onContextMenu={openContextMenu}
                 pulse={pulse?.page === target && pulse.build === doc.build_id ? pulse : undefined} onSelect={selectPdf}>
                 {currentAnchor && (() => {
                   const { anchor, status, error, selection } = currentAnchor;
@@ -2065,6 +2342,180 @@ function Studio() {
                     </Popover>
                   </>;
                 })()}
+                {pageActiveRemark && (() => {
+                  const [x0, y0, x1, y1] = pageActiveRemark.union_box_bp;
+                  return (
+                    <Popover open onOpenChange={open => { if (!open && !operation.current) setActiveRemark(undefined); }}>
+                      <PopoverAnchor data-pdf-control="" className="pointer-events-none absolute"
+                        style={{ left: `${x0 / size[0] * 100}%`, top: `${y0 / size[1] * 100}%`, width: `${Math.max(8, x1 - x0) / size[0] * 100}%`, height: `${Math.max(8, y1 - y0) / size[1] * 100}%` }} />
+                      <PopoverContent align="start" collisionPadding={10} aria-label="编辑备注" className="w-80 space-y-2.5 p-3 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium text-violet-700 dark:text-violet-300">文内备注</span>
+                          <Button size="icon" variant="ghost" className="size-6" aria-label="关闭" onClick={() => setActiveRemark(undefined)}><X className="size-3.5" /></Button>
+                        </div>
+                        <Textarea
+                          value={remarkDraft}
+                          onChange={e => setRemarkDraft(e.target.value)}
+                          placeholder="输入备注内容…"
+                          className="min-h-20 text-xs"
+                          disabled={working}
+                        />
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Button variant="brand" size="sm" disabled={working || !remarkDraft.trim()} onClick={saveRemarkEdit}>保存</Button>
+                          <Button variant="danger" size="sm" disabled={working} onClick={deleteActiveRemark}>删除</Button>
+                          {capabilities.message && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="ml-auto"
+                              disabled={working}
+                              onClick={() => {
+                                const r = pageActiveRemark;
+                                const content = remarkDraft.trim() || r.text;
+                                setActiveRemark(undefined);
+                                send(`请落实以下文内备注要求，修改对应段落并在完成后移除该备注注释：\n- 文件：\`${r.file}\` 第 ${r.line} 行\n- 备注内容：${content}`);
+                              }}
+                            >
+                              交由 Agent 落实
+                            </Button>
+                          )}
+                        </div>
+                      </PopoverContent>
+                    </Popover>
+                  );
+                })()}
+                {pageInsert && (
+                  <Popover open onOpenChange={open => { if (!open && !operation.current) setInsertPopup(undefined); }}>
+                    <PopoverAnchor data-pdf-control="" className="pointer-events-none absolute"
+                      style={{ left: `${pageInsert.x_bp / size[0] * 100}%`, top: `${pageInsert.y_bp / size[1] * 100}%`, width: 2, height: 2 }} />
+                    <PopoverContent align="start" collisionPadding={10} aria-label="插入内容" className="w-[min(25rem,calc(100vw-1.5rem))] max-h-[var(--radix-popover-content-available-height)] overflow-auto space-y-2.5 p-3 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate font-medium text-foreground">
+                          {pageInsert.kind === "cite" ? "插入引文"
+                            : pageInsert.kind === "ref" ? "插入交叉引用"
+                              : pageInsert.kind === "inline_math" ? "插入行内公式"
+                                : pageInsert.kind === "display_math" ? "插入独立公式"
+                                  : pageInsert.kind === "figure" ? "插入独立图像"
+                                    : "添加文内备注"}
+                        </span>
+                        <span className="max-w-44 truncate text-[11px] text-muted-foreground" title={pageInsert.anchor.anchor_preview}>
+                          {pageInsert.anchor.anchor_preview}
+                        </span>
+                      </div>
+                      {pageInsert.kind === "cite" && (
+                        <CitationEditor
+                          anchor={makeSyntheticAnchor(pageInsert.anchor, "cite")}
+                          disabled={working}
+                          onSave={tex => submitInsert("cite", { tex })}
+                        />
+                      )}
+                      {pageInsert.kind === "ref" && (
+                        <CrossRefEditor
+                          anchor={makeSyntheticAnchor(pageInsert.anchor, "ref")}
+                          disabled={working}
+                          onSave={({ replacement }) => submitInsert("ref", { tex: replacement })}
+                          onJumpPage={p => { if (p >= 1 && p <= count) goTo(p); }}
+                        />
+                      )}
+                      {pageInsert.kind === "inline_math" && (
+                        <VisualMathEditor
+                          anchor={makeSyntheticAnchor(pageInsert.anchor, "inline_math")}
+                          disabled={working}
+                          onSave={latex => submitInsert("inline_math", { latex })}
+                        />
+                      )}
+                      {pageInsert.kind === "display_math" && (
+                        <div className="space-y-2">
+                          <div className="flex items-center gap-2">
+                            <Label htmlFor="insert-eq-label" className="shrink-0 text-[11px] text-muted-foreground">标签 (\label)</Label>
+                            <Input id="insert-eq-label" className="h-7 min-w-0 flex-1 font-mono text-xs" placeholder="可选，如 eq:energy"
+                              value={insertEqLabel} onChange={e => setInsertEqLabel(e.target.value)} disabled={working} />
+                          </div>
+                          <VisualMathEditor
+                            anchor={makeSyntheticAnchor(pageInsert.anchor, "display_math")}
+                            disabled={working}
+                            onSave={latex => submitInsert("display_math", { latex, ...(insertEqLabel.trim() ? { label: insertEqLabel.trim() } : {}) })}
+                          />
+                        </div>
+                      )}
+                      {pageInsert.kind === "figure" && (
+                        <form className="space-y-2.5" onSubmit={e => {
+                          e.preventDefault();
+                          if (insertFigPath) submitInsert("figure", {
+                            path: insertFigPath,
+                            width: insertFigWidth,
+                            caption: insertFigCaption.trim(),
+                            label: insertFigLabel.trim(),
+                          });
+                        }}>
+                          <div className="flex items-center gap-1.5">
+                            <select
+                              aria-label="选择图像文件"
+                              value={insertFigPath}
+                              disabled={working || importingFig}
+                              onChange={e => {
+                                const next = e.target.value;
+                                const prevAuto = insertFigPath ? autoFigLabel(insertFigPath) : "fig:";
+                                setInsertFigPath(next);
+                                if (!insertFigLabel || insertFigLabel === "fig:" || insertFigLabel === prevAuto) {
+                                  setInsertFigLabel(next ? autoFigLabel(next) : "fig:");
+                                }
+                              }}
+                              className="h-8 min-w-0 flex-1 rounded-md border border-input bg-card px-2 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+                            >
+                              {!(pageInsert.anchor.available_figures?.length) && <option value="">暂无项目图像，请从电脑导入</option>}
+                              {(pageInsert.anchor.available_figures ?? []).map(fig => <option key={fig} value={fig}>{fig}</option>)}
+                            </select>
+                            <Button type="button" variant="outline" size="sm" className="h-8 shrink-0" disabled={working || importingFig} onClick={() => void importFigureFromDisk()}>
+                              {importingFig ? "导入中…" : "从电脑导入…"}
+                            </Button>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <span className="shrink-0 text-[11px] text-muted-foreground">宽度</span>
+                            {(["0.5\\textwidth", "0.8\\textwidth", "\\textwidth"] as const).map(w => (
+                              <button
+                                key={w}
+                                type="button"
+                                onClick={() => setInsertFigWidth(w)}
+                                className={cn(
+                                  "cursor-pointer rounded border px-1.5 py-0.5 font-mono text-[11px] transition-colors",
+                                  insertFigWidth === w
+                                    ? "border-brand bg-brand-soft text-brand"
+                                    : "border-border bg-muted/40 text-muted-foreground hover:text-foreground"
+                                )}
+                              >
+                                {w}
+                              </button>
+                            ))}
+                          </div>
+                          <Input aria-label="图注" className="h-8 text-xs" placeholder="图注（可选）" value={insertFigCaption} onChange={e => setInsertFigCaption(e.target.value)} disabled={working} />
+                          <Input aria-label="图像标签" className="h-8 font-mono text-xs" placeholder="标签 (fig:...)" value={insertFigLabel} onChange={e => setInsertFigLabel(e.target.value)} disabled={working} />
+                          <div className="flex justify-end">
+                            <Button type="submit" variant="brand" size="sm" disabled={working || !insertFigPath}>确认插入</Button>
+                          </div>
+                        </form>
+                      )}
+                      {pageInsert.kind === "remark" && (
+                        <form className="space-y-2" onSubmit={e => {
+                          e.preventDefault();
+                          if (insertRemarkText.trim()) submitInsert("remark", { text: insertRemarkText.trim() }, true);
+                        }}>
+                          <Textarea
+                            aria-label="备注内容"
+                            value={insertRemarkText}
+                            onChange={e => setInsertRemarkText(e.target.value)}
+                            placeholder="输入备注内容（将立即在正文中以紫色高亮显示）…"
+                            className="min-h-20 text-xs"
+                            disabled={working}
+                          />
+                          <div className="flex justify-end">
+                            <Button type="submit" variant="brand" size="sm" disabled={working || !insertRemarkText.trim()}>添加备注</Button>
+                          </div>
+                        </form>
+                      )}
+                    </PopoverContent>
+                  </Popover>
+                )}
               </PdfPageSurface>;
             })}
           </div>}
@@ -3106,6 +3557,54 @@ function Studio() {
           </>}
         </DialogContent>
       </Dialog>
+
+      {ctxMenu && (() => {
+        const itemCls = "flex w-full cursor-pointer items-center px-3 py-1.5 text-left text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-45";
+        return (
+        <div
+          data-pdf-ctxmenu=""
+          role="menu"
+          aria-label="页面插入与操作"
+          style={{
+            left: Math.max(8, Math.min(ctxMenu.clientX, window.innerWidth - 232)),
+            top: Math.max(8, Math.min(ctxMenu.clientY, window.innerHeight - 336)),
+          }}
+          className="ui-pop-in fixed z-50 w-56 rounded-lg border border-border bg-popover py-1 text-xs shadow-md"
+          onContextMenu={e => e.preventDefault()}
+        >
+          <div className="truncate border-b border-border/70 px-3 py-1.5 text-[11px] text-muted-foreground">
+            {ctxMenu.status === "resolving" ? "正在定位…" : `定位：${ctxMenu.anchor?.anchor_preview || "当前位置"}`}
+          </div>
+          {([
+            ["cite", "+ 引文"],
+            ["ref", "+ 引用"],
+            ["inline_math", "+ 行内公式"],
+            ["display_math", "+ 独立公式"],
+            ["figure", "+ 独立图像"],
+            ["remark", "+ 备注"],
+          ] as const).map(([kind, label]) => (
+            <button key={kind} type="button" role="menuitem" disabled={ctxMenu.status !== "ready" || !ctxMenu.anchor || working}
+              onClick={() => openInsertKind(kind)} className={itemCls}>
+              {label}
+            </button>
+          ))}
+          <Separator className="my-1" />
+          <button type="button" role="menuitem" disabled={working} onClick={() => openCtxSelection(false)} className={itemCls}>
+            在此处批注
+          </button>
+          {ctxMenu.selectedText && <>
+            <button type="button" role="menuitem" className={itemCls} onClick={() => {
+              const text = ctxMenu.selectedText;
+              setCtxMenu(undefined);
+              void copyText(text).then(() => setFeedback({ text: "已复制选中文本。" }));
+            }}>复制文本</button>
+            <button type="button" role="menuitem" disabled={working || !doc?.build_id} onClick={() => openCtxSelection(true)} className={itemCls}>
+              直接修改
+            </button>
+          </>}
+        </div>
+        );
+      })()}
     </div>
   </TooltipProvider>;
 }

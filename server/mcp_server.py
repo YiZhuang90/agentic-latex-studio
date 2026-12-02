@@ -33,6 +33,11 @@ from server.projects import (
     read_manifest, resolve_conversation_workspace, uri_or_path_to_dir,
 )
 from server.proofreader import Proofreader, format_chunks_for_model
+from server.remarks import (
+    delete_remark_in_tex, extract_human_remarks, import_figure_dialog,
+    insert_at_anchor_in_tex, instrument_tex_with_remarks, locate_rendered_remarks,
+    resolve_insert_anchor_info, update_remark_in_tex,
+)
 from server.renderer import Renderer
 from server.superpowers import TITLES, SuperpowerEngine, manuscript_sources
 from server.synctex_engine import decode_source, is_content_source
@@ -216,6 +221,10 @@ class Document:
     previous_layout_fingerprints: dict = field(default_factory=dict)
     guard_reported_build_id: str | None = None
     bibliography_logs: tuple = ("", "")
+    show_remarks: bool = False
+    remarks_count: int = 0
+    rendered_remarks: list = field(default_factory=list)
+    notes_source_hash: str = ""
 
 
 def _extract_conversation_id(meta):
@@ -338,13 +347,13 @@ def _apply_auto_fix_ids(source_text, auto_fix_ids):
 
 class Studio:
     def __init__(self, directory, rpc_sender=None, *, allow_active_detect=False):
-        self.directory = Path(directory)
-        self.renderer = Renderer(directory)
-        self.compiler = Compiler(directory)
-        self.annotations = Annotations(directory)
-        self.checkpoints = Checkpoints(directory)
-        self.projects = ProjectRegistry(directory)
-        self.proofreader = Proofreader(directory)
+        self.directory = Path(directory).expanduser().resolve()
+        self.renderer = Renderer(self.directory)
+        self.compiler = Compiler(self.directory)
+        self.annotations = Annotations(self.directory)
+        self.checkpoints = Checkpoints(self.directory)
+        self.projects = ProjectRegistry(self.directory)
+        self.proofreader = Proofreader(self.directory)
         self.superpowers = SuperpowerEngine()
         self.allow_active_detect = bool(allow_active_detect)
         self.build_submission = RLock()
@@ -575,9 +584,23 @@ class Studio:
                 raise ValueError("Open a .tex document first")
             return self.active
 
+    def _count_remarks(self, path):
+        try:
+            raw = read(path)
+            if not raw:
+                return 0
+            text, _ = decode_source(raw)
+            return len(extract_human_remarks(text, str(path)))
+        except OSError:
+            return 0
+
     def public_doc(self, path, mode):
         record = self.documents[path]
-        snapshot = self.snapshot_for(path, mode)
+        use_notes = bool(mode == "normal" and record.show_remarks and self.snapshot_for(path, "notes"))
+        effective_mode = "notes" if use_notes else mode
+        snapshot = self.snapshot_for(path, effective_mode)
+        record.remarks_count = self._count_remarks(path)
+        rendered = list(record.rendered_remarks) if (mode == "normal" and record.show_remarks) else []
         return {
             "tex_path": str(path), "doc_mode": mode,
             "normal_build_id": record.snapshots.get("normal") if self.snapshot_for(path, "normal") else None,
@@ -586,8 +609,11 @@ class Studio:
             "page_count": len(snapshot.page_fps) if snapshot else 0,
             "page_limit": record.page_limit,
             "target_journal": record.target_journal,
+            "show_remarks": bool(mode == "normal" and record.show_remarks),
+            "remarks_count": record.remarks_count,
+            "rendered_remarks": rendered,
             "page_sizes_bp": snapshot.page_sizes if snapshot else [], "page_fps": snapshot.page_fps if snapshot else [],
-            **{key: record.info.get(mode, {}).get(key, default) for key, default in (
+            **{key: record.info.get(effective_mode, record.info.get(mode, {})).get(key, default) for key, default in (
                 ("timing_ms", 0), ("pass_count", 0), ("used_fmt", False), ("workshop_conflict_warning", None)
             )},
         }
@@ -679,10 +705,14 @@ class Studio:
                     state["changed"] = True
             if not state["changed"]:
                 return state
-            snapshot = self.snapshot_for(path, mode) if path else None
+            use_notes = bool(path and record and mode == "normal" and record.show_remarks and self.snapshot_for(path, "notes"))
+            snapshot = self.snapshot_for(path, "notes" if use_notes else mode) if path else None
             document = self.public_doc(path, mode) if path else None
-            diag = record.info.get(mode, {}).get("diagnostics") if record else None
+            diag = record.info.get("notes" if use_notes else mode, record.info.get(mode, {})).get("diagnostics") if record else None
             layout_alerts = record.layout_alerts if record and mode == "normal" else []
+            show_remarks_flag = bool(document["show_remarks"]) if document else False
+            remarks_count_val = int(document["remarks_count"]) if document else 0
+            rendered_remarks_val = list(document["rendered_remarks"]) if document else []
             focus = (record.focus if record and record.focus else (self.focus if path and path == self.active else None))
             if scoped_files is not None:
                 files = scoped_files
@@ -710,7 +740,7 @@ class Studio:
                      projects=projects[:10] if compact else projects)
         if compact:
             if document:
-                document = {key: value for key, value in document.items() if key not in ("page_fps", "page_sizes_bp")}
+                document = {key: value for key, value in document.items() if key not in ("page_fps", "page_sizes_bp", "rendered_remarks")}
             if diag:
                 diag = {"error_count": diag["error_count"], "warnings_count": diag["warnings_count"],
                         "first_error": {**diag["first_error"], "message": diag["first_error"]["message"][:600]}
@@ -718,7 +748,8 @@ class Studio:
             state.update(available_tex_files=[name[:700] for name in files[:25]],
                          recent_tex_files=[name[:700] for name in recent_files[:15]],
                          workspace_dir=bound_workspace,
-                         active_doc=document, diagnostics=diag, focus_target=focus)
+                         active_doc=document, diagnostics=diag, focus_target=focus,
+                         show_remarks=show_remarks_flag, remarks_count=remarks_count_val)
             if len(json.dumps(state, ensure_ascii=False).encode("utf-8")) >= 59_000:
                 state.update(available_tex_files=[], recent_tex_files=[], diagnostics=None, projects=[])
                 if document:
@@ -727,26 +758,32 @@ class Studio:
         entries = self.annotations.apply("list", path) if path else []
         state.update(available_tex_files=files, recent_tex_files=recent_files, workspace_dir=bound_workspace,
                      active_doc=document, diagnostics=diag, layout_alerts=layout_alerts,
+                     show_remarks=show_remarks_flag, remarks_count=remarks_count_val,
+                     rendered_remarks=rendered_remarks_val,
                      outline=snapshot.outline if snapshot else [], annotations=self.annotations.project(entries, snapshot),
                      focus_target=focus, text_layer=snapshot.text_layer() if snapshot and include_text_layer else None)
         return state
 
     def build(self, path, *, full_clean=False, wait=True, use_fmt=True, diff=None, activate=True,
-              background=False, origin="auto", note=None, new_text=None, expected_sig=None):
+              background=False, origin="auto", note=None, new_text=None, expected_sig=None, show_remarks=False):
         with self.build_submission:
             if expected_sig is not None:
                 with self.lock:
                     if expected_sig != self.source_sig(path, "normal") or not self.stale(path, "normal"):
                         return None
-            request = self._submit_build(path, full_clean, use_fmt, diff, activate, origin, note, new_text)
+            request = self._submit_build(
+                path, full_clean, use_fmt, diff, activate, origin, note, new_text, show_remarks=show_remarks
+            )
         if background:
             return request
         return (request.final if wait else request.first).result()
 
-    def _submit_build(self, path, full_clean, use_fmt, diff, activate, origin, note, new_text):
-        mode = "diff" if diff else "normal"
-        if activate:
+    def _submit_build(self, path, full_clean, use_fmt, diff, activate, origin, note, new_text, *, show_remarks=False):
+        mode = "diff" if diff else ("notes" if show_remarks else "normal")
+        if activate and mode != "notes":
             self.select(path, mode)
+        elif activate and mode == "notes":
+            self.select(path, "normal")
         old, engine = diff if diff else (None, None)
         revision = hashlib.sha256(json.dumps([old, new_text]).encode()).hexdigest() if diff else ""
         with self.lock:
@@ -757,6 +794,7 @@ class Studio:
         key = (path, mode, full_clean, use_fmt, revision, engine, file_stamp(path),
                tuple((file, file_stamp(file)) for file in dependencies), origin, note)
         stats = {"insertions": 0, "deletions": 0}
+        notes_meta_holder = {"remarks": []}
 
         def compile_job(request):
             started_ns = time.time_ns()
@@ -767,7 +805,7 @@ class Studio:
                 baseline_values = record.previous_layout_fingerprints
                 baseline_sources = record.layout_sources
 
-            def prepare(directory):
+            def prepare_diff(directory):
                 # SyncTeX input paths stay valid across different diff revisions.
                 variant = hashlib.sha256((revision + engine).encode() + read(path)).hexdigest()
                 directory = directory.parent / "sources" / directory.name / variant
@@ -775,6 +813,20 @@ class Studio:
                 source, changes = write_diff(directory, old, path, engine, request.cancel, new_text=new_text)
                 stats.update(changes)
                 return source
+
+            def prepare_notes(directory):
+                raw_bytes = read(path)
+                text, enc = decode_source(raw_bytes)
+                instrumented, remarks_meta = instrument_tex_with_remarks(
+                    text, file_path=str(path), is_unicode_engine=False
+                )
+                notes_meta_holder["remarks"] = remarks_meta
+                variant = hashlib.sha256(instrumented.encode("utf-8")).hexdigest()[:24]
+                src_dir = (directory.parent / "sources" / directory.name / variant).resolve()
+                src_dir.mkdir(parents=True, exist_ok=True)
+                dest = (src_dir / path.name).resolve()
+                dest.write_bytes(instrumented.encode(enc, errors="replace"))
+                return dest
 
             def publish(info, pdf, synctex, source, inputs, source_hash):
                 snapshot = self.renderer.snapshot(pdf, synctex, source, path.parent) if pdf else None
@@ -829,17 +881,29 @@ class Studio:
                         if origin == "agent":
                             guard["agent_new_alerts"] = new_alerts
                             guard["preexisting_count"] = preexisting
+                located_remarks = []
+                if mode == "notes" and snapshot:
+                    located_remarks = locate_rendered_remarks(
+                        snapshot.pdf, notes_meta_holder["remarks"], synctex_index=snapshot.index
+                    )
                 with self.lock:
                     record = self.documents.setdefault(path, Document())
                     record.info[mode] = info
                     if mode == "normal":
                         record.bibliography_logs = bibliography_logs
+                        record.remarks_count = self._count_remarks(path)
                         if guard:
                             record.layout_alerts = guard["layout_alerts"]
                             record.layout_sources = sources
                             record.previous_layout_fingerprints = values
                         elif snapshot and snapshot.build_id != record.snapshots.get(mode):
                             record.layout_alerts = []
+                    elif mode == "notes":
+                        record.remarks_count = len(notes_meta_holder["remarks"])
+                        if snapshot:
+                            record.rendered_remarks = located_remarks
+                            record.notes_source_hash = source_hash
+                            record.show_remarks = True
                     if snapshot:
                         previous = record.snapshots.get(mode)
                         record.snapshots[mode] = snapshot.build_id
@@ -863,7 +927,10 @@ class Studio:
                 result = {**info, "build_id": current.build_id if current else None, "state_seq": sequence,
                           "tex_path": str(path), "pdf_snapshot_path": str(current.path) if current else None,
                           "page_count": len(pages), "dirty_pages": dirty if snapshot else [],
-                          "added_pages_delta": len(pages) - len(prior_pages) if snapshot else 0}
+                          "added_pages_delta": len(pages) - len(prior_pages) if snapshot else 0,
+                          "remarks_count": record.remarks_count}
+                if mode == "notes":
+                    result.update(show_remarks=True, rendered_remarks=located_remarks)
                 if guard and origin == "agent":
                     result["layout_guard"] = {key: guard[key] for key in
                                               ("agent_new_alerts", "preexisting_count", "inspect_targets")}
@@ -873,8 +940,12 @@ class Studio:
                     self.renderer.warm(snapshot)
                 return result
 
-            return self.compiler.compile(path, request, publish, full_clean=full_clean, use_fmt=use_fmt,
-                                         diff=bool(diff), prepare=prepare if diff else None)
+            prep_fn = prepare_diff if diff else (prepare_notes if mode == "notes" else None)
+            return self.compiler.compile(
+                path, request, publish, full_clean=full_clean,
+                use_fmt=(use_fmt and mode != "notes"),
+                diff=bool(diff), prepare=prep_fn, build_variant=mode,
+            )
 
         return self.compiler.submit(key, compile_job)
 
@@ -1305,7 +1376,10 @@ class Studio:
             if not target:
                 raise ValueError("An old revision is required for a diff")
             return self.diff(target, str(path), engine=engine, full_clean=full_clean, origin="app")
-        outcome = self.build(path, full_clean=full_clean, wait=False, origin="app")
+        with self.lock:
+            rec = self.documents.get(path)
+            want_remarks = bool(rec and rec.show_remarks)
+        outcome = self.build(path, full_clean=full_clean, wait=False, origin="app", show_remarks=want_remarks)
         return self.build_summary(outcome), outcome
 
     @tool("latex_studio_app_direct_edit", "直接修改源码片段", "校验源码指纹后原地替换选定 LaTeX 片段并重编。", {
@@ -1741,6 +1815,153 @@ class Studio:
             output_path=output_path,
         )
         return "源码包导出完成", result
+
+    @tool("latex_studio_app_action", "画布交互与备注操作", "切换文中备注显示、更新或删除备注、解析右键插入锚点、导入图像及无源码插入。", {
+        "action": choice(
+            "toggle_remarks", "update_remark", "delete_remark",
+            "resolve_insert_anchor", "import_figure", "insert_at_anchor",
+        ),
+        "tex_path": STRING,
+        "show_remarks": prop("boolean"),
+        "file": STRING,
+        "line": prop("integer", minimum=1),
+        "new_text": STRING,
+        "build_id": STRING,
+        "page": INDEX,
+        "x_bp": NUMBER,
+        "y_bp": NUMBER,
+        "selected_text": STRING,
+        "inline_char_offset": prop("integer", minimum=0),
+        "block_after_line": prop("integer", minimum=1),
+        "insert_kind": choice("cite", "ref", "inline_math", "display_math", "figure", "remark"),
+        "payload": prop("object"),
+    }, ("action",), app=True)
+    def app_action(
+        self,
+        action,
+        tex_path=None,
+        show_remarks=None,
+        file=None,
+        line=None,
+        new_text=None,
+        build_id=None,
+        page=None,
+        x_bp=None,
+        y_bp=None,
+        selected_text="",
+        inline_char_offset=None,
+        block_after_line=None,
+        insert_kind=None,
+        payload=None,
+    ):
+        path = self.current_path(tex_path)
+        project_root = (find_project_root(path) or path.parent).resolve()
+
+        if action == "toggle_remarks":
+            want = bool(show_remarks)
+            with self.lock:
+                record = self.documents.setdefault(path, Document())
+                has_notes_snap = bool(self.snapshot_for(path, "notes"))
+                cached_hash = record.notes_source_hash
+            if not want:
+                with self.lock:
+                    record.show_remarks = False
+                    self.seq += 1
+                if not self.snapshot_for(path, "normal"):
+                    self.build(path, wait=True, activate=False, origin="app")
+                return "已隐藏文中备注", self.state(tex_path=path, override_path=True)
+            cur_hash = hashlib.sha256(read(path)).hexdigest()
+            if has_notes_snap and cached_hash == cur_hash:
+                with self.lock:
+                    record.show_remarks = True
+                    self.seq += 1
+                return "已显示文中备注", self.state(tex_path=path, override_path=True)
+            self.build(path, wait=True, use_fmt=False, show_remarks=True, activate=False, origin="app")
+            return "已编译并显示文中备注", self.state(tex_path=path, override_path=True)
+
+        if action == "update_remark":
+            if line is None:
+                raise ValueError("更新备注必须提供 line")
+            target = Path(file).resolve() if file else path
+            if not target.is_relative_to(project_root) or not target.is_file():
+                raise ValueError("只能修改项目内的 LaTeX 源码备注")
+            with self.build_submission:
+                self.checkpoints.record(path, (target,), origin="auto")
+                update_remark_in_tex(target, int(line), new_text or "")
+                self.checkpoints.record(path, (target,), origin="app", label="更新文中备注")
+            with self.lock:
+                record = self.documents.setdefault(path, Document())
+                if show_remarks is not None:
+                    record.show_remarks = bool(show_remarks)
+                want_rem = record.show_remarks
+            self.build(path, wait=True, use_fmt=(not want_rem), show_remarks=want_rem, activate=False, origin="app")
+            return "备注已更新", self.state(tex_path=path, override_path=True)
+
+        if action == "delete_remark":
+            if line is None:
+                raise ValueError("删除备注必须提供 line")
+            target = Path(file).resolve() if file else path
+            if not target.is_relative_to(project_root) or not target.is_file():
+                raise ValueError("只能删除项目内的 LaTeX 源码备注")
+            with self.build_submission:
+                self.checkpoints.record(path, (target,), origin="auto")
+                delete_remark_in_tex(target, int(line))
+                self.checkpoints.record(path, (target,), origin="app", label="删除文中备注")
+            with self.lock:
+                record = self.documents.setdefault(path, Document())
+                if show_remarks is not None:
+                    record.show_remarks = bool(show_remarks)
+                want_rem = record.show_remarks
+            self.build(path, wait=True, use_fmt=(not want_rem), show_remarks=want_rem, activate=False, origin="app")
+            return "备注已删除", self.state(tex_path=path, override_path=True)
+
+        if action == "resolve_insert_anchor":
+            if page is None or x_bp is None or y_bp is None:
+                raise ValueError("解析插入锚点必须提供 page、x_bp 和 y_bp")
+            if build_id:
+                snapshot = self.resolve_snapshot(build_id, path)
+            else:
+                with self.lock:
+                    record = self.documents.get(path)
+                    use_notes = bool(record and record.show_remarks and self.snapshot_for(path, "notes"))
+                    snapshot = self.snapshot_for(path, "notes" if use_notes else "normal")
+                if snapshot is None:
+                    raise ValueError("当前文档尚无可用 PDF 快照")
+            anchor = resolve_insert_anchor_info(
+                snapshot, int(page), float(x_bp), float(y_bp), selected_text or "", project_root, path
+            )
+            return "已解析插入锚点", anchor
+
+        if action == "import_figure":
+            return "导入图像", import_figure_dialog(project_root, path)
+
+        if action == "insert_at_anchor":
+            if not insert_kind or line is None or payload is None:
+                raise ValueError("插入内容必须提供 insert_kind、line 和 payload")
+            target = Path(file).resolve() if file else path
+            labels = {
+                "cite": "引文", "ref": "交叉引用", "inline_math": "行内公式",
+                "display_math": "独立公式", "figure": "独立图像", "remark": "备注",
+            }
+            with self.build_submission:
+                self.checkpoints.record(path, (target, path), origin="auto")
+                insert_at_anchor_in_tex(
+                    target, path, project_root,
+                    line=int(line), insert_kind=insert_kind, payload=payload,
+                    inline_char_offset=inline_char_offset, block_after_line=block_after_line,
+                )
+                self.checkpoints.record(path, (target, path), origin="app", label=f"插入{labels.get(insert_kind, '内容')}")
+            with self.lock:
+                record = self.documents.setdefault(path, Document())
+                if show_remarks is True or (insert_kind == "remark" and show_remarks is not False):
+                    record.show_remarks = True
+                elif show_remarks is False:
+                    record.show_remarks = False
+                want_rem = record.show_remarks
+            self.build(path, wait=True, use_fmt=(not want_rem), show_remarks=want_rem, activate=False, origin="app")
+            return f"已插入{labels.get(insert_kind, '内容')}", self.state(tex_path=path, override_path=True)
+
+        raise ValueError(f"未知操作：{action}")
 
 
 def validate(value, schema, field="arguments"):
