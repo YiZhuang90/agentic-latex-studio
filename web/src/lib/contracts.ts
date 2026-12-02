@@ -39,6 +39,15 @@ export interface InsertAnchor {
   math_macros?: Record<string, string>;
   available_figures?: string[];
 }
+export interface PdfLineMetric {
+  text: string;
+  x0_bp: number;
+  x1_bp: number;
+  y0_bp: number;
+  y1_bp: number;
+  baseline_y_bp: number;
+  width_bp: number;
+}
 export interface ParagraphEditAnchor {
   direct_editable: boolean;
   direct_edit_reason?: string;
@@ -48,6 +57,7 @@ export interface ParagraphEditAnchor {
   edit_span: [number, number] | { start: number; end: number };
   tex_snippet: string;
   paragraph_box_bp: BBox;
+  pdf_lines?: PdfLineMetric[];
   first_baseline_y_bp?: number;
   font_ascent_bp?: number;
   font_size_bp: number;

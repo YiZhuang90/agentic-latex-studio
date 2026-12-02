@@ -15,7 +15,7 @@ import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Textarea } from "../components/ui/textarea";
-import type { Anchor, CiteOption, LabelCategory, LabelOption, ParagraphEditAnchor, RefItem, Size } from "./contracts";
+import type { Anchor, CiteOption, LabelCategory, LabelOption, ParagraphEditAnchor, PdfLineMetric, RefItem, Size } from "./contracts";
 import { CitationEditor, renderMathPreviewHtml, VisualMathEditor } from "./mathEdit";
 import { cn } from "./utils";
 
@@ -126,10 +126,11 @@ function formatCiteChipHtml(keys: string[], cmd: string, citeMap: Map<string, Ci
   return escapeHtml(formatCiteChipLabel(keys, cmd, citeMap)).replace(/\bet al\./g, "<em>et al.</em>");
 }
 
-function formatRefChipLabel(cmd: string, key: string, labelMap: Map<string, LabelOption>): string {
+function formatRefChipLabel(cmd: string, key: string, labelMap: Map<string, LabelOption>, bareNumber = false): string {
   const info = labelMap.get(key);
   if (info?.number) {
     if (cmd === "eqref") return `(${info.number})`;
+    if (bareNumber && cmd !== "autoref" && cmd !== "cref" && cmd !== "Cref") return info.number;
     const cat = CATEGORY_LABELS[info.category];
     return cat !== "标" ? `${cat} ${info.number}` : info.number;
   }
@@ -145,7 +146,7 @@ type ProseNode =
   | { kind: "math"; raw: string; open: string; close: string; inner: string }
   | { kind: "cite"; raw: string; cmd: string; opts: string; keys: string[] }
   | { kind: "ref"; raw: string; cmd: string; key: string }
-  | { kind: "style"; style: "bold" | "italic" | "underline" | "strike" | "color"; cmd: string; color?: string; children: ProseNode[] };
+  | { kind: "style"; style: "bold" | "italic" | "underline" | "strike" | "color" | "note"; cmd: string; color?: string; children: ProseNode[] };
 
 function readBalancedBraces(src: string, start: number): { content: string; end: number } | null {
   if (src[start] !== "{") return null;
@@ -316,6 +317,19 @@ function parseProseNodes(src: string): { nodes: ProseNode[]; supported: boolean;
         }
       }
 
+      if (cmdName === "note") {
+        const bodyArg = readBalancedBraces(src, afterCmd);
+        if (bodyArg) {
+          flush();
+          const sub = parseProseNodes(bodyArg.content);
+          if (!sub.supported) supported = false;
+          if (sub.hasChips) hasChips = true;
+          nodes.push({ kind: "style", style: "note", cmd: "note", children: sub.nodes });
+          i = bodyArg.end;
+          continue;
+        }
+      }
+
       if (cmdName === "textcolor") {
         const colorArg = readBalancedBraces(src, afterCmd);
         const bodyArg = colorArg ? readBalancedBraces(src, colorArg.end) : null;
@@ -398,7 +412,7 @@ function createChipElement(
     span.className = inlinePaper
       ? paperChipCls
       : "mx-0.5 inline-flex cursor-pointer items-baseline rounded border border-brand/35 bg-brand-soft px-1.5 py-0.5 align-baseline font-sans text-[11px] leading-tight font-medium text-brand transition-colors hover:border-brand/60 hover:bg-brand/20";
-    span.textContent = formatRefChipLabel(node.cmd, node.key, labelMap);
+    span.textContent = formatRefChipLabel(node.cmd, node.key, labelMap, inlinePaper);
   }
   return span;
 }
@@ -440,6 +454,11 @@ function appendProseNodesToDom(
       } else if (node.style === "strike") {
         el = doc.createElement("s");
         el.dataset.texCmd = "sout";
+      } else if (node.style === "note") {
+        el = doc.createElement("span");
+        el.dataset.texNote = "1";
+        el.style.color = "#dc2626";
+        el.className = "before:content-['['] after:content-[']']";
       } else {
         el = doc.createElement("span");
         el.dataset.texColor = node.color ?? "";
@@ -453,6 +472,11 @@ function appendProseNodesToDom(
 }
 
 function serializeChildNodes(parent: Node): string {
+  if (parent instanceof HTMLElement && Array.from(parent.children).some(c => c instanceof HTMLElement && c.dataset.pdfLine !== undefined)) {
+    const clone = parent.cloneNode(true) as HTMLElement;
+    unwrapPdfLineContainers(clone);
+    return serializeChildNodes(clone);
+  }
   const parts: string[] = [];
   const children = Array.from(parent.childNodes);
   for (let idx = 0; idx < children.length; idx++) {
@@ -484,6 +508,11 @@ function serializeChildNodes(parent: Node): string {
     }
 
     const inner = serializeChildNodes(el);
+    if (el.dataset.pdfLine !== undefined) {
+      parts.push(inner);
+      if (el.dataset.joinSpace === "1" && idx < children.length - 1) parts.push(" ");
+      continue;
+    }
     if (tag === "DIV" || tag === "P") {
       if (parts.length > 0 && !parts[parts.length - 1].endsWith("\n")) parts.push("\n");
       parts.push(inner);
@@ -491,7 +520,9 @@ function serializeChildNodes(parent: Node): string {
     }
     if (!inner) continue;
 
-    if (tag === "STRONG" || tag === "B") {
+    if (el.dataset.texNote === "1") {
+      parts.push(`\\note{${inner}}`);
+    } else if (tag === "STRONG" || tag === "B") {
       parts.push(`\\textbf{${inner}}`);
     } else if (tag === "EM" || tag === "I") {
       parts.push(`\\${el.dataset.texCmd || "emph"}{${inner}}`);
@@ -2290,7 +2321,9 @@ function placeCaretAtTextOffset(root: HTMLElement, targetOffset: number) {
   let placed = false;
 
   const walk = (parent: Node) => {
-    for (const child of Array.from(parent.childNodes)) {
+    const kids = Array.from(parent.childNodes);
+    for (let idx = 0; idx < kids.length; idx++) {
+      const child = kids[idx];
       if (placed) return;
       if (child.nodeType === Node.TEXT_NODE) {
         const len = child.textContent?.length ?? 0;
@@ -2324,12 +2357,389 @@ function placeCaretAtTextOffset(root: HTMLElement, targetOffset: number) {
           acc += 1;
         } else {
           walk(el);
+          if (!placed && el.dataset.pdfLine !== undefined && el.dataset.joinSpace === "1" && idx < kids.length - 1) {
+            acc += 1;
+          }
         }
       }
     }
   };
   walk(root);
   if (!placed) placeCaretAtEnd(root);
+}
+
+function getCaretTextOffset(root: HTMLElement, targetNode: Node | null, targetOffset: number): number {
+  if (!targetNode || !root.contains(targetNode)) return 0;
+  let acc = 0;
+  let found = false;
+
+  const walk = (parent: Node) => {
+    const kids = Array.from(parent.childNodes);
+    if (parent === targetNode) {
+      for (let i = 0; i < Math.min(targetOffset, kids.length); i++) {
+        const k = kids[i];
+        if (k.nodeType === Node.TEXT_NODE) acc += k.textContent?.length ?? 0;
+        else if (k.nodeType === Node.ELEMENT_NODE) {
+          const ke = k as HTMLElement;
+          if (!ke.dataset.prefix) {
+            acc += ke.textContent?.length ?? 0;
+            if (ke.dataset.pdfLine !== undefined && ke.dataset.joinSpace === "1" && i < kids.length - 1) acc += 1;
+          }
+        }
+      }
+      found = true;
+      return;
+    }
+    for (let idx = 0; idx < kids.length; idx++) {
+      const child = kids[idx];
+      if (found) return;
+      if (child === targetNode && child.nodeType === Node.TEXT_NODE) {
+        acc += Math.min(targetOffset, child.textContent?.length ?? 0);
+        found = true;
+        return;
+      }
+      if (child.nodeType === Node.TEXT_NODE) {
+        acc += child.textContent?.length ?? 0;
+      } else if (child.nodeType === Node.ELEMENT_NODE) {
+        const el = child as HTMLElement;
+        if (el.dataset.prefix) continue;
+        if (el.dataset.atomKind) {
+          if (el === targetNode || el.contains(targetNode)) {
+            acc += Math.min(targetOffset, Math.max(1, el.textContent?.length ?? 1));
+            found = true;
+            return;
+          }
+          acc += Math.max(1, el.textContent?.length ?? 1);
+        } else if (el.tagName === "BR") {
+          acc += 1;
+        } else {
+          walk(el);
+          if (!found && el.dataset.pdfLine !== undefined && el.dataset.joinSpace === "1" && idx < kids.length - 1) {
+            acc += 1;
+          }
+        }
+      }
+    }
+  };
+  walk(root);
+  return acc;
+}
+
+function resolveOffsetPosition(root: HTMLElement, targetOffset: number): { node: Node; offset: number } | null {
+  let acc = 0;
+  let result: { node: Node; offset: number } | null = null;
+  const walk = (parent: Node) => {
+    for (const child of Array.from(parent.childNodes)) {
+      if (result) return;
+      if (child.nodeType === Node.TEXT_NODE) {
+        const len = child.textContent?.length ?? 0;
+        if (acc + len >= targetOffset) {
+          result = { node: child, offset: Math.max(0, Math.min(len, targetOffset - acc)) };
+          return;
+        }
+        acc += len;
+      } else if (child.nodeType === Node.ELEMENT_NODE) {
+        const el = child as HTMLElement;
+        if (el.dataset.prefix) continue;
+        if (el.dataset.atomKind) {
+          const len = Math.max(1, el.textContent?.length ?? 1);
+          if (acc + len >= targetOffset) {
+            const p = el.parentNode;
+            if (p) {
+              const i = Array.from(p.childNodes).indexOf(el);
+              result = { node: p, offset: targetOffset - acc <= len / 2 ? i : i + 1 };
+            }
+            return;
+          }
+          acc += len;
+        } else {
+          walk(el);
+        }
+      }
+    }
+  };
+  walk(root);
+  return result;
+}
+
+interface StyleFrame {
+  id: string;
+  style: "bold" | "italic" | "underline" | "strike" | "color" | "note";
+  cmd: string;
+  color?: string;
+}
+
+interface LineAtom {
+  kind: "word" | "chip";
+  text?: string;
+  chipNode?: Extract<ProseNode, { kind: "math" | "cite" | "ref" }>;
+  styles: StyleFrame[];
+  norm: string;
+  visLen: number;
+  trailingSpace: boolean;
+}
+
+let splitGroupSeq = 0;
+
+function normWord(s: string): string {
+  return s.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, "");
+}
+
+function flattenProseToLineAtoms(
+  nodes: ProseNode[],
+  macros: Record<string, string>,
+  citeMap: Map<string, CiteOption>,
+  labelMap: Map<string, LabelOption>,
+  styles: StyleFrame[] = [],
+  out: LineAtom[] = []
+): LineAtom[] {
+  for (const node of nodes) {
+    if (node.kind === "text") {
+      const flowed = node.text.replace(/\r?\n/g, " ").replace(/ {2,}/g, " ");
+      const parts = flowed.match(/\S+\s*|\s+/g) ?? [];
+      for (const part of parts) {
+        if (/^\s+$/.test(part)) {
+          if (out.length > 0) out[out.length - 1].trailingSpace = true;
+          continue;
+        }
+        const trailingSpace = /\s$/.test(part);
+        const core = part.replace(/\s+$/, "");
+        out.push({
+          kind: "word",
+          text: core,
+          styles: [...styles],
+          norm: normWord(core),
+          visLen: Math.max(1, core.length),
+          trailingSpace,
+        });
+      }
+    } else if (node.kind === "math" || node.kind === "cite" || node.kind === "ref") {
+      const label = node.kind === "cite"
+        ? formatCiteChipLabel(node.keys, node.cmd, citeMap)
+        : node.kind === "ref"
+          ? formatRefChipLabel(node.cmd, node.key, labelMap, true)
+          : renderMathPreviewHtml(node.inner, macros, true).replace(/<[^>]+>/g, "");
+      out.push({
+        kind: "chip",
+        chipNode: node,
+        styles: [...styles],
+        norm: normWord(label),
+        visLen: Math.max(1, label.length),
+        trailingSpace: false,
+      });
+    } else if (node.kind === "style") {
+      const frame: StyleFrame = {
+        id: `sg_${++splitGroupSeq}`,
+        style: node.style,
+        cmd: node.cmd,
+        color: node.color,
+      };
+      flattenProseToLineAtoms(node.children, macros, citeMap, labelMap, [...styles, frame], out);
+    }
+  }
+  return out;
+}
+
+function splitAtomsAcrossPdfLines(atoms: LineAtom[], pdfLines: PdfLineMetric[]): { atoms: LineAtom[]; joinSpace: boolean }[] {
+  const nLines = pdfLines.length;
+  if (nLines <= 1 || atoms.length <= 1) {
+    return [{ atoms, joinSpace: false }];
+  }
+  const cumAtomLen: number[] = [0];
+  for (let i = 0; i < atoms.length; i++) {
+    cumAtomLen.push(cumAtomLen[i] + atoms[i].visLen + (atoms[i].trailingSpace ? 1 : 0));
+  }
+  const totalAtomLen = Math.max(1, cumAtomLen[atoms.length]);
+  const lineLens = pdfLines.map(l => Math.max(1, l.text.trim().length));
+  const totalPdfLen = lineLens.reduce((a, b) => a + b, 0);
+
+  const lineBounds = pdfLines.map(l => {
+    const words = l.text.trim().split(/\s+/).filter(Boolean);
+    const first = normWord(words[0] ?? "");
+    const rawLast = words[words.length - 1] ?? "";
+    const hyphenated = rawLast.endsWith("-") && rawLast.length > 2;
+    const last = normWord(hyphenated ? rawLast.slice(0, -1) : rawLast);
+    return { first, last, hyphenated };
+  });
+
+  const result: { atoms: LineAtom[]; joinSpace: boolean }[] = [];
+  let cursor = 0;
+  let pdfAcc = 0;
+
+  for (let i = 0; i < nLines - 1; i++) {
+    pdfAcc += lineLens[i];
+    const targetAtomPos = (pdfAcc / totalPdfLen) * totalAtomLen;
+    const minSplit = cursor + 1;
+    const maxSplit = Math.max(minSplit, atoms.length - (nLines - 1 - i));
+    let est = minSplit;
+    while (est < maxSplit && cumAtomLen[est] < targetAtomPos) est++;
+
+    const winStart = Math.max(minSplit, est - 10);
+    const winEnd = Math.min(maxSplit, est + 10);
+    const endHint = lineBounds[i].last;
+    const nextHint = lineBounds[i + 1].first;
+
+    let bestK = est;
+    let bestScore = -Infinity;
+    for (let k = winStart; k <= winEnd; k++) {
+      let score = -Math.abs(cumAtomLen[k] - targetAtomPos) * 0.3;
+      const prevAtom = atoms[k - 1];
+      const nextAtom = atoms[k];
+      if (endHint && prevAtom?.norm) {
+        if (prevAtom.norm === endHint) score += 8;
+        else if (prevAtom.norm.endsWith(endHint) || (lineBounds[i].hyphenated && prevAtom.norm.startsWith(endHint))) score += 5;
+      }
+      if (nextHint && nextAtom?.norm) {
+        if (nextAtom.norm === nextHint) score += 8;
+        else if (nextAtom.norm.startsWith(nextHint) || nextHint.startsWith(nextAtom.norm)) score += 5;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestK = k;
+      }
+    }
+
+    const slice = atoms.slice(cursor, bestK);
+    const lastAtom = slice[slice.length - 1];
+    result.push({ atoms: slice, joinSpace: Boolean(lastAtom?.trailingSpace) });
+    cursor = bestK;
+  }
+  result.push({ atoms: atoms.slice(cursor), joinSpace: false });
+  return result;
+}
+
+function createStyleEl(doc: Document, frame: StyleFrame, isFirstOfGroup: boolean, isLastOfGroup: boolean): HTMLElement {
+  let el: HTMLElement;
+  if (frame.style === "bold") {
+    el = doc.createElement("strong");
+    el.dataset.texCmd = "textbf";
+  } else if (frame.style === "italic") {
+    el = doc.createElement("em");
+    el.dataset.texCmd = frame.cmd || "emph";
+  } else if (frame.style === "underline") {
+    el = doc.createElement("u");
+    el.dataset.texCmd = "underline";
+  } else if (frame.style === "strike") {
+    el = doc.createElement("s");
+    el.dataset.texCmd = "sout";
+  } else if (frame.style === "note") {
+    el = doc.createElement("span");
+    el.dataset.texNote = "1";
+    el.style.color = "#dc2626";
+    el.className = cn(isFirstOfGroup && "before:content-['[']", isLastOfGroup && "after:content-[']']");
+  } else {
+    el = doc.createElement("span");
+    el.dataset.texColor = frame.color ?? "";
+    const css = colorCss(frame.color ?? "");
+    if (css) el.style.color = css;
+  }
+  el.dataset.splitGroup = frame.id;
+  return el;
+}
+
+function appendLineAtomsToEl(
+  lineEl: HTMLElement,
+  atoms: LineAtom[],
+  groupSpanRange: Map<string, { firstAtom: LineAtom; lastAtom: LineAtom }>,
+  macros: Record<string, string>,
+  citeMap: Map<string, CiteOption>,
+  labelMap: Map<string, LabelOption>
+) {
+  const doc = lineEl.ownerDocument;
+  let openStack: { frame: StyleFrame; el: HTMLElement }[] = [];
+
+  for (let i = 0; i < atoms.length; i++) {
+    const atom = atoms[i];
+    const isLastInLine = i === atoms.length - 1;
+    let common = 0;
+    while (common < openStack.length && common < atom.styles.length && openStack[common].frame.id === atom.styles[common].id) {
+      common++;
+    }
+    openStack = openStack.slice(0, common);
+    while (openStack.length < atom.styles.length) {
+      const frame = atom.styles[openStack.length];
+      const range = groupSpanRange.get(frame.id);
+      const parent = openStack.length ? openStack[openStack.length - 1].el : lineEl;
+      const isFirst = !range || range.firstAtom === atom;
+      let isLast = !range;
+      if (range) {
+        for (let j = i; j < atoms.length; j++) {
+          if (atoms[j] === range.lastAtom) { isLast = true; break; }
+          if (!atoms[j].styles.some(s => s.id === frame.id)) break;
+        }
+      }
+      const el = createStyleEl(doc, frame, isFirst, isLast);
+      parent.appendChild(el);
+      openStack.push({ frame, el });
+    }
+    const target = openStack.length ? openStack[openStack.length - 1].el : lineEl;
+    if (atom.kind === "word") {
+      target.appendChild(doc.createTextNode((atom.text ?? "") + (!isLastInLine && atom.trailingSpace ? " " : "")));
+    } else if (atom.chipNode) {
+      target.appendChild(createChipElement(doc, atom.chipNode, macros, citeMap, labelMap, true));
+      if (!isLastInLine && atom.trailingSpace) {
+        target.appendChild(doc.createTextNode(" "));
+      }
+    }
+  }
+}
+
+function measureInlineContentWidth(el: HTMLElement): number {
+  const doc = el.ownerDocument;
+  if (!el.firstChild) return 0;
+  const range = doc.createRange();
+  range.selectNodeContents(el);
+  return range.getBoundingClientRect().width;
+}
+
+function unwrapPdfLineContainers(root: HTMLElement) {
+  const doc = root.ownerDocument;
+  const lineDivs = Array.from(root.children).filter(
+    (c): c is HTMLDivElement => c instanceof HTMLElement && c.dataset.pdfLine !== undefined
+  );
+  if (!lineDivs.length) return;
+  const frag = doc.createDocumentFragment();
+  for (let i = 0; i < lineDivs.length; i++) {
+    const div = lineDivs[i];
+    while (div.firstChild) frag.appendChild(div.firstChild);
+    if (div.dataset.joinSpace === "1" && i < lineDivs.length - 1) {
+      frag.appendChild(doc.createTextNode(" "));
+    }
+  }
+  root.innerHTML = "";
+  root.appendChild(frag);
+
+  // Recursively merge adjacent split style elements that originally came from one style node across a line break
+  const mergeSplitSiblings = (container: HTMLElement) => {
+    let node: ChildNode | null = container.firstChild;
+    while (node) {
+      if (node instanceof HTMLElement && node.dataset.splitGroup) {
+        const groupId = node.dataset.splitGroup;
+        let next = node.nextSibling;
+        let midSpace: Text | null = null;
+        if (next && next.nodeType === Node.TEXT_NODE && next.textContent === " ") {
+          midSpace = next as Text;
+          next = next.nextSibling;
+        }
+        if (next instanceof HTMLElement && next.dataset.splitGroup === groupId) {
+          if (midSpace) node.appendChild(midSpace);
+          while (next.firstChild) node.appendChild(next.firstChild);
+          if (node.dataset.texNote === "1") {
+            node.className = "before:content-['['] after:content-[']']";
+          }
+          next.remove();
+          continue;
+        }
+        delete node.dataset.splitGroup;
+        mergeSplitSiblings(node);
+      } else if (node instanceof HTMLElement) {
+        mergeSplitSiblings(node);
+      }
+      node = node.nextSibling;
+    }
+  };
+  mergeSplitSiblings(root);
+  root.normalize();
 }
 
 export function InPlaceParagraphEditor({
@@ -2363,10 +2773,12 @@ export function InPlaceParagraphEditor({
   const editorRef = useRef<HTMLDivElement>(null);
   const lastCommittedRef = useRef<string>(anchor.tex_snippet);
   const debounceTimer = useRef<number | undefined>(undefined);
+  const isLineLockedRef = useRef(false);
 
   const [miniBar, setMiniBar] = useState<{ left: number; top: number } | null>(null);
   const [overflowing, setOverflowing] = useState(false);
   const [letterSpacing, setLetterSpacing] = useState("0em");
+  const [isLineLocked, setIsLineLocked] = useState(false);
   const [activeChip, setActiveChip] = useState<{
     chipId: string;
     kind: "math" | "cite" | "ref";
@@ -2421,31 +2833,140 @@ export function InPlaceParagraphEditor({
     }, 900);
   }
 
+  function unwrapIfLineLocked(preserveSelection = false) {
+    const el = editorRef.current;
+    if (!el || !isLineLockedRef.current) return;
+    const sel = window.getSelection();
+    let startOff = 0;
+    let endOff = 0;
+    const hadSel = Boolean(sel && sel.rangeCount > 0 && el.contains(sel.anchorNode));
+    if (hadSel && sel) {
+      const r = sel.getRangeAt(0);
+      startOff = getCaretTextOffset(el, r.startContainer, r.startOffset);
+      endOff = r.collapsed ? startOff : getCaretTextOffset(el, r.endContainer, r.endOffset);
+    }
+    unwrapPdfLineContainers(el);
+    isLineLockedRef.current = false;
+    setIsLineLocked(false);
+    // Calibrate flowing letter-spacing cleanly right on unwrap
+    const targetH = targetFitLinesPx + lineHeightPx * 0.4;
+    let chosen = "0em";
+    for (const ls of ["0em", "-0.008em", "-0.015em", "-0.022em", "-0.03em", "-0.036em", "-0.04em"]) {
+      el.style.letterSpacing = ls;
+      chosen = ls;
+      if (el.scrollHeight <= targetH) break;
+    }
+    setLetterSpacing(chosen);
+    if (hadSel && sel) {
+      if (preserveSelection && endOff > startOff) {
+        const sp = resolveOffsetPosition(el, startOff);
+        const ep = resolveOffsetPosition(el, endOff);
+        if (sp && ep) {
+          const nr = el.ownerDocument.createRange();
+          nr.setStart(sp.node, sp.offset);
+          nr.setEnd(ep.node, ep.offset);
+          sel.removeAllRanges();
+          sel.addRange(nr);
+        }
+      } else {
+        placeCaretAtTextOffset(el, startOff);
+      }
+    }
+  }
+
   useLayoutEffect(() => {
     const el = editorRef.current;
     if (!el) return;
     const parsed = parseProseNodes(anchor.tex_snippet);
     el.innerHTML = "";
-    if (anchor.prefix_text) {
+    const makePrefixSpan = () => {
       const pfx = el.ownerDocument.createElement("span");
       pfx.contentEditable = "false";
       pfx.dataset.prefix = "1";
       pfx.className = "inline select-none opacity-80";
       pfx.style.fontWeight = (anchor.prefix_weight ?? anchor.font_weight) === "bold" ? "700" : "400";
       pfx.style.fontStyle = (anchor.prefix_style ?? "normal") === "italic" ? "italic" : "normal";
-      pfx.textContent = anchor.prefix_text;
-      el.appendChild(pfx);
+      pfx.textContent = anchor.prefix_text ?? "";
+      return pfx;
+    };
+
+    const pdfLines = anchor.pdf_lines;
+    if (pdfLines && pdfLines.length >= 1) {
+      const atoms = flattenProseToLineAtoms(parsed.nodes, macros, citeMap, labelMap);
+      const groupSpanRange = new Map<string, { firstAtom: LineAtom; lastAtom: LineAtom }>();
+      for (const atom of atoms) {
+        for (const sf of atom.styles) {
+          const existing = groupSpanRange.get(sf.id);
+          if (!existing) groupSpanRange.set(sf.id, { firstAtom: atom, lastAtom: atom });
+          else existing.lastAtom = atom;
+        }
+      }
+      const lineBuckets = splitAtomsAcrossPdfLines(atoms, pdfLines);
+      const fontSizePx = anchor.font_size_bp * scale;
+      for (let i = 0; i < pdfLines.length; i++) {
+        const metric = pdfLines[i];
+        const bucket = lineBuckets[i] ?? { atoms: [], joinSpace: false };
+        const lineDiv = el.ownerDocument.createElement("div");
+        lineDiv.dataset.pdfLine = String(i);
+        if (bucket.joinSpace) lineDiv.dataset.joinSpace = "1";
+        const lineLeftPx = (metric.x0_bp - x0) * scale;
+        const lineTopBp = metric.baseline_y_bp - (0.5 * anchor.line_height_bp + 0.3375 * anchor.font_size_bp);
+        const lineTopPx = (lineTopBp - alignedTopBp) * scale;
+        const lineWidthPx = Math.max(8, metric.width_bp * scale);
+        lineDiv.style.position = "absolute";
+        lineDiv.style.left = `${lineLeftPx}px`;
+        lineDiv.style.top = `${lineTopPx}px`;
+        lineDiv.style.width = `${lineWidthPx}px`;
+        lineDiv.style.height = `${lineHeightPx}px`;
+        lineDiv.style.lineHeight = `${lineHeightPx}px`;
+        lineDiv.style.whiteSpace = "nowrap";
+        lineDiv.style.textIndent = "0px";
+        lineDiv.style.textAlign = "left";
+        if (i === 0 && anchor.prefix_text) lineDiv.appendChild(makePrefixSpan());
+        appendLineAtomsToEl(lineDiv, bucket.atoms, groupSpanRange, macros, citeMap, labelMap);
+        el.appendChild(lineDiv);
+
+        // 1-shot per-line width calibration (word-spacing + letter-spacing)
+        const natW = measureInlineContentWidth(lineDiv);
+        const diff = lineWidthPx - natW;
+        if (natW > 12 && Math.abs(diff) > 0.5 && lineWidthPx > 20) {
+          const txt = lineDiv.textContent ?? "";
+          const spaces = (txt.match(/ /g) ?? []).length;
+          if (diff > 0 && spaces >= 2) {
+            const ws = Math.min(fontSizePx * 0.55, diff / spaces);
+            lineDiv.style.wordSpacing = `${ws.toFixed(3)}px`;
+          } else if (diff < 0) {
+            let remaining = diff;
+            if (spaces >= 1) {
+              const ws = Math.max(-fontSizePx * 0.12, remaining / spaces);
+              lineDiv.style.wordSpacing = `${ws.toFixed(3)}px`;
+              remaining = lineWidthPx - measureInlineContentWidth(lineDiv);
+            }
+            if (remaining < -0.5 && txt.length > 3) {
+              const lsPx = Math.max(-fontSizePx * 0.045, remaining / txt.length);
+              lineDiv.style.letterSpacing = `${lsPx.toFixed(3)}px`;
+            }
+          }
+        }
+      }
+      isLineLockedRef.current = true;
+      setIsLineLocked(true);
+      lastCommittedRef.current = serializeChildNodes(el);
+    } else {
+      if (anchor.prefix_text) el.appendChild(makePrefixSpan());
+      appendProseNodesToDom(el, parsed.nodes, macros, citeMap, labelMap, true);
+      isLineLockedRef.current = false;
+      setIsLineLocked(false);
+      lastCommittedRef.current = serializeChildNodes(el);
+      let chosenSpacing = "0em";
+      const targetH = targetFitLinesPx + lineHeightPx * 0.4;
+      for (const ls of ["0em", "-0.008em", "-0.015em", "-0.022em", "-0.03em", "-0.036em", "-0.04em"]) {
+        el.style.letterSpacing = ls;
+        chosenSpacing = ls;
+        if (el.scrollHeight <= targetH) break;
+      }
+      setLetterSpacing(chosenSpacing);
     }
-    appendProseNodesToDom(el, parsed.nodes, macros, citeMap, labelMap, true);
-    lastCommittedRef.current = serializeChildNodes(el);
-    let chosenSpacing = "0em";
-    const targetH = targetFitLinesPx + lineHeightPx * 0.4;
-    for (const ls of ["0em", "-0.008em", "-0.015em", "-0.022em", "-0.03em", "-0.036em", "-0.04em"]) {
-      el.style.letterSpacing = ls;
-      chosenSpacing = ls;
-      if (el.scrollHeight <= targetH) break;
-    }
-    setLetterSpacing(chosenSpacing);
     el.focus();
     placeCaretAtTextOffset(el, anchor.caret_text_offset ?? 0);
     checkOverflow();
@@ -2497,8 +3018,10 @@ export function InPlaceParagraphEditor({
 
   function applySelectionFormat(action: "bold" | "italic" | "underline" | "strike" | "clear" | { color: string }) {
     const root = editorRef.current;
+    if (!root) return;
+    if (isLineLockedRef.current) unwrapIfLineLocked(true);
     const sel = window.getSelection();
-    if (!root || !sel || sel.isCollapsed || sel.rangeCount === 0 || !root.contains(sel.anchorNode) || !root.contains(sel.focusNode)) return;
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0 || !root.contains(sel.anchorNode) || !root.contains(sel.focusNode)) return;
     const range = sel.getRangeAt(0);
     if (action === "clear") {
       const ancestor = findStyleAncestor(root, range.commonAncestorContainer, el =>
@@ -2592,6 +3115,7 @@ export function InPlaceParagraphEditor({
 
   function updateChipTex(replacement: string) {
     if (!activeChip) return;
+    if (isLineLockedRef.current) unwrapIfLineLocked(false);
     const el = findChipEl(activeChip.chipId);
     if (!el) return;
     const parsed = parseProseNodes(replacement);
@@ -2728,6 +3252,7 @@ export function InPlaceParagraphEditor({
         spellCheck={false}
         aria-label="段落原位编辑"
         onInput={() => {
+          if (isLineLockedRef.current) unwrapIfLineLocked(false);
           checkOverflow();
           scheduleCommit();
         }}
@@ -2764,16 +3289,17 @@ export function InPlaceParagraphEditor({
           fontFamily: '"Times New Roman", Times, Georgia, serif',
           fontSize: `${anchor.font_size_bp * scale}px`,
           lineHeight: `${lineHeightPx}px`,
-          letterSpacing,
+          minHeight: `${alignedHeightBp * scale}px`,
+          letterSpacing: isLineLocked ? undefined : letterSpacing,
           fontWeight: anchor.font_weight === "bold" ? 700 : 400,
           fontStyle: anchor.font_style === "italic" ? "italic" : "normal",
-          textIndent: anchor.first_line_indent_bp > 0.5 ? `${anchor.first_line_indent_bp * scale}px` : undefined,
-          textAlign: anchor.text_align ?? "justify",
-          textAlignLast: (anchor.text_align ?? "justify") === "center" ? "center" : "left",
+          textIndent: !isLineLocked && anchor.first_line_indent_bp > 0.5 ? `${anchor.first_line_indent_bp * scale}px` : undefined,
+          textAlign: isLineLocked ? "left" : (anchor.text_align ?? "justify"),
+          textAlignLast: isLineLocked ? "left" : ((anchor.text_align ?? "justify") === "center" ? "center" : "left"),
         }}
         className={cn(
-          "m-0 size-full bg-white p-0 text-[#111] whitespace-pre-wrap break-words outline-none select-text [&_sup]:leading-none [&_sub]:leading-none",
-          overflowing && "shadow-[0_4px_14px_rgba(0,0,0,0.08)]"
+          "relative m-0 size-full bg-white p-0 text-[#111] whitespace-pre-wrap break-words outline-none select-text [&_sup]:leading-none [&_sub]:leading-none",
+          !isLineLocked && overflowing && "shadow-[0_4px_14px_rgba(0,0,0,0.08)]"
         )}
       />
 

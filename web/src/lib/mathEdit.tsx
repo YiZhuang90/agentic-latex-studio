@@ -717,7 +717,9 @@ function renderNodesToHtml(nodes: MathNode[], compact = false): string {
         return `<span class="inline-flex flex-col items-center align-middle leading-none mx-0.5 text-[0.82em]"><span class="px-0.5">${renderNodesToHtml(node.num, compact)}</span><span class="h-px w-full bg-current opacity-80 my-[1px]"></span><span class="px-0.5">${renderNodesToHtml(node.den, compact)}</span></span>`;
       case "sqrt": {
         const idx = node.index ? `<sup class="text-[0.65em] mr-[1px]">${renderNodesToHtml(node.index, compact)}</sup>` : "";
-        return `<span class="inline-flex items-baseline whitespace-nowrap">${idx}<span>√</span><span class="border-t border-current px-0.5">${renderNodesToHtml(node.body, compact)}</span></span>`;
+        return compact
+          ? `${idx}<span class="not-italic">√</span><span style="border-top:0.8px solid currentColor;padding:0 0.04em">${renderNodesToHtml(node.body, compact)}</span>`
+          : `<span class="inline-flex items-baseline whitespace-nowrap">${idx}<span>√</span><span class="border-t border-current px-0.5">${renderNodesToHtml(node.body, compact)}</span></span>`;
       }
       case "style":
         return `<span class="${styleClassFor(node.cmd)}">${renderNodesToHtml(node.body, compact)}</span>`;

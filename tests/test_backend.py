@@ -2381,6 +2381,7 @@ class PDFTests(TemporaryCase):
         tex.write_text(
             "\\documentclass{article}\n"
             "\\newcommand{\\Rey}{\\mathit{Re}}\n"
+            "\\newcommand{\\De}{\\mathit{De}}\n"
             "\\newcommand{\\aff}[1]{$^{#1}$}\n"
             "\\title{Centered Article Title}\n"
             "\\author{Test Author\\aff{1}}\n"
@@ -2388,8 +2389,8 @@ class PDFTests(TemporaryCase):
             "\\begin{document}\n"
             "\\maketitle\n"
             "\\section{Introduction Heading}\n"
-            "First paragraph line one discusses turbulent puffs in a pipe.\n"
-            "Second line of the same paragraph cites \\cite{hof2008} at $\\Rey = 2040$.\n"
+            "First paragraph line one discusses turbulent puffs in a pipe with $\\De = \\Rey\\sqrt{\\delta} \\approx 12$.\n"
+            "Second line of the same paragraph cites \\cite{hof2008} at $\\Rey = 2040$ across long curved pipes.\n"
             "% standalone remark boundary\n"
             "Third line starts a separate block after comment.\n\n"
             "\\begin{equation}\n"
@@ -2432,7 +2433,7 @@ class PDFTests(TemporaryCase):
         self.assertFalse(res_p.get("isError"), res_p)
         pa = res_p["structuredContent"]
         self.assertTrue(pa["direct_editable"], pa)
-        self.assertEqual(pa["line"], 10)
+        self.assertEqual(pa["line"], 11)
         self.assertIn("First paragraph line one discusses turbulent puffs", pa["tex_snippet"])
         self.assertIn("Second line of the same paragraph", pa["tex_snippet"])
         self.assertNotIn("Introduction Heading", pa["tex_snippet"])
@@ -2445,6 +2446,13 @@ class PDFTests(TemporaryCase):
         self.assertGreater(pa["first_baseline_y_bp"], pa["paragraph_box_bp"][1])
         self.assertGreaterEqual(pa["font_ascent_bp"], pa["font_size_bp"] * 0.55)
         self.assertGreaterEqual(pa["line_count"], 2)
+        self.assertEqual(len(pa["pdf_lines"]), pa["line_count"])
+        for pl in pa["pdf_lines"]:
+            self.assertIn("text", pl)
+            self.assertGreater(pl["width_bp"], 20.0, f"Unexpected phantom stub in pdf_lines: {pl}")
+            self.assertNotEqual(pl["text"].strip(), "√", f"Phantom sqrt radical leaked into pdf_lines: {pa['pdf_lines']}")
+            self.assertAlmostEqual(pl["x1_bp"] - pl["x0_bp"], pl["width_bp"], delta=0.05)
+            self.assertGreater(pl["baseline_y_bp"], pl["y0_bp"])
         self.assertGreater(pa["last_line_width_ratio"], 0.0)
         self.assertLessEqual(pa["last_line_width_ratio"], 1.0)
         self.assertGreater(pa["caret_text_offset"], 10)

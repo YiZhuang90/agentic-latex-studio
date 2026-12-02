@@ -2811,7 +2811,38 @@ def _extract_pdf_lines_fast(pdf_bytes: bytes, page_num: int) -> tuple[list[dict]
                 continue
         merged.append(ln)
 
-    return merged, margin_lines, pw, ph, body_x0, body_x1
+    # Drop/absorb tiny floating inline math glyph stubs (e.g. TeX \sqrt radical '√' floating above its host line)
+    cleaned: list[dict] = []
+    n_merged = len(merged)
+    for idx, ln in enumerate(merged):
+        lx0, ly0, lx1, ly1 = ln["bbox"]
+        lw = lx1 - lx0
+        txt = ln["text"]
+        if lw <= 20.0 and len(txt) <= 3:
+            has_letters = bool(re.search(r"[A-Za-z]", txt))
+            is_math_stub = False
+            for j in range(max(0, idx - 3), min(n_merged, idx + 4)):
+                if j == idx:
+                    continue
+                other = merged[j]
+                ox0, oy0, ox1, oy1 = other["bbox"]
+                if (ox1 - ox0) < 80.0 or len(other["text"]) < 12:
+                    continue
+                if lx0 < (ox0 - 2.0) or lx1 > (ox1 + 2.0):
+                    continue
+                if has_letters and (lx0 - ox0) <= 14.0:
+                    continue
+                ofs = other["font_size"]
+                v_near = (ly0 <= oy1 + ofs * 0.45) and (ly1 >= oy0 - ofs * 0.45)
+                b_near = abs(ln["baseline_y"] - other["baseline_y"]) <= max(10.0, ofs * 0.95)
+                if v_near and b_near:
+                    is_math_stub = True
+                    break
+            if is_math_stub:
+                continue
+        cleaned.append(ln)
+
+    return cleaned, margin_lines, pw, ph, body_x0, body_x1
 
 
 def _find_enclosing_scoped_command(full_text: str, line_start_off: int, line_end_off: int) -> tuple[int, int, str] | None:
@@ -3219,6 +3250,7 @@ def resolve_paragraph_edit_anchor(
             "font_weight": "normal",
             "font_style": "normal",
             "text_align": "justify",
+            "pdf_lines": [],
             "available_cites": [],
             "available_labels": [],
             "math_macros": {},
@@ -3556,13 +3588,13 @@ def resolve_paragraph_edit_anchor(
     else:
         text_align = "justify"
 
-    # 8. Exact first_line_indent_bp, paragraph_box_bp, and last_line_width_ratio (#154, #161)
+    # 8. Exact first_line_indent_bp, paragraph_box_bp, last_line_width_ratio, and pdf_lines (#154, #161, #168)
     is_continuation = is_page_slice and (span_start > para_start)
-    if text_align == "center" or block_kind in ("heading", "title"):
+    if block_kind in ("heading", "title") or (text_align == "center" and line_count == 1):
         first_line_indent_bp = 0.0
         px0 = min(px0, col_x0)
         px1 = max(px1, col_x1)
-    elif is_continuation or block_kind == "caption":
+    elif text_align == "center" or is_continuation or block_kind == "caption":
         first_line_indent_bp = 0.0
     elif line_count >= 2:
         body_left = min(ln["bbox"][0] for ln in para_lines[1:])
@@ -3577,6 +3609,18 @@ def resolve_paragraph_edit_anchor(
         else:
             first_line_indent_bp = 0.0
 
+    pdf_lines = [
+        {
+            "text": ln["text"],
+            "x0_bp": round(float(ln["bbox"][0]), 2),
+            "x1_bp": round(float(ln["bbox"][2]), 2),
+            "y0_bp": round(float(ln["bbox"][1]), 2),
+            "y1_bp": round(float(ln["bbox"][3]), 2),
+            "baseline_y_bp": round(float(ln["baseline_y"]), 2),
+            "width_bp": round(max(0.0, float(ln["bbox"][2]) - float(ln["bbox"][0])), 2),
+        }
+        for ln in para_lines
+    ]
     paragraph_box_bp = [round(px0, 2), round(py0, 2), round(px1, 2), round(py1, 2)]
     last_ln_w = max(0.0, para_lines[-1]["bbox"][2] - para_lines[-1]["bbox"][0])
     last_line_width_ratio = round(max(0.0, min(1.0, last_ln_w / max(1.0, px1 - px0))), 3)
@@ -3630,6 +3674,7 @@ def resolve_paragraph_edit_anchor(
         "font_weight": font_weight,
         "font_style": font_style,
         "text_align": text_align,
+        "pdf_lines": pdf_lines,
         "available_cites": inv.get("available_cites") or _format_available_cites(bib_map),
         "available_labels": inv.get("available_labels") or _format_available_labels(label_map),
         "math_macros": macros,
