@@ -2703,8 +2703,35 @@ def _median_float(values: list[float], default: float) -> float:
     return s[mid] if len(s) % 2 == 1 else (s[mid - 1] + s[mid]) * 0.5
 
 
+def _build_char_xs_bp(line_info: dict) -> list[float]:
+    """Build monotonic per-character x-edges (len == len(text) + 1) rounded to 0.01 bp."""
+    txt = line_info.get("text") or ""
+    n = len(txt)
+    lx0 = round(float(line_info["bbox"][0]), 2)
+    lx1 = round(float(line_info["bbox"][2]), 2)
+    if n == 0:
+        return [lx0]
+    cboxes = line_info.get("char_boxes") or []
+    if len(cboxes) == n:
+        cur = round(float(cboxes[0][1]), 2)
+        xs = [cur]
+        for i in range(1, n):
+            nx = round(float(cboxes[i][1]), 2)
+            if nx < cur:
+                nx = cur
+            xs.append(nx)
+            cur = nx
+        end_x = round(max(float(cboxes[-1][2]), lx1), 2)
+        if end_x < cur:
+            end_x = cur
+        xs.append(end_x)
+        return xs
+    step = (lx1 - lx0) / max(1, n)
+    return [round(lx0 + step * i, 2) for i in range(n + 1)]
+
+
 def _extract_pdf_lines_fast(pdf_bytes: bytes, page_num: int) -> tuple[list[dict], list[dict], float, float, float, float]:
-    """Extract prose lines + lineno margin stubs using flags=0 (ZERO image decoding)."""
+    """Extract prose lines + exact char boxes + lineno margin stubs using rawdict flags=0 (ZERO image decoding)."""
     import pymupdf as fitz
 
     with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
@@ -2712,7 +2739,7 @@ def _extract_pdf_lines_fast(pdf_bytes: bytes, page_num: int) -> tuple[list[dict]
             return [], [], 612.0, 792.0, 61.2, 550.8
         page = doc[page_num - 1]
         pw, ph = float(page.rect.width), float(page.rect.height)
-        data = page.get_text("dict", flags=0)
+        data = page.get_text("rawdict", flags=0)
 
     raw_lines: list[dict] = []
     wide_x0s: list[float] = []
@@ -2722,9 +2749,46 @@ def _extract_pdf_lines_fast(pdf_bytes: bytes, page_num: int) -> tuple[list[dict]
             continue
         for ln in blk.get("lines", ()):
             spans = ln.get("spans") or []
-            txt = "".join(s.get("text", "") for s in spans).strip()
-            if not txt:
+            raw_cboxes: list[tuple[str, float, float]] = []
+            for sp in spans:
+                chars = sp.get("chars")
+                if chars is not None:
+                    sp_parts: list[str] = []
+                    sp_bb = sp.get("bbox") or ln["bbox"]
+                    for ch in chars:
+                        c = ch.get("c") or ""
+                        if not c:
+                            continue
+                        sp_parts.append(c)
+                        cb = ch.get("bbox") or sp_bb
+                        cx0, cx1 = float(cb[0]), float(cb[2])
+                        if len(c) == 1:
+                            raw_cboxes.append((c, cx0, cx1))
+                        else:
+                            step = (cx1 - cx0) / len(c)
+                            for k, ch_u in enumerate(c):
+                                raw_cboxes.append((ch_u, cx0 + step * k, cx0 + step * (k + 1)))
+                    sp["text"] = "".join(sp_parts)
+                else:
+                    st = sp.get("text", "")
+                    if st:
+                        sb = sp.get("bbox") or ln["bbox"]
+                        sx0, sx1 = float(sb[0]), float(sb[2])
+                        step = (sx1 - sx0) / len(st)
+                        for k, ch_u in enumerate(st):
+                            raw_cboxes.append((ch_u, sx0 + step * k, sx0 + step * (k + 1)))
+
+            raw_txt = "".join(item[0] for item in raw_cboxes)
+            if not raw_txt.strip():
                 continue
+            lead = 0
+            while lead < len(raw_cboxes) and raw_cboxes[lead][0].isspace():
+                lead += 1
+            trail = len(raw_cboxes)
+            while trail > lead and raw_cboxes[trail - 1][0].isspace():
+                trail -= 1
+            cboxes = raw_cboxes[lead:trail]
+            txt = "".join(item[0] for item in cboxes)
             bbox = [float(v) for v in ln["bbox"]]
             w = bbox[2] - bbox[0]
             if w >= pw * 0.35 and len(txt) >= 20:
@@ -2750,6 +2814,7 @@ def _extract_pdf_lines_fast(pdf_bytes: bytes, page_num: int) -> tuple[list[dict]
             raw_lines.append({
                 "bbox": bbox,
                 "text": txt,
+                "char_boxes": cboxes,
                 "spans": spans,
                 "block_idx": b_idx,
                 "font_size": fsize,
@@ -2786,18 +2851,21 @@ def _extract_pdf_lines_fast(pdf_bytes: bytes, page_num: int) -> tuple[list[dict]
     for ln in prose_lines:
         if merged:
             prev = merged[-1]
-            dx = ln["bbox"][0] - prev["bbox"][2]
+            prev_x1 = prev["bbox"][2]
+            dx = ln["bbox"][0] - prev_x1
             same_base = abs(ln["baseline_y"] - prev["baseline_y"]) <= 2.5
             same_size = abs(ln["font_size"] - prev["font_size"]) <= 2.5
-            is_short_prefix = len(prev["text"]) <= 18 and (prev["bbox"][2] - prev["bbox"][0]) <= 95.0
+            is_short_prefix = len(prev["text"]) <= 18 and (prev_x1 - prev["bbox"][0]) <= 95.0
             max_gap = max(24.0, prev["font_size"] * 1.8) if is_short_prefix else 10.0
             if same_base and same_size and -2.0 <= dx <= max_gap:
                 sep = " " if (dx > 1.0 and not prev["text"].endswith(" ") and not ln["text"].startswith(" ")) else ""
                 prev["text"] = prev["text"] + sep + ln["text"]
+                sep_cbox = [(" ", prev_x1, ln["bbox"][0])] if sep else []
+                prev["char_boxes"] = list(prev["char_boxes"]) + sep_cbox + list(ln["char_boxes"])
                 prev["bbox"] = [
                     min(prev["bbox"][0], ln["bbox"][0]),
                     min(prev["bbox"][1], ln["bbox"][1]),
-                    max(prev["bbox"][2], ln["bbox"][2]),
+                    max(prev_x1, ln["bbox"][2]),
                     max(prev["bbox"][3], ln["bbox"][3]),
                 ]
                 spacer = [{
@@ -2805,7 +2873,7 @@ def _extract_pdf_lines_fast(pdf_bytes: bytes, page_num: int) -> tuple[list[dict]
                     "size": prev["font_size"],
                     "font": "",
                     "flags": 0,
-                    "bbox": [prev["bbox"][2], prev["bbox"][1], ln["bbox"][0], prev["bbox"][3]],
+                    "bbox": [prev_x1, prev["bbox"][1], ln["bbox"][0], prev["bbox"][3]],
                 }] if sep else []
                 prev["spans"] = list(prev["spans"]) + spacer + list(ln["spans"])
                 continue
@@ -3242,6 +3310,8 @@ def resolve_paragraph_edit_anchor(
             "last_line_width_ratio": 0.0,
             "first_line_indent_bp": 0.0,
             "caret_text_offset": 0,
+            "clicked_line_index": 0,
+            "clicked_char_in_line": 0,
             "is_page_slice": False,
             "block_kind": "prose",
             "prefix_text": "",
@@ -3618,6 +3688,7 @@ def resolve_paragraph_edit_anchor(
             "y1_bp": round(float(ln["bbox"][3]), 2),
             "baseline_y_bp": round(float(ln["baseline_y"]), 2),
             "width_bp": round(max(0.0, float(ln["bbox"][2]) - float(ln["bbox"][0])), 2),
+            "char_xs_bp": _build_char_xs_bp(ln),
         }
         for ln in para_lines
     ]
@@ -3625,10 +3696,17 @@ def resolve_paragraph_edit_anchor(
     last_ln_w = max(0.0, para_lines[-1]["bbox"][2] - para_lines[-1]["bbox"][0])
     last_line_width_ratio = round(max(0.0, min(1.0, last_ln_w / max(1.0, px1 - px0))), 3)
 
-    # 9. Compute caret_text_offset relative to the visible editable text (after prefix_text)
-    rel_clicked = clicked_idx - top_i
-    prefix_len_lines = sum(len(para_lines[k]["text"]) + 1 for k in range(rel_clicked))
-    caret_text_offset = max(0, prefix_len_lines + char_in_line)
+    # 9. Compute clicked_line_index, sub-pixel snapped clicked_char_in_line, and caret_text_offset (#179)
+    clicked_line_index = max(0, min(len(pdf_lines) - 1, clicked_idx - top_i))
+    clicked_xs = pdf_lines[clicked_line_index]["char_xs_bp"]
+    min_char_k = min(len(clicked_xs) - 1, len(prefix_text)) if (clicked_line_index == 0 and prefix_text) else 0
+    clicked_char_in_line = min(
+        range(min_char_k, len(clicked_xs)),
+        key=lambda k: abs(clicked_xs[k] - x_bp),
+    )
+
+    prefix_len_lines = sum(len(para_lines[k]["text"]) + 1 for k in range(clicked_line_index))
+    caret_text_offset = max(0, prefix_len_lines + clicked_char_in_line)
     if clicked_word and clicked_word.strip():
         cw = clicked_word.strip()
         best_pos = None
@@ -3666,6 +3744,8 @@ def resolve_paragraph_edit_anchor(
         "last_line_width_ratio": last_line_width_ratio,
         "first_line_indent_bp": first_line_indent_bp,
         "caret_text_offset": caret_text_offset,
+        "clicked_line_index": clicked_line_index,
+        "clicked_char_in_line": clicked_char_in_line,
         "is_page_slice": is_page_slice,
         "block_kind": block_kind,
         "prefix_text": prefix_text,

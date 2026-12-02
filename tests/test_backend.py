@@ -2453,6 +2453,19 @@ class PDFTests(TemporaryCase):
             self.assertNotEqual(pl["text"].strip(), "√", f"Phantom sqrt radical leaked into pdf_lines: {pa['pdf_lines']}")
             self.assertAlmostEqual(pl["x1_bp"] - pl["x0_bp"], pl["width_bp"], delta=0.05)
             self.assertGreater(pl["baseline_y_bp"], pl["y0_bp"])
+            cxs = pl["char_xs_bp"]
+            self.assertEqual(len(cxs), len(pl["text"]) + 1)
+            self.assertTrue(all(cxs[i] <= cxs[i + 1] for i in range(len(cxs) - 1)))
+        self.assertGreaterEqual(pa["clicked_line_index"], 0)
+        self.assertLess(pa["clicked_line_index"], pa["line_count"])
+        clicked_pl = pa["pdf_lines"][pa["clicked_line_index"]]
+        self.assertGreaterEqual(pa["clicked_char_in_line"], 0)
+        self.assertLess(pa["clicked_char_in_line"], len(clicked_pl["char_xs_bp"]))
+        self.assertAlmostEqual(
+            clicked_pl["char_xs_bp"][pa["clicked_char_in_line"]],
+            (r_para.x0 + r_para.x1) * 0.5,
+            delta=6.0,
+        )
         self.assertGreater(pa["last_line_width_ratio"], 0.0)
         self.assertLessEqual(pa["last_line_width_ratio"], 1.0)
         self.assertGreater(pa["caret_text_offset"], 10)

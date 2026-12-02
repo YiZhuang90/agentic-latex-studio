@@ -335,8 +335,10 @@ function Studio() {
     anchor: ParagraphEditAnchor;
   }>();
   const [inPlaceSync, setInPlaceSync] = useState<"idle" | "saving" | "synced" | "error">("idle");
+  const [inPlaceRenderedSeq, setInPlaceRenderedSeq] = useState(0);
   const inPlaceSeq = useRef(0);
   const inPlaceLiveRef = useRef<{ file: string; span: [number, number]; sha: string; tex: string } | null>(null);
+  const inPlacePendingRenderRef = useRef<{ page: number; fromBuildId: string | null } | null>(null);
   const inPlaceChain = useRef<Promise<void>>(Promise.resolve());
   const [selectedFigureId, setSelectedFigureId] = useState<string>();
   const [draggingFigure, setDraggingFigure] = useState(false);
@@ -1720,7 +1722,10 @@ function Studio() {
     if (!doc) return;
     const texPath = doc.tex_path;
     const curShowRemarks = showRemarks;
+    const activePage = inPlacePara?.page;
+    const fromBuildId = doc.build_id;
     setInPlaceSync("saving");
+    if (activePage) inPlacePendingRenderRef.current = { page: activePage, fromBuildId };
     inPlaceChain.current = inPlaceChain.current.then(async () => {
       const live = inPlaceLiveRef.current;
       if (!live || nextTex === live.tex) return;
@@ -2368,6 +2373,11 @@ function Studio() {
                     if (renderedBuildId !== prev.fromBuildId || renderedFp !== prev.fromPageFp) return undefined;
                     return prev;
                   });
+                  const pendingPara = inPlacePendingRenderRef.current;
+                  if (pendingPara && pendingPara.page === renderedPage && renderedBuildId !== pendingPara.fromBuildId) {
+                    inPlacePendingRenderRef.current = null;
+                    setInPlaceRenderedSeq(s => s + 1);
+                  }
                 }}
                 onClickProse={handleClickProse}
                 onSelectFigure={fig => {
@@ -2868,18 +2878,24 @@ function Studio() {
                     pageWidthPx={base * zoom}
                     disabled={working}
                     syncStatus={inPlaceSync}
+                    renderedAfterSyncSeq={inPlaceRenderedSeq}
                     onCommit={commitInPlacePara}
                     onClose={() => {
+                      inPlacePendingRenderRef.current = null;
                       setInPlacePara(undefined);
                       setInPlaceSync("idle");
                     }}
-                    onContextMenu={e => {
+                    onDissolveToStageA={caretBp => {
+                      if (!doc?.build_id) return;
+                      handleClickProse({ page: target, x_bp: caretBp.x_bp, y_bp: caretBp.y_bp, clicked_word: "" });
+                    }}
+                    onContextMenu={(e, caretBp) => {
                       e.preventDefault();
                       e.stopPropagation();
                       openContextMenu({
                         page: target,
-                        x_bp: pageInPlace.x_bp,
-                        y_bp: pageInPlace.y_bp,
+                        x_bp: caretBp?.x_bp ?? pageInPlace.x_bp,
+                        y_bp: caretBp?.y_bp ?? pageInPlace.y_bp,
                         clientX: e.clientX,
                         clientY: e.clientY,
                       });

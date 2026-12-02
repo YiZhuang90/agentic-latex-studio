@@ -47,6 +47,7 @@ export interface PdfLineMetric {
   y1_bp: number;
   baseline_y_bp: number;
   width_bp: number;
+  char_xs_bp?: number[];
 }
 export interface ParagraphEditAnchor {
   direct_editable: boolean;
@@ -58,6 +59,8 @@ export interface ParagraphEditAnchor {
   tex_snippet: string;
   paragraph_box_bp: BBox;
   pdf_lines?: PdfLineMetric[];
+  clicked_line_index?: number;
+  clicked_char_in_line?: number;
   first_baseline_y_bp?: number;
   font_ascent_bp?: number;
   font_size_bp: number;
