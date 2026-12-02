@@ -1,5 +1,5 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
-import { AlertCircle, Atom, BookOpen, CheckCircle2, ChevronLeft, ChevronRight, FolderOpen, FolderPlus, Info, Maximize, MessageSquarePlus, Minus, PencilLine, Plus, RefreshCw, Scan, Search, Sparkles, X } from "lucide-react";
+import { AlertCircle, Atom, BookOpen, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, FolderOpen, FolderPlus, Info, Maximize, MessageSquarePlus, Minus, PencilLine, Plus, RefreshCw, Scan, Search, Sparkles, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { z } from "zod/v4";
@@ -294,6 +294,11 @@ function Studio() {
   const [proofreadLoading, setProofreadLoading] = useState(false);
   const [proofreadRunning, setProofreadRunning] = useState(false);
   const [ignoredProofreadIds, setIgnoredProofreadIds] = useState<Set<string>>(() => new Set());
+  const [readonlyNoticesOpen, setReadonlyNoticesOpen] = useState(false);
+  const [checkpointSavedFlash, setCheckpointSavedFlash] = useState(false);
+  const checkpointFlashTimer = useRef<number | undefined>(undefined);
+  const drawerTabsRef = useRef<HTMLDivElement>(null);
+  const [drawerPill, setDrawerPill] = useState<{ left: number; width: number; ready: boolean }>({ left: 0, width: 0, ready: false });
   const proofreadSeq = useRef(0);
   const proofreadJobSeq = useRef(0);
   const [query, setQuery] = useState("");
@@ -963,6 +968,9 @@ function Studio() {
       });
       setHistory({ path, data });
       setCheckpointLabel("");
+      setCheckpointSavedFlash(true);
+      window.clearTimeout(checkpointFlashTimer.current);
+      checkpointFlashTimer.current = window.setTimeout(() => setCheckpointSavedFlash(false), 1500);
       await refresh();
     });
   }
@@ -1304,6 +1312,30 @@ function Studio() {
     + agentWarnings.length
     + activeProofreadIssues.length;
 
+  useLayoutEffect(() => {
+    const container = drawerTabsRef.current;
+    if (!container || !drawer) {
+      setDrawerPill(prev => (prev.ready ? { ...prev, ready: false } : prev));
+      return;
+    }
+    const measure = () => {
+      const activeEl = container.querySelector<HTMLElement>('[data-drawer-tab-active="true"]');
+      if (!activeEl) {
+        setDrawerPill(prev => (prev.ready ? { ...prev, ready: false } : prev));
+        return;
+      }
+      const left = activeEl.offsetLeft;
+      const width = activeEl.offsetWidth;
+      setDrawerPill(prev => (prev.left === left && prev.width === width && prev.ready ? prev : { left, width, ready: true }));
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(container);
+    return () => ro.disconnect();
+  }, [drawer, tab, pending.length, actionableDiagCount]);
+
+  useEffect(() => () => window.clearTimeout(checkpointFlashTimer.current), []);
+
   function toAgentItem(kind: string, message: string, location?: SourceLocation): AgentFixItem {
     return {
       kind,
@@ -1477,13 +1509,13 @@ function Studio() {
                       variant="outline"
                       size="icon"
                       className={cn(
-                        "size-8 shrink-0 border-border/80 bg-muted/40 text-muted-foreground hover:text-foreground",
-                        (building || compileMenuOpen) && "border-primary/50 bg-primary/15 text-primary"
+                        "size-8 shrink-0 text-muted-foreground hover:text-foreground",
+                        (building || compileMenuOpen) && "border-input bg-accent text-foreground"
                       )}
                       disabled={!doc || unavailable || building}
                       aria-label={building ? "正在编译…" : "编译选项（保存源码自动增量编译）"}
                     >
-                      <RefreshCw className={cn("size-3.5", building && "animate-spin text-primary")} />
+                      <RefreshCw className={cn("size-3.5", building && "animate-spin text-foreground")} strokeWidth={1.75} />
                     </Button>
                   </PopoverTrigger>
                 </TooltipTrigger>
@@ -1528,9 +1560,9 @@ function Studio() {
               <div className="inline-flex">
                 <Tabs value={interactionMode} onValueChange={value => setInteractionMode(value as "text" | "box" | "edit")}>
                   <TabsList aria-label="PDF 交互模式">
-                    <TabsTrigger value="text"><MessageSquarePlus className="size-3.5 shrink-0" /><span>划词批注</span></TabsTrigger>
-                    <TabsTrigger value="box"><Scan className="size-3.5 shrink-0" /><span>框选区域</span></TabsTrigger>
-                    <TabsTrigger value="edit"><PencilLine className="size-3.5 shrink-0" /><span>直接改</span></TabsTrigger>
+                    <TabsTrigger value="text"><MessageSquarePlus className="size-3.5 shrink-0" strokeWidth={1.75} /><span>划词批注</span></TabsTrigger>
+                    <TabsTrigger value="box"><Scan className="size-3.5 shrink-0" strokeWidth={1.75} /><span>框选区域</span></TabsTrigger>
+                    <TabsTrigger value="edit"><PencilLine className="size-3.5 shrink-0" strokeWidth={1.75} /><span>直接改</span></TabsTrigger>
                   </TabsList>
                 </Tabs>
               </div>
@@ -1541,7 +1573,7 @@ function Studio() {
           <Separator orientation="vertical" className="mx-0.5 hidden h-5 bg-border sm:block" />
 
           {/* Zone 3: Page Assist Tools (Search & Superpowers) */}
-          <div className="inline-flex items-center gap-0.5 rounded-md border border-border/80 bg-muted/40 p-0.5">
+          <div className="inline-flex h-8 items-center gap-0.5 rounded-md border border-border bg-muted p-0.5">
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
@@ -1550,9 +1582,9 @@ function Studio() {
                   aria-label="查找（Ctrl+F）"
                   aria-pressed={searchOpen}
                   className={cn(
-                    "h-7 px-2 text-xs transition-colors",
+                    "size-7 px-0 text-xs transition-colors",
                     searchOpen
-                      ? "bg-primary/18 font-medium text-primary ring-1 ring-primary/45 hover:bg-primary/22"
+                      ? "bg-card text-foreground shadow-xs ring-1 ring-border hover:bg-card"
                       : "text-muted-foreground hover:text-foreground"
                   )}
                   onClick={() => {
@@ -1560,7 +1592,7 @@ function Studio() {
                     if (!searchOpen) requestAnimationFrame(() => searchField.current?.focus());
                   }}
                 >
-                  <Search className="size-3.5" />
+                  <Search className="size-3.5" strokeWidth={1.75} />
                 </Button>
               </TooltipTrigger>
               <TooltipContent side="bottom">查找（Ctrl+F）</TooltipContent>
@@ -1581,11 +1613,11 @@ function Studio() {
                     className={cn(
                       "h-7 gap-1 px-2 text-xs transition-colors",
                       superpowersOpen
-                        ? "bg-primary/18 font-medium text-primary ring-1 ring-primary/45 hover:bg-primary/22"
+                        ? "bg-card text-foreground shadow-xs ring-1 ring-border hover:bg-card"
                         : "text-muted-foreground hover:text-foreground"
                     )}
                   >
-                    <Atom className={cn("size-3.5", superpowersOpen ? "text-primary" : "text-primary/85")} />
+                    <Atom className="size-3.5" strokeWidth={1.75} />
                     <span className="hidden min-[760px]:inline">科研增强</span>
                   </Button>
                 </TooltipTrigger></PopoverTrigger>
@@ -1635,8 +1667,18 @@ function Studio() {
             </Popover>
           </div>
 
-          {/* Zone 4: Right Details Drawer */}
-          <div className="ml-auto flex max-w-full flex-nowrap items-center gap-0.5 rounded-md border border-border/80 bg-muted/60 p-0.5">
+          {/* Zone 4: Right Details Drawer (Sliding Active Pill) */}
+          <div
+            ref={drawerTabsRef}
+            className="relative ml-auto flex h-8 max-w-full flex-nowrap items-center gap-0.5 rounded-md border border-border bg-muted p-0.5"
+          >
+            {drawerPill.ready && (
+              <span
+                aria-hidden
+                style={{ width: drawerPill.width, transform: `translate3d(${drawerPill.left}px, 0, 0)` }}
+                className="pointer-events-none absolute top-0.5 bottom-0.5 left-0 rounded bg-card shadow-xs ring-1 ring-border transition-[transform,width] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
+              />
+            )}
             {([
               ["annotations", pending.length ? `批注 (${pending.length})` : "批注", false],
               ["diagnostics", actionableDiagCount > 0 ? `诊断 (${actionableDiagCount})` : "诊断", (diagnostics?.error_count ?? 0) > 0],
@@ -1649,13 +1691,14 @@ function Studio() {
                   key={key}
                   size="sm"
                   variant="ghost"
+                  data-drawer-tab-active={active ? "true" : undefined}
                   aria-pressed={active}
                   className={cn(
-                    "h-7 px-2 text-xs transition-colors",
+                    "relative z-10 h-7 rounded px-2 text-xs tabular-nums transition-colors hover:bg-transparent",
                     active
                       ? hasErr
-                        ? "bg-destructive/15 font-medium text-destructive ring-1 ring-destructive/45 hover:bg-destructive/20"
-                        : "bg-primary/18 font-medium text-primary ring-1 ring-primary/45 hover:bg-primary/22"
+                        ? "font-medium text-destructive"
+                        : "font-medium text-foreground"
                       : hasErr
                         ? "font-medium text-destructive/90 hover:text-destructive"
                         : "text-muted-foreground hover:text-foreground"
@@ -1672,7 +1715,7 @@ function Studio() {
 
       <div ref={bodyFrame} className="flex min-h-0 flex-1 flex-col min-[850px]:flex-row">
         <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-          {searchOpen && <form role="search" className="absolute top-2.5 right-3 z-20 flex flex-wrap items-center gap-1 rounded-lg border border-border/90 bg-card/95 p-1.5 shadow-lg backdrop-blur-md" onSubmit={event => {
+          {searchOpen && <form role="search" className="ui-pop-in absolute top-2.5 right-3 z-20 flex flex-wrap items-center gap-1 rounded-lg border border-border bg-popover/96 p-1.5 shadow-md backdrop-blur-md" onSubmit={event => {
             event.preventDefault();
             stepMatch(1);
           }} onKeyDown={event => {
@@ -1685,12 +1728,16 @@ function Studio() {
             {icon("下一处匹配", <ChevronRight />, () => stepMatch(1), !matches.length, undefined, true)}
             {icon("关闭查找", <X />, () => setSearchOpen(false), false, undefined, true)}
           </form>}
-          <main ref={viewport} onScroll={onScroll} aria-label="PDF 预览" className="min-h-0 min-w-0 flex-1 overflow-auto bg-muted">
+          <main ref={viewport} onScroll={onScroll} aria-label="PDF 预览" className="min-h-0 min-w-0 flex-1 overflow-auto bg-background">
             {!doc?.build_id || !Array.isArray(doc.page_sizes_bp) ? <div className="grid min-h-full place-items-center px-5 py-6">
               <Card className="w-full max-w-lg">
                 <CardHeader className="text-center">
-                  <BookOpen aria-hidden className="mx-auto mb-3 size-7 text-primary" />
-                  {building ? "正在编译项目 PDF…" : doc ? projectLabel(doc.tex_path) : "LaTeX Studio"}
+                  <div className="mx-auto mb-3 grid size-10 place-items-center rounded-lg border border-border bg-muted">
+                    <BookOpen aria-hidden className="size-5 text-foreground" strokeWidth={1.5} />
+                  </div>
+                  <span className="font-display text-lg font-semibold tracking-tight text-foreground">
+                    {building ? "正在编译项目 PDF…" : doc ? projectLabel(doc.tex_path) : "LaTeX Studio"}
+                  </span>
                 </CardHeader>
                 <CardContent className="space-y-3 text-sm text-muted-foreground">
                   {!ready ? <p className="text-center">{feedback?.error ? "无法连接宿主" : "正在连接 LaTeX Studio…"}</p>
@@ -2069,14 +2116,14 @@ function Studio() {
                         type="button"
                         aria-label={isErrorNotice ? "查看报错详情" : isWarningNotice ? "查看编译提示" : "查看通知详情"}
                         className={cn(
-                          "inline-flex max-w-64 cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium shadow-xl ring-1 ring-black/15 backdrop-blur-md transition-colors focus-visible:outline-2 focus-visible:outline-ring dark:ring-white/10",
+                          "inline-flex max-w-64 cursor-pointer items-center gap-1.5 rounded-full border bg-popover/96 px-3 py-1 text-xs font-medium shadow-lg ring-1 ring-black/15 backdrop-blur-md transition-colors hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring dark:ring-white/10",
                           isErrorNotice
-                            ? "border-destructive/80 bg-card/96 text-destructive hover:bg-muted dark:bg-zinc-950/96 dark:text-red-300 dark:hover:bg-zinc-900"
+                            ? "border-destructive/75 text-destructive"
                             : isWarningNotice
-                              ? "border-amber-500/80 bg-card/96 text-amber-800 hover:bg-muted dark:bg-zinc-950/96 dark:text-amber-300 dark:hover:bg-zinc-900"
+                              ? "border-warning/75 text-warning"
                               : agentNote
-                                ? "border-primary/80 bg-card/96 text-primary hover:bg-muted dark:bg-zinc-950/96 dark:hover:bg-zinc-900"
-                                : "border-emerald-600/75 bg-card/96 text-emerald-800 hover:bg-muted dark:border-emerald-500/80 dark:bg-zinc-950/96 dark:text-emerald-300 dark:hover:bg-zinc-900"
+                                ? "border-input text-foreground"
+                                : "border-success/75 text-success"
                         )}
                       >
                         {(isErrorNotice || isWarningNotice) ? <AlertCircle className="size-3.5 shrink-0" /> : agentNote ? <Sparkles className="size-3.5 shrink-0" /> : <CheckCircle2 className="size-3.5 shrink-0" />}
@@ -2180,13 +2227,13 @@ function Studio() {
 
                 {autoWarnings.length > 0 && (
                   <div className="space-y-1.5">
-                    <p className="text-[11px] font-medium text-muted-foreground">可一键本地修复的编译警告 ({autoWarnings.length})</p>
+                    <p className="text-[11px] font-medium tabular-nums text-muted-foreground">可一键本地修复的编译警告 ({autoWarnings.length})</p>
                     {autoWarnings.map(({ id, item, count: occurrences }) => (
-                      <div key={id} className="flex items-start justify-between gap-2 rounded-md border border-primary/35 bg-primary/5 px-2.5 py-2 text-xs">
+                      <div key={id} className="flex items-start justify-between gap-2 rounded-lg border border-success/35 bg-success-soft/60 px-2.5 py-2 text-xs">
                         <div className="min-w-0 flex-1 space-y-0.5">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span className="font-medium text-foreground">{autoFixLabels[id] ?? item.message}</span>
-                            {occurrences > 1 && <Badge variant="outline" className="px-1.5 py-0 text-[10px]">×{occurrences}</Badge>}
+                            {occurrences > 1 && <Badge variant="success" className="px-1.5 py-0 text-[10px] tabular-nums">×{occurrences}</Badge>}
                           </div>
                           <p className="break-words text-[11px] text-muted-foreground">{item.message}</p>
                         </div>
@@ -2329,10 +2376,10 @@ function Studio() {
                                 </div>
                               </div>
                               <p className="break-words text-[11px] text-muted-foreground">{issue.message}</p>
-                              <div className="rounded bg-muted/55 px-2 py-1 font-mono text-[11px] leading-relaxed break-words">
+                              <div className="rounded bg-muted px-2 py-1 font-mono text-[11px] leading-relaxed break-words">
                                 <del className="text-destructive line-through">{issue.original}</del>
                                 <span className="mx-1.5 text-muted-foreground">→</span>
-                                <ins className="font-medium text-primary no-underline">{issue.replacement}</ins>
+                                <ins className="font-medium text-success no-underline">{issue.replacement}</ins>
                               </div>
                             </div>
                           ))}
@@ -2351,16 +2398,26 @@ function Studio() {
                 )}
 
                 {readonlyNotices.length > 0 && (
-                  <details className="rounded-md border border-border bg-muted/35 p-2.5 text-xs">
-                    <summary className="cursor-pointer font-medium text-muted-foreground hover:text-foreground">
-                      模板底层提示 · 无需修改 ({readonlyNotices.length})
-                    </summary>
-                    <div className="mt-2 space-y-1.5 border-t border-border/60 pt-2">
-                      {readonlyNotices.map((item, i) => (
-                        <div key={`ro-${i}`} className="text-xs text-muted-foreground">{diagnosticRow(item.message, item)}</div>
-                      ))}
+                  <div className="rounded-lg border border-border bg-muted/45 text-xs">
+                    <button
+                      type="button"
+                      aria-expanded={readonlyNoticesOpen}
+                      onClick={() => setReadonlyNoticesOpen(open => !open)}
+                      className="flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left font-medium text-muted-foreground transition-colors hover:text-foreground"
+                    >
+                      <span className="tabular-nums">模板底层提示 · 无需修改 ({readonlyNotices.length})</span>
+                      <ChevronDown className={cn("size-3.5 shrink-0 transition-transform duration-200", readonlyNoticesOpen && "rotate-180")} strokeWidth={1.75} />
+                    </button>
+                    <div className="ui-accordion" data-open={readonlyNoticesOpen ? "true" : "false"}>
+                      <div>
+                        <div className="space-y-1.5 border-t border-border/70 px-2.5 py-2">
+                          {readonlyNotices.map((item, i) => (
+                            <div key={`ro-${i}`} className="text-xs text-muted-foreground">{diagnosticRow(item.message, item)}</div>
+                          ))}
+                        </div>
+                      </div>
                     </div>
-                  </details>
+                  </div>
                 )}
               </div>
 
@@ -2368,13 +2425,13 @@ function Studio() {
                 <div className="shrink-0 border-t border-border bg-card/95 p-2.5 backdrop-blur-xs">
                   <Button
                     size="sm"
-                    className="w-full font-medium"
+                    className="w-full font-medium tabular-nums"
                     disabled={working || !doc}
                     onClick={fixAllDiagnostics}
                   >
                     一键全部修复 ({totalFixableCount})
                   </Button>
-                  <p className="mt-1 text-center text-[11px] text-muted-foreground">
+                  <p className="mt-1 text-center text-[11px] tabular-nums text-muted-foreground">
                     {localFixCount > 0 && capabilities.message && agentFixCount > 0
                       ? `含 ${localFixCount} 项本地秒修 + ${agentFixCount} 项交由 Agent 修复`
                       : localFixCount > 0
@@ -2391,7 +2448,18 @@ function Studio() {
               }}>
                 <Input className="h-8 min-w-0 text-xs" placeholder="存档备注（可选）" aria-label="存档备注" value={checkpointLabel}
                   onChange={event => setCheckpointLabel(event.target.value)} disabled={!historyPath || working} />
-                <Button size="sm" className="shrink-0" type="submit" disabled={!historyPath || working}>存档</Button>
+                <Button
+                  size="sm"
+                  variant={checkpointSavedFlash ? "outline" : "default"}
+                  className={cn(
+                    "h-8 shrink-0 px-2.5",
+                    checkpointSavedFlash && "border-success/50 bg-success-soft text-success hover:bg-success-soft"
+                  )}
+                  type="submit"
+                  disabled={!historyPath || working}
+                >
+                  {checkpointSavedFlash ? <><Check className="size-3.5" strokeWidth={2} />已存档</> : "存档"}
+                </Button>
               </form>
               {historyData?.entries.map(entry => {
                 const matchesDisk = entry.tree_sha256 === historyData.current_tree_sha256;

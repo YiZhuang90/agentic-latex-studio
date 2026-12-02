@@ -20,7 +20,7 @@ export function PopoverContent({
       <Radix.Content
         data-pdf-control=""
         sideOffset={8}
-        className={cn("z-50 rounded-lg border border-border bg-popover p-4 text-foreground shadow-lg", className)}
+        className={cn("ui-pop-in z-50 rounded-lg border border-border bg-popover p-4 text-foreground shadow-md", className)}
         onPointerDown={event => { event.stopPropagation(); onPointerDown?.(event); }}
         onPointerMove={event => { event.stopPropagation(); onPointerMove?.(event); }}
         onPointerUp={event => { event.stopPropagation(); onPointerUp?.(event); }}

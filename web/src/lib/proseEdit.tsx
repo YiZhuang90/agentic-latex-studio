@@ -1211,8 +1211,8 @@ export function MixedProseEditor({
   const styleBtnCls = (active: boolean) => cn(
     "inline-flex size-6 items-center justify-center rounded text-xs transition-colors disabled:opacity-45",
     active
-      ? "bg-primary/18 text-primary ring-1 ring-primary/45"
-      : "text-muted-foreground hover:bg-muted hover:text-foreground"
+      ? "bg-accent text-foreground ring-1 ring-input"
+      : "text-muted-foreground hover:bg-accent/70 hover:text-foreground"
   );
 
   const filteredRefLabels = useMemo(() => {
@@ -1365,7 +1365,7 @@ export function MixedProseEditor({
             className={cn(
               "h-6 gap-0.5 px-1.5 text-[11px] transition-colors",
               insertRefOpen
-                ? "bg-primary/18 font-medium text-primary ring-1 ring-primary/45 hover:bg-primary/22"
+                ? "bg-accent font-medium text-foreground ring-1 ring-input"
                 : "text-muted-foreground hover:text-foreground"
             )}
             disabled={disabled}
@@ -1482,11 +1482,13 @@ export function MixedProseEditor({
         />
       )}
 
-      {/* Embedded Inline Chip Sub-Editor */}
+      {/* Embedded Inline Chip Sub-Editor (Smooth Accordion) */}
+      <div className="ui-accordion" data-open={mode === "visual" && activeChip ? "true" : "false"}>
+        <div>
       {mode === "visual" && activeChip && (() => {
         const activeChipEl = findChipEl(activeChip.chipId);
         return (
-        <div className="space-y-1.5 rounded-md border border-primary/40 bg-muted/40 p-2">
+        <div className="space-y-1.5 rounded-lg border border-border bg-muted/45 p-2">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-medium text-primary">
               {activeChip.kind === "math" ? "编辑行内公式" : activeChip.kind === "cite" ? "编辑行内引文" : "编辑交叉引用"}
@@ -1619,10 +1621,14 @@ export function MixedProseEditor({
         </div>
         );
       })()}
+        </div>
+      </div>
 
-      {/* Unified Insert Reference Sub-Panel (+ 引用) */}
+      {/* Unified Insert Reference Sub-Panel (+ 引用, Smooth Accordion) */}
+      <div className="ui-accordion" data-open={insertRefOpen ? "true" : "false"}>
+        <div>
       {insertRefOpen && (
-        <div className="space-y-2 rounded-md border border-primary/40 bg-muted/40 p-2">
+        <div className="space-y-2 rounded-lg border border-border bg-muted/45 p-2">
           <div className="flex items-center justify-between gap-2">
             <div className="inline-flex items-center gap-0.5 rounded-md border border-border/80 bg-muted/60 p-0.5 text-[11px]">
               <button
@@ -1855,6 +1861,8 @@ export function MixedProseEditor({
           )}
         </div>
       )}
+        </div>
+      </div>
 
       {/* Footer Action Bar */}
       <div className="flex items-center justify-between gap-2 pt-0.5">

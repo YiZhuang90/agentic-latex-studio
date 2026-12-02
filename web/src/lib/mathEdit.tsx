@@ -1492,60 +1492,62 @@ export function VisualMathEditor({
           className={cn(
             "ml-auto inline-flex h-6 items-center gap-0.5 rounded border px-1.5 text-[11px] font-medium transition-colors disabled:opacity-45",
             showSymbols
-              ? "border-primary/55 bg-primary/18 text-primary"
-              : "border-border/80 bg-muted/45 text-muted-foreground hover:text-foreground"
+              ? "border-border bg-card text-foreground shadow-xs ring-1 ring-border"
+              : "border-border/80 bg-muted/50 text-muted-foreground hover:text-foreground"
           )}
         >
           <span>常见符号</span>
-          <ChevronDown className={cn("size-3 transition-transform", showSymbols && "rotate-180")} />
+          <ChevronDown className={cn("size-3 transition-transform duration-200", showSymbols && "rotate-180")} strokeWidth={2} />
         </button>
       </div>
 
-      {/* Row 2: Collapsible Common Symbols & Manuscript Macros Palette */}
-      {showSymbols && (
-        <div className="space-y-1.5 rounded-md border border-border/75 bg-muted/35 p-1.5">
-          {macroButtons.length > 0 && (
+      {/* Row 2: Smooth Pure-CSS Accordion Common Symbols & Manuscript Macros Palette */}
+      <div className="ui-accordion" data-open={showSymbols ? "true" : "false"}>
+        <div>
+          <div className="space-y-1.5 rounded-md border border-border bg-muted/40 p-1.5">
+            {macroButtons.length > 0 && (
+              <div className="space-y-1">
+                <span className="block text-[10px] font-medium text-muted-foreground">稿件自定义符号</span>
+                <div className="flex flex-wrap gap-1">
+                  {macroButtons.map(m => (
+                    <button
+                      key={m.cmd}
+                      type="button"
+                      title={m.cmd}
+                      disabled={disabled || !showSymbols}
+                      onMouseDown={e => e.preventDefault()}
+                      onClick={() => handleSymbolClick(m.cmd)}
+                      className="h-6 rounded border border-input bg-card px-1.5 font-serif text-xs italic text-foreground transition-colors hover:bg-accent disabled:opacity-45"
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
             <div className="space-y-1">
-              <span className="block text-[10px] font-medium text-muted-foreground">稿件自定义符号</span>
+              {macroButtons.length > 0 && (
+                <span className="block text-[10px] font-medium text-muted-foreground">常用希腊字母与物理符号</span>
+              )}
               <div className="flex flex-wrap gap-1">
-                {macroButtons.map(m => (
+                {COMMON_SYMBOL_BUTTONS.map(sym => (
                   <button
-                    key={m.cmd}
+                    key={sym.latex}
                     type="button"
-                    title={m.cmd}
-                    disabled={disabled}
+                    title={sym.latex}
+                    disabled={disabled || !showSymbols}
                     onMouseDown={e => e.preventDefault()}
-                    onClick={() => handleSymbolClick(m.cmd)}
-                    className="h-6 rounded border border-primary/35 bg-primary/10 px-1.5 font-serif text-xs italic text-foreground transition-colors hover:border-primary hover:bg-primary/20 disabled:opacity-45"
+                    onClick={() => handleSymbolClick(sym.latex)}
+                    className="h-6 min-w-6 rounded border border-border bg-card px-1 font-serif text-xs text-foreground transition-colors hover:bg-accent disabled:opacity-45"
                   >
-                    {m.label}
+                    {sym.label}
                   </button>
                 ))}
               </div>
             </div>
-          )}
-          <div className="space-y-1">
-            {macroButtons.length > 0 && (
-              <span className="block text-[10px] font-medium text-muted-foreground">常用希腊字母与物理符号</span>
-            )}
-            <div className="flex flex-wrap gap-1">
-              {COMMON_SYMBOL_BUTTONS.map(sym => (
-                <button
-                  key={sym.latex}
-                  type="button"
-                  title={sym.latex}
-                  disabled={disabled}
-                  onMouseDown={e => e.preventDefault()}
-                  onClick={() => handleSymbolClick(sym.latex)}
-                  className="h-6 min-w-6 rounded border border-border/75 bg-card px-1 font-serif text-xs text-foreground transition-colors hover:border-primary/50 hover:bg-primary/12 disabled:opacity-45"
-                >
-                  {sym.label}
-                </button>
-              ))}
-            </div>
           </div>
         </div>
-      )}
+      </div>
     </div>
   );
 
@@ -1760,7 +1762,7 @@ export function CitationEditor({
 
       {mode === "visual" ? (
         <div className="space-y-2">
-          <div className="grid grid-cols-2 gap-1 rounded-md border border-border bg-muted/40 p-0.5 text-[11px]">
+          <div className="grid grid-cols-2 gap-1 rounded-md border border-border bg-muted p-0.5 text-[11px]">
             <button
               type="button"
               disabled={disabled}
@@ -1768,7 +1770,7 @@ export function CitationEditor({
               className={cn(
                 "rounded px-1.5 py-1 font-medium transition-colors",
                 isParen
-                  ? "bg-primary/18 text-primary ring-1 ring-primary/45 shadow-xs"
+                  ? "bg-card text-foreground shadow-xs ring-1 ring-border"
                   : "text-muted-foreground hover:text-foreground"
               )}
             >
@@ -1781,7 +1783,7 @@ export function CitationEditor({
               className={cn(
                 "rounded px-1.5 py-1 font-medium transition-colors",
                 isTextual
-                  ? "bg-primary/18 text-primary ring-1 ring-primary/45 shadow-xs"
+                  ? "bg-card text-foreground shadow-xs ring-1 ring-border"
                   : "text-muted-foreground hover:text-foreground"
               )}
             >
@@ -1848,7 +1850,7 @@ export function CitationEditor({
                           </p>
                         )}
                       </div>
-                      {selected && <Check className="size-3.5 shrink-0 text-primary" />}
+                      {selected && <Check className="size-3.5 shrink-0 text-success" strokeWidth={2} />}
                     </button>
                   );
                 }) : (
