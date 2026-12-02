@@ -185,9 +185,9 @@ def _apply_ctm(m: tuple[float, ...], x: float, y: float) -> tuple[float, float]:
     return a * x + c * y + e, b * x + d * y + f
 
 
-def _extract_form_xobject_boxes(page) -> list[list[float]]:
-    """Compute exact 72-DPI top-left bp bounding boxes for all top-level Form XObjects on page."""
-    xobj_bboxes = {}
+def _extract_xobject_boxes(page) -> list[list[float]]:
+    """Compute exact 72-DPI top-left bp bounding boxes for all top-level Form & Image XObjects without decoding bitmaps."""
+    xobj_bboxes: dict[str, tuple[float, float, float, float]] = {}
     try:
         for entry in page.get_xobjects():
             # PyMuPDF tuple: (xref, name, invoker_xref, bbox)
@@ -196,7 +196,15 @@ def _extract_form_xobject_boxes(page) -> list[list[float]]:
                 if bx1 > bx0 and by1 > by0:
                     xobj_bboxes[str(entry[1])] = (float(bx0), float(by0), float(bx1), float(by1))
     except Exception:
-        return []
+        pass
+    try:
+        for entry in page.get_images(full=False):
+            # PyMuPDF tuple: (xref, smask, width, height, bpc, colorspace, alt_cs, name, filter)
+            # ISO 32000 §8.9.5: Image XObjects always draw in the [0,0,1,1] unit square transformed by CTM.
+            if len(entry) >= 8 and entry[7]:
+                xobj_bboxes.setdefault(str(entry[7]), (0.0, 0.0, 1.0, 1.0))
+    except Exception:
+        pass
     if not xobj_bboxes:
         return []
 
@@ -271,12 +279,15 @@ def _extract_form_xobject_boxes(page) -> list[list[float]]:
     return boxes
 
 
+_extract_form_xobject_boxes = _extract_xobject_boxes
+
+
 def _estimate_page_textwidth_bp(page) -> float:
     """Estimate body text column width in 72-DPI bp from prose lines (excluding lineno margins/captions)."""
     pw = float(page.rect.width)
     widths: list[float] = []
     try:
-        d = page.get_text("dict")
+        d = page.get_text("dict", flags=0)
         for blk in d.get("blocks", ()):
             if blk.get("type") != 0:
                 continue
@@ -360,6 +371,47 @@ def _synctex_hint_box(rects_xywh: list[list[float]], page_rect) -> list[float] |
     return [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)]
 
 
+def _lookup_synctex_line(synctex_index, file_path: str, line: int) -> tuple[int | None, list[list[float]]]:
+    """O(1) lookup of (page, rects_xywh) for (file, line) without triggering slow text fallbacks."""
+    by_sl = getattr(synctex_index, "by_source_line", None)
+    if isinstance(by_sl, dict):
+        norm_key = os.path.normcase(str(Path(file_path).resolve()))
+        nodes = by_sl.get(norm_key, {}).get(int(line))
+        if not nodes:
+            target_name = Path(file_path).name.lower()
+            for k, line_map in by_sl.items():
+                if Path(k).name.lower() == target_name:
+                    nodes = line_map.get(int(line))
+                    if nodes:
+                        break
+        if not nodes:
+            return None, []
+        # Pick the primary page (preferring the page with the tallest graphic node, breaking ties by earliest page)
+        by_p: dict[int, list[list[float]]] = {}
+        for node in nodes:
+            p = int(node[0])
+            rect = node[3]
+            if isinstance(rect, (list, tuple)) and len(rect) == 4:
+                by_p.setdefault(p, []).append(list(rect))
+        if not by_p:
+            return None, []
+        best_p = max(
+            by_p.keys(),
+            key=lambda p: (max((r[3] for r in by_p[p]), default=0.0), -p),
+        )
+        return best_p, by_p[best_p]
+
+    try:
+        fwd = synctex_index.forward(file_path, line, None)
+        if not fwd or not fwd.get("page"):
+            fwd = synctex_index.forward(None, line, None)
+        if fwd and fwd.get("page"):
+            return int(fwd["page"]), list(fwd.get("rects_bp") or [])
+    except Exception:
+        pass
+    return None, []
+
+
 def locate_rendered_figures(
     pdf_source: Path | bytes,
     synctex_index,
@@ -384,16 +436,23 @@ def locate_rendered_figures(
             return page_cache[pno]
         page = doc[pno - 1]
         pr = page.rect
-        rasters = []
-        for im in page.get_image_info(xrefs=True):
-            b = im.get("bbox")
-            if not b:
-                continue
-            r = fitz.Rect(b) & pr
-            if not r.is_empty and r.width >= 8.0 and r.height >= 8.0:
-                rasters.append([round(r.x0, 2), round(r.y0, 2), round(r.x1, 2), round(r.y1, 2)])
-        xobjs = _extract_form_xobject_boxes(page)
-        candidates = _dedup_boxes(rasters + xobjs)
+        candidates = _dedup_boxes(_extract_xobject_boxes(page))
+        info = {
+            "page": page,
+            "rect": pr,
+            "candidates": candidates,
+            "clusters": None,
+            "rasters_fallback": None,
+            "textwidth_bp": _estimate_page_textwidth_bp(page),
+        }
+        page_cache[pno] = info
+        return info
+
+    def get_lazy_clusters(pinfo: dict) -> list[list[float]]:
+        if pinfo["clusters"] is not None:
+            return pinfo["clusters"]
+        page = pinfo["page"]
+        pr = pinfo["rect"]
         clusters = []
         try:
             for cl in page.cluster_drawings():
@@ -402,34 +461,38 @@ def locate_rendered_figures(
                     clusters.append([round(r.x0, 2), round(r.y0, 2), round(r.x1, 2), round(r.y1, 2)])
         except Exception:
             clusters = []
-        info = {
-            "rect": pr,
-            "candidates": candidates,
-            "clusters": clusters,
-            "textwidth_bp": _estimate_page_textwidth_bp(page),
-        }
-        page_cache[pno] = info
-        return info
+        pinfo["clusters"] = clusters
+        return clusters
+
+    def get_lazy_rasters(pinfo: dict) -> list[list[float]]:
+        if pinfo["rasters_fallback"] is not None:
+            return pinfo["rasters_fallback"]
+        page = pinfo["page"]
+        pr = pinfo["rect"]
+        rasters = []
+        try:
+            for im in page.get_image_info(xrefs=True):
+                b = im.get("bbox")
+                if not b:
+                    continue
+                r = fitz.Rect(b) & pr
+                if not r.is_empty and r.width >= 8.0 and r.height >= 8.0:
+                    rasters.append([round(r.x0, 2), round(r.y0, 2), round(r.x1, 2), round(r.y1, 2)])
+        except Exception:
+            rasters = []
+        pinfo["rasters_fallback"] = _dedup_boxes(rasters)
+        return pinfo["rasters_fallback"]
 
     try:
         page_count = len(doc)
         for fig in figures:
-            fwd = None
-            try:
-                fwd = synctex_index.forward(fig["file"], fig["line"], None)
-                if not fwd or not fwd.get("page"):
-                    fwd = synctex_index.forward(None, fig["line"], None)
-            except Exception:
-                fwd = None
-            if not fwd or not fwd.get("page"):
-                continue
-            pno = int(fwd["page"])
-            if not 1 <= pno <= page_count:
+            pno, raw_rects = _lookup_synctex_line(synctex_index, fig["file"], fig["line"])
+            if pno is None or not 1 <= pno <= page_count:
                 continue
 
             pinfo = get_page_info(pno)
             pr = pinfo["rect"]
-            hint = _synctex_hint_box(fwd.get("rects_bp") or [], pr)
+            hint = _synctex_hint_box(raw_rects, pr)
 
             chosen_box = None
             candidates = pinfo["candidates"]
@@ -455,16 +518,23 @@ def locate_rendered_figures(
                         chosen_box = best_box
                         used_candidates.add((pno, best_idx))
 
-            if chosen_box is None and pinfo["clusters"] and hint is not None:
-                best_cl = max(
-                    pinfo["clusters"],
-                    key=lambda box: (_box_overlap_area(box, hint), -_box_center_dist(box, hint)),
-                )
-                if _box_overlap_area(best_cl, hint) > 0:
-                    chosen_box = best_cl
+            if chosen_box is None and hint is not None:
+                clusters = get_lazy_clusters(pinfo)
+                if clusters:
+                    best_cl = max(
+                        clusters,
+                        key=lambda box: (_box_overlap_area(box, hint), -_box_center_dist(box, hint)),
+                    )
+                    if _box_overlap_area(best_cl, hint) > 0:
+                        chosen_box = best_cl
 
             if chosen_box is None and hint is not None:
                 chosen_box = hint
+
+            if chosen_box is None and not candidates:
+                rasters = get_lazy_rasters(pinfo)
+                if len(rasters) == 1:
+                    chosen_box = rasters[0]
 
             if chosen_box is None:
                 continue
