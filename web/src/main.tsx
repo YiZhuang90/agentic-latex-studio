@@ -1542,9 +1542,9 @@ function Studio() {
               <div className="inline-flex">
                 <Tabs value={interactionMode} onValueChange={value => setInteractionMode(value as "text" | "box" | "edit")}>
                   <TabsList aria-label="PDF 交互模式">
-                    <TabsTrigger value="text"><MessageSquarePlus className="size-3.5 shrink-0" strokeWidth={1.75} /><span>划词批注</span></TabsTrigger>
-                    <TabsTrigger value="box"><Scan className="size-3.5 shrink-0" strokeWidth={1.75} /><span>框选区域</span></TabsTrigger>
-                    <TabsTrigger value="edit"><PencilLine className="size-3.5 shrink-0" strokeWidth={1.75} /><span>直接改</span></TabsTrigger>
+                    <TabsTrigger value="text" className="data-[state=active]:text-brand data-[state=active]:ring-1 data-[state=active]:ring-brand/35"><MessageSquarePlus className="size-3.5 shrink-0" strokeWidth={1.75} /><span>划词批注</span></TabsTrigger>
+                    <TabsTrigger value="box" className="data-[state=active]:text-brand data-[state=active]:ring-1 data-[state=active]:ring-brand/35"><Scan className="size-3.5 shrink-0" strokeWidth={1.75} /><span>框选区域</span></TabsTrigger>
+                    <TabsTrigger value="edit" className="data-[state=active]:text-brand data-[state=active]:ring-1 data-[state=active]:ring-brand/35"><PencilLine className="size-3.5 shrink-0" strokeWidth={1.75} /><span>直接改</span></TabsTrigger>
                   </TabsList>
                 </Tabs>
               </div>
@@ -1736,7 +1736,7 @@ function Studio() {
                                 </p>
                               </button>
                               <Button
-                                variant="default"
+                                variant="brand"
                                 size="sm"
                                 className="h-7 shrink-0 px-2.5 text-xs"
                                 disabled={unavailable}
@@ -1810,8 +1810,8 @@ function Studio() {
                         <div
                           key={ri}
                           className={cn(
-                            "pointer-events-none absolute rounded-[2px] bg-primary/26",
-                            selection.box && "border border-primary/70"
+                            "pointer-events-none absolute rounded-[2px] bg-brand/24",
+                            selection.box && "border border-brand/80 bg-brand/12"
                           )}
                           style={{ left: `${rx / size[0] * 100}%`, top: `${ry / size[1] * 100}%`, width: `${rw / size[0] * 100}%`, height: `${rh / size[1] * 100}%` }}
                         />
@@ -1958,7 +1958,7 @@ function Studio() {
                         </div>
                         <Separator />
                         <div className="flex flex-wrap items-center gap-1.5">
-                          {capabilities.message && <Button size="sm" disabled={working || !comment.trim()} onClick={() => void (async () => {
+                          {capabilities.message && <Button variant="brand" size="sm" disabled={working || !comment.trim()} onClick={() => void (async () => {
                             const { markdown } = await resolveCurrentPayload(currentAnchor, comment.trim());
                             send(`请根据以下批注修改 LaTeX 源码。\n\n${markdown}`);
                           })()}>直发 Agent</Button>}
@@ -2015,7 +2015,7 @@ function Studio() {
                       <div className="flex items-center justify-between">
                         {superpowerTip("checkup_all", <h2 className="w-fit cursor-default font-medium">深度体检</h2>)}
                         {superpowerTip("checkup_all", (
-                          <Button size="sm" disabled={superpowersDisabled} onClick={() => prepareSuperpower("checkup_all")}>一键全检</Button>
+                          <Button variant="brand" size="sm" disabled={superpowersDisabled} onClick={() => prepareSuperpower("checkup_all")}>一键全检</Button>
                         ))}
                       </div>
                       <div className="grid grid-cols-2 gap-1.5">
@@ -2047,7 +2047,7 @@ function Studio() {
                             value={targetJournal} maxLength={200} onChange={event => setTargetJournal(event.target.value)} disabled={superpowersDisabled} />
                         </div>
                         {superpowerTip("gatekeeper", (
-                          <Button size="sm" variant="default" className="w-full" disabled={superpowersDisabled}
+                          <Button size="sm" variant="brand" className="w-full" disabled={superpowersDisabled}
                             onClick={() => prepareSuperpower("gatekeeper", { target_journal: targetJournal })}>运行投稿前门禁核查</Button>
                         ))}
                       </div>
@@ -2430,6 +2430,7 @@ function Studio() {
               {totalFixableCount > 0 && (
                 <div className="shrink-0 border-t border-border bg-card/95 p-2.5 backdrop-blur-xs">
                   <Button
+                    variant="brand"
                     size="sm"
                     className="w-full font-medium tabular-nums"
                     disabled={working || !doc}
@@ -2476,7 +2477,7 @@ function Studio() {
                   <CardContent className="space-y-2 p-2.5">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <Badge variant={variant}>{kind}</Badge>
-                      {current && <Badge variant="accent">当前</Badge>}
+                      {current && <Badge variant="brand">当前</Badge>}
                       <time className="ml-auto text-xs tabular-nums text-muted-foreground">{entry.created_at.slice(5)}</time>
                     </div>
                     <p className="break-words text-sm">{entry.label}</p>
@@ -2730,7 +2731,7 @@ function Studio() {
                   showCreateProject(true, targetDir);
                 }}>在此目录初始化新论文</Button>
               )}
-              {!mainChoices && <Button type="submit" variant={cleanPathInput(projectPath) ? "default" : "outline"} disabled={working || !cleanPathInput(projectPath)}>打开并绑定项目</Button>}
+              {!mainChoices && <Button type="submit" variant={cleanPathInput(projectPath) ? "brand" : "outline"} disabled={working || !cleanPathInput(projectPath)}>打开并绑定项目</Button>}
               {!workspaceDir && capabilities.message && (
                 <Button type="button" size="sm" variant="ghost" className="justify-self-start px-2 text-xs text-muted-foreground" disabled={working}
                   onClick={() => send("请调用 open_latex_studio 并传入当前会话的 workspace_dir（不要跨项目传其他目录的 tex_path）：若该目录下已有 .latex-studio.json 则自动挂载，否则保持未关联状态。")}>
@@ -2788,7 +2789,7 @@ function Studio() {
               <Input id="project-journal" value={projectJournal} onChange={event => setProjectJournal(event.target.value)}
                 placeholder="如 JFM、PRL、IEEE…" disabled={working} />
               {feedback?.error && <Alert variant="error">{feedback.text}</Alert>}
-              <Button type="submit" disabled={working || !cleanPathInput(parentDir) || (!useExistingDir && !projectName.trim())}>创建项目并编译</Button>
+              <Button variant="brand" type="submit" disabled={working || !cleanPathInput(parentDir) || (!useExistingDir && !projectName.trim())}>创建项目并编译</Button>
             </form>
           </> : dialog === "diff" ? <>
             <DialogTitle>Diff 对比</DialogTitle>

@@ -7,6 +7,7 @@ const variants = cva("inline-flex items-center rounded border border-transparent
     variant: {
       default: "bg-muted text-muted-foreground",
       accent: "border-border bg-accent text-foreground",
+      brand: "border-brand/40 bg-brand-soft text-brand font-medium",
       outline: "border-border bg-transparent text-muted-foreground",
       success: "border-success/30 bg-success-soft text-success",
       warning: "border-warning/30 bg-warning-soft text-warning",

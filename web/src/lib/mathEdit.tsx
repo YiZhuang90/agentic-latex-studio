@@ -1580,6 +1580,7 @@ export function VisualMathEditor({
           TeX
         </Button>
         <Button
+          variant="brand"
           size="sm"
           className="h-7 shrink-0 px-2.5 text-xs"
           disabled={disabled || !currentInner.trim()}
@@ -1655,6 +1656,7 @@ export function VisualMathEditor({
             </span>
           )}
           <Button
+            variant="brand"
             size="sm"
             type="submit"
             className="h-7 shrink-0 px-2.5 text-xs"
@@ -1867,6 +1869,7 @@ export function CitationEditor({
               {visualTex || "—"}
             </span>
             <Button
+              variant="brand"
               size="sm"
               className="h-7 shrink-0 px-2.5 text-xs"
               disabled={disabled || !visualTex}
@@ -1893,7 +1896,7 @@ export function CitationEditor({
             onChange={event => setRawTex(event.target.value)}
             className="h-7 min-w-0 flex-1 font-mono text-xs"
           />
-          <Button size="sm" type="submit" className="h-7 shrink-0 px-2.5 text-xs" disabled={disabled || !rawTex.trim()}>
+          <Button variant="brand" size="sm" type="submit" className="h-7 shrink-0 px-2.5 text-xs" disabled={disabled || !rawTex.trim()}>
             确认
           </Button>
         </form>

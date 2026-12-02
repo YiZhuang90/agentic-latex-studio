@@ -385,23 +385,23 @@ export function PdfPageSurface({
       {!image && <div className="pointer-events-none absolute inset-0 grid place-items-center text-muted-foreground">
         {failed ? "页面加载失败" : shouldRender ? "正在加载页面…" : `第 ${page} 页`}
       </div>}
-      {matches.map((rect, i) => <div key={i} className="pointer-events-none absolute bg-primary/25" style={position(rect, size)} />)}
-      {annotations.map((rect, i) => <div key={i} className="pointer-events-none absolute border-b-2 border-primary/60" style={position(rect, size)} />)}
-      {pulse?.rects.map((rect, i) => <div key={`${pulse.key}:${i}`} className="pdf-pulse pointer-events-none absolute rounded-sm border-2 border-ring bg-primary/25" style={position(rect, size)} />)}
+      {matches.map((rect, i) => <div key={i} className="pointer-events-none absolute bg-brand/22" style={position(rect, size)} />)}
+      {annotations.map((rect, i) => <div key={i} className="pointer-events-none absolute border-b-2 border-brand/65" style={position(rect, size)} />)}
+      {pulse?.rects.map((rect, i) => <div key={`${pulse.key}:${i}`} className="pdf-pulse pointer-events-none absolute rounded-sm bg-brand/28 ring-2 ring-brand/70" style={position(rect, size)} />)}
       {liveRibbons.map((ribbon, i) => (
         <div
           key={`live-${i}`}
-          className={`pointer-events-none absolute rounded-[2px] bg-primary/26 ${
+          className={`pointer-events-none absolute rounded-[2px] bg-brand/24 ${
             ribbon.activeEdge === "right"
-              ? "border-r-2 border-primary/85 shadow-[2px_0_6px_-1px_color-mix(in_srgb,var(--primary)_45%,transparent)]"
+              ? "border-r-2 border-brand/85 shadow-[2px_0_6px_-1px_color-mix(in_srgb,var(--brand)_45%,transparent)]"
               : ribbon.activeEdge === "left"
-                ? "border-l-2 border-primary/85 shadow-[-2px_0_6px_-1px_color-mix(in_srgb,var(--primary)_45%,transparent)]"
+                ? "border-l-2 border-brand/85 shadow-[-2px_0_6px_-1px_color-mix(in_srgb,var(--brand)_45%,transparent)]"
                 : ""
           }`}
           style={position(ribbon.rect, size)}
         />
       ))}
-      {box && <div className="pointer-events-none absolute border border-ring bg-primary/20" style={position(box, size)} />}
+      {box && <div className="pointer-events-none absolute border border-brand/80 bg-brand/12" style={position(box, size)} />}
       {children}
     </article>
   );

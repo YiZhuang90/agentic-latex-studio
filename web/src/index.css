@@ -38,6 +38,9 @@
   --color-input: var(--input);
   --color-primary: var(--primary);
   --color-primary-foreground: var(--primary-foreground);
+  --color-brand: var(--brand);
+  --color-brand-foreground: var(--brand-foreground);
+  --color-brand-soft: var(--brand-soft);
   --color-ring: var(--ring);
   --color-success: var(--success);
   --color-success-soft: var(--success-soft);
@@ -58,6 +61,9 @@
   --input: #d4d4d8;
   --primary: #18181b;
   --primary-foreground: #fafafa;
+  --brand: #059669;
+  --brand-foreground: #ffffff;
+  --brand-soft: rgba(5, 150, 105, 0.12);
   --foreground: #111113;
   --muted-foreground: #63636b;
   --ring: #18181b;
@@ -80,6 +86,9 @@
   --input: #3f3f46;
   --primary: #fafafa;
   --primary-foreground: #09090b;
+  --brand: #34d399;
+  --brand-foreground: #052e16;
+  --brand-soft: rgba(52, 211, 153, 0.14);
   --foreground: #fafafa;
   --muted-foreground: #a1a1aa;
   --ring: #fafafa;

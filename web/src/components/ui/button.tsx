@@ -9,6 +9,7 @@ const variants = cva(
     variants: {
       variant: {
         default: "bg-primary text-primary-foreground hover:opacity-90",
+        brand: "bg-brand text-brand-foreground hover:bg-brand/90",
         outline: "border border-input bg-card text-foreground hover:bg-accent",
         ghost: "text-foreground hover:bg-accent",
         danger: "text-destructive hover:bg-destructive-soft",

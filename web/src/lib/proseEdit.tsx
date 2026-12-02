@@ -366,20 +366,20 @@ function createChipElement(
     span.dataset.delimClose = node.close;
     span.dataset.mathInner = node.inner;
     span.title = `${node.raw}（点击可视化编辑公式）`;
-    span.className = "mx-0.5 inline-flex cursor-pointer items-baseline rounded border border-primary/35 bg-primary/10 px-1.5 py-0.5 align-baseline font-serif text-[13.5px] leading-none text-foreground transition-colors hover:border-primary/70 hover:bg-primary/18";
+    span.className = "mx-0.5 inline-flex cursor-pointer items-baseline rounded border border-brand/35 bg-brand-soft px-1.5 py-0.5 align-baseline font-serif text-[13.5px] leading-none text-brand transition-colors hover:border-brand/60 hover:bg-brand/20";
     span.innerHTML = renderMathPreviewHtml(node.inner, macros);
   } else if (node.kind === "cite") {
     span.dataset.citeCmd = node.cmd;
     span.dataset.citeKeys = node.keys.join(",");
     span.title = `${node.raw}（点击编辑文献引用）`;
-    span.className = "mx-0.5 inline-flex cursor-pointer items-baseline rounded border border-border bg-muted px-1.5 py-0.5 align-baseline font-sans text-[11px] leading-tight font-medium text-foreground transition-colors hover:border-primary/60 hover:bg-primary/12";
+    span.className = "mx-0.5 inline-flex cursor-pointer items-baseline rounded border border-brand/35 bg-brand-soft px-1.5 py-0.5 align-baseline font-sans text-[11px] leading-tight font-medium text-brand transition-colors hover:border-brand/60 hover:bg-brand/20";
     span.textContent = formatCiteChipLabel(node.keys, node.cmd, citeMap);
   } else {
     span.dataset.refCmd = node.cmd;
     span.dataset.refKey = node.key;
     const info = labelMap.get(node.key);
     span.title = `${node.raw}${info?.title ? ` — ${info.title}` : ""}（点击切换或跳转目标）`;
-    span.className = "mx-0.5 inline-flex cursor-pointer items-baseline rounded border border-primary/40 bg-primary/12 px-1.5 py-0.5 align-baseline font-sans text-[11px] leading-tight font-medium text-primary transition-colors hover:bg-primary/22";
+    span.className = "mx-0.5 inline-flex cursor-pointer items-baseline rounded border border-brand/35 bg-brand-soft px-1.5 py-0.5 align-baseline font-sans text-[11px] leading-tight font-medium text-brand transition-colors hover:border-brand/60 hover:bg-brand/20";
     span.textContent = formatRefChipLabel(node.cmd, node.key, labelMap);
   }
   return span;
@@ -1873,6 +1873,7 @@ export function MixedProseEditor({
           </span>
         </div>
         <Button
+          variant="brand"
           size="sm"
           className="h-7 shrink-0 px-2.5 text-xs"
           disabled={disabled}
@@ -2215,6 +2216,7 @@ export function CrossRefEditor({
               {liveTex}
             </span>
             <Button
+              variant="brand"
               size="sm"
               className="h-7 shrink-0 px-2.5 text-xs"
               disabled={disabled || !liveTex.trim()}
@@ -2241,7 +2243,7 @@ export function CrossRefEditor({
             onChange={e => setRawTex(e.target.value)}
             className="h-7 min-w-0 flex-1 font-mono text-xs"
           />
-          <Button size="sm" type="submit" className="h-7 shrink-0 px-2.5 text-xs" disabled={disabled || !rawTex.trim()}>
+          <Button variant="brand" size="sm" type="submit" className="h-7 shrink-0 px-2.5 text-xs" disabled={disabled || !rawTex.trim()}>
             确认
           </Button>
         </form>
