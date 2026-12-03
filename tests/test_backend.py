@@ -529,10 +529,12 @@ class TurboTests(TemporaryCase):
         bridge.extract_page_text.assert_called_once_with(1)
 
         settle = studio.app_action("turbo_edit_frame", tex_path=source, page=1, byte_offset=0, delete_len=0,
-                                   insert_text="")[1]
+                                   insert_text="", flush_source=True)[1]
         self.assertEqual([line["text"] for line in settle["text_lines"]], list(rows))
         self.assertIsNone(settle["band_bp"])
         self.assertEqual(settle["dpi"], 144)
+        self.assertEqual(source.read_bytes(), original.replace(b"Old", b"Fast"))
+        self.assertNotIn(source, studio._turbo_writes)
 
     def test_live_turbo_band_matches_full_frame_rows(self):
         if not is_turbo_available():
@@ -709,10 +711,13 @@ class TurboTests(TemporaryCase):
         self.assertTrue(studio.state(tex_path=str(source))["turbo_active"])
 
         third = edit(3)
+        page_three_text = " ".join(line["text"] for line in session.extract_page_text(3)["lines"])
+        page_three_word = next(match for match in re.finditer(rb"\b([a-zA-Z]{7,}) [a-zA-Z]{5,}\b", raw)
+                               if raw.count(match[0]) == 1 and match[0].decode() in page_three_text)
         timings = {}
         for page, needle, old, new, baseline in (
             (1, b"one transition", b"one", "new", first),
-            (3, b"facility. The test section", b"facility", "apparatus", third),
+            (3, page_three_word[0], page_three_word[1], "apparatus", third),
         ):
             with self.subTest(page=page):
                 offset = raw.index(needle)
@@ -4369,7 +4374,7 @@ class IntegrationTests(TemporaryCase):
                 self.assertEqual(opened["available_tex_files"], [str(main)])
                 self.assertIsNone(opened["active_doc"])
                 self.assertIn("text_layer", replies[6]["result"]["structuredContent"])
-                self.assertEqual(replies[6]["result"]["structuredContent"]["backend_api_version"], 3)
+                self.assertEqual(replies[6]["result"]["structuredContent"]["backend_api_version"], 4)
                 self.assertTrue(replies[7]["result"]["isError"])
                 self.assertTrue(replies[8]["result"]["isError"])
                 html.write_text("<!doctype html><title>Updated UI</title>", encoding="utf-8")
@@ -4396,7 +4401,7 @@ class IntegrationTests(TemporaryCase):
             first = studio.state(since_seq=studio.seq)
             path.write_text("edited source", encoding="utf-8")
             second = studio.state(since_seq=studio.seq)
-        self.assertEqual(first, {"backend_api_version": 3, "changed": False, "state_seq": studio.seq, "stale_source": False,
+        self.assertEqual(first, {"backend_api_version": 4, "changed": False, "state_seq": studio.seq, "stale_source": False,
                                  "build_in_progress": False, "checkpoints_seq": 0,
                                  "checkpoint_head_id": None, "checkpoint_count": 0})
         self.assertTrue(second["stale_source"])

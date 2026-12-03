@@ -381,12 +381,25 @@ export function PdfPageSurface({
     return () => { live = false; window.clearTimeout(timer); };
   }, [shouldRender, visible, liveTurbo, zoom, epoch, build, size, page, viewport, fingerprint, baseWidth, dpr, scheduler]);
 
-  useEffect(() => () => {
-    if (textDrag.current?.raf) cancelAnimationFrame(textDrag.current.raf);
+  useEffect(() => {
+    const onBlur = () => {
+      figClickStart.current = null;
+      if (drag.current) { drag.current = null; setBox(null); }
+      if (textDrag.current) cancelTextDrag();
+    };
+    const onVisibility = () => { if (document.hidden) onBlur(); };
+    window.addEventListener("blur", onBlur);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onVisibility);
+      if (textDrag.current?.raf) cancelAnimationFrame(textDrag.current.raf);
+    };
   }, []);
 
   const activeTile = shouldRender && !liveTurbo && tile?.build === build && tile.zoom === zoom ? tile : undefined;
   const turboStrips = liveTurbo?.strips;
+  const settleWash = useRef<HTMLDivElement>(null);
   const painted = useRef<{ node: HTMLCanvasElement | null; image?: HTMLImageElement; strips: number }>({ node: null, strips: 0 });
   useLayoutEffect(() => {
     const node = canvas.current;
@@ -401,6 +414,13 @@ export function PdfPageSurface({
     }
     painted.current = { node, image, strips: strips.length };
     figCropRef.current = null;
+    const band = strips.at(-1);
+    const wash = settleWash.current;
+    if (liveTurbo && wash && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      wash.getAnimations().forEach(animation => animation.cancel());
+      wash.style.clipPath = band ? `inset(${100 * band.band[0] / band.pageHeightBp}% 0 ${100 * (1 - band.band[1] / band.pageHeightBp)}% 0)` : "";
+      wash.animate([{ opacity: 0.08 }, { opacity: 0 }], { duration: 90, easing: "ease-out" });
+    }
   }, [shouldRender, image, turboStrips]);
   useLayoutEffect(() => {
     if (!shouldRender || liveTurbo || bitmap?.fingerprint !== fingerprint) return;
@@ -713,7 +733,10 @@ export function PdfPageSurface({
     if (!interactive || boxMode || event.ctrlKey || event.altKey) return;
     const point = coordinates(event.clientX, event.clientY, event.currentTarget);
     const hit = hitTestPageLines(lines, point[0], point[1], 8);
-    if (!hit) return;
+    if (!hit) {
+      onSelect(page, { rect: [...point, 0, 0], text: "", box: false, jump: false, semanticPoint: point });
+      return;
+    }
     const line = lines[hit.lineIdx];
     const word = line?.words[hit.wordIdx];
     if (!word || !word.text) return;
@@ -728,6 +751,7 @@ export function PdfPageSurface({
         rects,
         anchorRect: rects[0],
         text: word.text,
+        semanticPoint: point,
         contextBefore,
         contextAfter,
         box: false,
@@ -764,6 +788,7 @@ export function PdfPageSurface({
     >
       {shouldRender && <canvas ref={canvas} className="pointer-events-none absolute inset-0 size-full" aria-hidden
         data-turbo-strips={liveTurbo ? liveTurbo.strips.length : undefined} />}
+      {liveTurbo && <div ref={settleWash} aria-hidden className="pointer-events-none absolute inset-0 bg-white opacity-0" />}
       {activeTile && <canvas ref={tileCanvas} className="pointer-events-none absolute" style={position(activeTile.clip, size)} aria-hidden />}
       {!image && <div className="pointer-events-none absolute inset-0 grid place-items-center text-muted-foreground">
         {failed ? (lang === "en" ? "Failed to load page" : "页面加载失败") : shouldRender ? (lang === "en" ? "Loading page…" : "正在加载页面…") : (lang === "en" ? `Page ${page}` : `第 ${page} 页`)}

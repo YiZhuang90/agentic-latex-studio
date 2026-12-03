@@ -164,9 +164,14 @@
   52%, 92% { opacity: 0; }
   100% { opacity: 1; }
 }
+@keyframes pdf-caret-ripple {
+  from { opacity: .55; transform: scaleX(1); }
+  to { opacity: 0; transform: scaleX(4); }
+}
 @media (prefers-reduced-motion: no-preference) {
   .pdf-pulse { animation: pdf-pulse 650ms ease-in-out 3; }
   .pdf-caret { animation: pdf-caret-blink 1.05s ease-in-out infinite; }
+  .pdf-caret-ripple { position: absolute; inset: 0; background: inherit; animation: pdf-caret-ripple 160ms ease-out both; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {

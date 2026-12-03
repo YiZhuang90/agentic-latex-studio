@@ -257,6 +257,8 @@ export interface Anchor {
   confidence: number;
   build_id: string;
   crop_data_uri?: string;
+  semantic_kind?: "math" | "cite" | "ref";
+  rects_bp?: Rect[];
 }
 export interface Annotation extends Partial<Anchor>, Partial<Projection> {
   id: string;
@@ -419,6 +421,7 @@ export interface Selection {
   contextAfter?: string;
   box: boolean;
   jump: boolean;
+  semanticPoint?: [number, number];
 }
 export type ExportMode = "pdf" | "diff_pdf" | "arxiv_zip" | "source_zip";
 export interface ExportResponse {

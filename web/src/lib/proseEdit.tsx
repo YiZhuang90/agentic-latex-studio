@@ -433,8 +433,15 @@ export function turboProseDelta(tex: string, cursor: TurboCursor, action: StageA
 }
 
 export function turboCursorAt(tex: string, offset: number): TurboCursor | undefined {
-  const run = plainTurboRuns(tex).find(node => node.start <= offset && offset <= node.end);
+  const run = plainTurboRuns(tex, true).find(node => node.start <= offset && offset <= node.end);
   return run ? { offset, start: run.start, end: run.end } : undefined;
+}
+
+export function reconcileTurboCaret(matches: ReturnType<typeof matchTurboProse>, cursor: TurboCursor, tex: string) {
+  // Prefer the trailing edge at a wrapped or collapsed boundary. Never snap to a preceding glyph.
+  return matches.find(match => match.cursor.offset === cursor.offset) ?? matches.find(match =>
+    match.cursor.start === cursor.start && match.cursor.end === cursor.end && match.cursor.offset > cursor.offset) ??
+    matches.find(match => match.cursor.offset < cursor.offset && /^\s+$/.test(tex.slice(match.cursor.offset, cursor.offset)));
 }
 
 function glyphProjection<T>(glyphs: { text: string; start: T; end: T }[]) {
@@ -490,7 +497,7 @@ export function matchTurboProse(tex: string, lines: PdfLineMetric[], prefix = ""
       }
       const leading = run.text.startsWith(" ") ? 1 : 0;
       for (let i = 0; i <= needle.length; i++) {
-        for (const edge of ["starts", "ends"] as const) {
+        for (const edge of ["ends", "starts"] as const) {
           if ((i === 0 && edge === "ends") || (i === needle.length && edge === "starts")) continue;
           const caret = pdf[edge][index + i];
           const offset = run[edge][leading + i];
@@ -1864,11 +1871,10 @@ function unwrapPdfLineContainers(root: HTMLElement) {
   root.normalize();
 }
 
-const ECHO_SAFETY_MS = 1200;
 const STAGE_A_NAV_KEYS = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"]);
 const ECHO_SERIF = '"Times New Roman", Times, Georgia, serif';
 const ECHO_SANS = 'Arial, Helvetica, "Liberation Sans", sans-serif';
-const CARET_GLIDE = "transform 55ms cubic-bezier(0.22, 1, 0.36, 1)";
+const CARET_GLIDE = "transform 60ms cubic-bezier(0.22, 1, 0.36, 1)";
 let echoMeasure: CanvasRenderingContext2D | null | undefined;
 
 function measureEcho(text: string, font: string) {
@@ -1910,58 +1916,51 @@ function echoTypeface(anchor: ParagraphEditAnchor, line: PdfLineMetric | undefin
   return best;
 }
 
-type EchoLayout = { caretX: number; runs: { x: number; width: number; text: string }[]; erasers: [number, number][] };
+type EchoOp = { n: number; action: StageAEdit; at: number };
 
 /**
  * Lay out Stage A edits that the page does not show yet, starting at the caret's last real glyph
  * position. Typed glyphs advance by their calibrated width; deletions cover the glyphs they remove.
  */
-function layoutEcho(ops: { n: number; action: StageAEdit }[], painted: number, line: PdfLineMetric | undefined,
-                    caret: PdfCaret, startX: number, minChar: number, typeface: EchoTypeface): EchoLayout {
+function layoutEcho(ops: EchoOp[], painted: number, line: PdfLineMetric | undefined,
+                    caret: PdfCaret, startX: number, minChar: number, typeface: EchoTypeface, now: number) {
   const xs = line?.char_xs_bp;
-  const glyph = (i: number) => xs && i >= 0 && i + 1 < xs.length ? [xs[i], xs[i + 1]] as const : undefined;
-  const typed: { x: number; width: number; char: string; n: number }[] = [];
-  const erasers: [number, number][] = [];
+  const chars = Array.from(line?.text ?? "");
+  const endX = line?.x1_bp ?? startX;
+  const edge = (i: number) => xs?.[i] ?? endX;
+  const typed: { x: number; width: number; text: string; pending: boolean }[] = [];
   let x = startX;
   let left = caret.charIdx;
   let right = caret.charIdx;
-  for (const { n, action } of ops) {
-    const unpainted = n > painted;
+  for (const { n, action, at } of ops) {
     if (action.type === "insert") {
       for (const char of Array.from(action.text.replace(/[\r\n]+/g, " "))) {
         const measured = measureEcho(char, typeface.font);
         const width = (measured >= 0 ? measured : typeface.size * 0.5) * typeface.scale;
-        typed.push({ x, width, char, n });
+        typed.push({ x, width, text: char, pending: n > painted && now - at >= 80 });
         x += width;
       }
     } else if (action.type === "backspace") {
       const last = typed.pop();
-      if (last) {
-        x = last.x;
-        // A painted glyph is in the frame, so an unpainted backspace must hide it.
-        if (unpainted && last.n <= painted) erasers.push([last.x, last.x + last.width]);
-      } else if (left > minChar && glyph(left - 1)) {
-        const [x0, x1] = glyph(--left)!;
-        x = x0;
-        if (unpainted) erasers.push([x0, x1]);
-      }
-    } else {
-      const removed = glyph(right++);
-      if (removed && unpainted) erasers.push([x, x + removed[1] - removed[0]]);
-    }
+      if (last) x = last.x;
+      else if (left > minChar) x = edge(--left);
+    } else right = Math.min(chars.length, right + 1);
   }
-  const runs: EchoLayout["runs"] = [];
+  const runs: typeof typed = [];
   for (const glyphRun of typed) {
-    if (glyphRun.n <= painted) continue;
     const run = runs.at(-1);
-    if (run && Math.abs(run.x + run.width - glyphRun.x) < 1e-6) {
-      run.text += glyphRun.char;
+    if (run && run.pending === glyphRun.pending) {
+      run.text += glyphRun.text;
       run.width += glyphRun.width;
     } else {
-      runs.push({ x: glyphRun.x, width: glyphRun.width, text: glyphRun.char });
+      runs.push({ ...glyphRun });
     }
   }
-  return { caretX: x, runs, erasers };
+  const suffix = chars.slice(right).join("");
+  const suffixWidth = endX - edge(right);
+  return { caretX: x, charIdx: left + typed.length, runs, suffix, suffixWidth,
+    from: Math.min(startX, edge(left)), to: Math.max(endX, x + suffixWidth),
+    visible: (ops.at(-1)?.n ?? 0) > painted };
 }
 
 export type ProseEditorCaret = { x_bp: number; y_bp: number } & (
@@ -1970,6 +1969,7 @@ export type ProseEditorCaret = { x_bp: number; y_bp: number } & (
 
 export interface ProseEditorControls {
   flush: () => void;
+  move: (x: number, y: number) => boolean;
   format: (action: ProseFormat) => void;
   caret: () => ProseEditorCaret | undefined;
 }
@@ -1994,9 +1994,10 @@ export function InPlaceParagraphEditor({
   turboCaret,
   turboPainted,
   turboGeometry,
+  deactivated,
   onStageAEdit,
   onStageASettle,
-  initialStageAActions,
+  onStageAMove,
   controls,
 }: {
   anchor: ParagraphEditAnchor;
@@ -2020,11 +2021,12 @@ export function InPlaceParagraphEditor({
   turboPainted?: number;
   /** Ordinal of the latest Stage A edit included in anchor.pdf_lines and turboCaret. */
   turboGeometry?: number;
+  deactivated?: boolean;
   /** Returns an edit ordinal to echo, true when handled without an echo, or false for Stage B. */
   onStageAEdit?: (action: StageAEdit, caret: PdfCaret) => number | boolean;
   /** Ask for fresh line geometry now, so a caret move after typing lands on real glyphs. */
   onStageASettle?: () => void;
-  initialStageAActions?: StageAEdit[];
+  onStageAMove?: (caret: PdfCaret) => void;
   controls: RefObject<ProseEditorControls | null>;
 }) {
   const macros = anchor.math_macros ?? EMPTY_MACROS;
@@ -2052,7 +2054,7 @@ export function InPlaceParagraphEditor({
   const isLineLockedRef = useRef(false);
   const goalXRef = useRef<number | null>(null);
   const stageBInitOffsetRef = useRef<number>(anchor.caret_text_offset ?? 0);
-  const pendingFirstActionsRef = useRef<StageAEdit[]>(initialStageAActions ?? []);
+  const pendingFirstActionsRef = useRef<StageAEdit[]>([]);
   const composingRef = useRef(false);
   const committedImeRef = useRef("");
   const lastInputAtRef = useRef<number>(initialDirtyFromTex !== undefined ? Date.now() : 0);
@@ -2068,6 +2070,10 @@ export function InPlaceParagraphEditor({
     caretRef.current = caret;
     setStageACaret(caret);
   };
+  const moveCaret = (caret: PdfCaret) => {
+    placeCaret(caret);
+    onStageAMove?.(caret);
+  };
   const [imeComposingText, setImeComposingText] = useState("");
   useLayoutEffect(() => {
     if (editingActive) return;
@@ -2077,8 +2083,9 @@ export function InPlaceParagraphEditor({
 
   // Optimistic echo: Stage A edits that Turbo accepted but whose frame (painted) or line
   // geometry (geometry) has not reached the page yet. Ordinals come from onStageAEdit.
-  const [echoOps, setEchoOps] = useState<{ n: number; action: StageAEdit }[]>([]);
-  const pendingInputRef = useRef<({ key: string } | { action: StageAEdit })[]>([]);
+  const [echoOps, setEchoOps] = useState<EchoOp[]>([]);
+  const [echoNow, setEchoNow] = useState(0);
+  const pendingInputRef = useRef<({ key: string } | { point: [number, number] } | { action: StageAEdit })[]>([]);
   const painted = turboPainted ?? 0;
   const geometry = turboGeometry ?? 0;
   const liveEchoOps = useMemo(() => echoOps.filter(op => op.n > geometry), [echoOps, geometry]);
@@ -2087,11 +2094,11 @@ export function InPlaceParagraphEditor({
     if (echoOps.length !== liveEchoOps.length) setEchoOps(liveEchoOps);
   }, [echoOps, liveEchoOps]);
   useEffect(() => {
-    if (!echoPending) return;
-    // Never leave a guess on the page if frames stop arriving.
-    const timer = window.setTimeout(() => setEchoOps([]), ECHO_SAFETY_MS);
+    const next = liveEchoOps.find(op => op.n > painted && op.at + 80 > echoNow);
+    if (!next) return;
+    const timer = window.setTimeout(() => setEchoNow(performance.now()), Math.max(1, next.at + 80 - performance.now()));
     return () => window.clearTimeout(timer);
-  }, [echoPending, echoOps, painted, geometry]);
+  }, [liveEchoOps, painted, echoNow]);
   const echoLine = pdfLines[stageACaret.lineIdx];
   const echoFace = useMemo(() => echoTypeface(anchor, echoLine),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2136,6 +2143,7 @@ export function InPlaceParagraphEditor({
   function getLineCharX(li: number, ci: number): number {
     const line = pdfLines[li];
     if (!line) return x0;
+    if (ci >= lineLength(li)) return Math.max(line.x1_bp, line.char_xs_bp?.[ci] ?? line.x1_bp);
     const xs = line.char_xs_bp;
     if (xs && xs.length > 0) return xs[Math.max(0, Math.min(xs.length - 1, ci))];
     const len = Math.max(1, lineLength(li));
@@ -2195,13 +2203,24 @@ export function InPlaceParagraphEditor({
       onStageASettle?.();
       return;
     }
-    placeCaret(nextCaret(caretRef.current, key));
+    moveCaret(nextCaret(caretRef.current, key));
+  }
+
+  function placePoint(x: number, y: number) {
+    let lineIdx = 0;
+    pdfLines.forEach((line, i) => {
+      if (Math.abs(line.baseline_y_bp - y) < Math.abs(pdfLines[lineIdx].baseline_y_bp - y)) lineIdx = i;
+    });
+    moveCaret({ lineIdx, charIdx: nearestCharOnLine(lineIdx, x) });
   }
 
   /** Returns true when Turbo echoes the edit, so a later queued caret move must wait again. */
   function editStageA(action: StageAEdit) {
     const handled = onStageAEdit?.(action, caretRef.current);
-    if (typeof handled === "number") setEchoOps(ops => [...ops, { n: handled, action }]);
+    if (typeof handled === "number") {
+      const at = performance.now();
+      setEchoOps(ops => [...ops, { n: handled, action, at }]);
+    }
     if (handled) return typeof handled === "number";
     pendingInputRef.current = [];
     switchToStageB(action);
@@ -2215,20 +2234,22 @@ export function InPlaceParagraphEditor({
     let echoed = false;
     while (queue.length) {
       const input = queue[0];
-      if ("key" in input) {
+      if (!("action" in input)) {
         if (echoed) {
           onStageASettle?.();
           break;
         }
         queue.shift();
-        placeCaret(nextCaret(caretRef.current, input.key));
+        if ("key" in input) moveCaret(nextCaret(caretRef.current, input.key));
+        else placePoint(...input.point);
       } else {
         queue.shift();
         echoed = editStageA(input.action) || echoed;
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [echoPending, editingActive]);
+    if (deactivated && !echoed && !queue.length) onClose();
+  }, [echoPending, editingActive, deactivated]);
 
   function enterStageB(action: StageAEdit | null) {
     if (action && pendingInputRef.current.length) {
@@ -2318,7 +2339,16 @@ export function InPlaceParagraphEditor({
   }
 
   useLayoutEffect(() => {
-    controls.current = { flush: flushCommit, format: action => applySelectionFormat(action, true), caret: getCaret };
+    controls.current = { flush: flushCommit, format: action => applySelectionFormat(action, true), caret: getCaret,
+      move: (x, y) => {
+        if (editingActive || deactivated || x < x0 - 5 || x > x1 + 36 || y < y0 || y > y1) return false;
+        if (echoPending || pendingInputRef.current.length) {
+          pendingInputRef.current.push({ point: [x, y] });
+          onStageASettle?.();
+        } else placePoint(x, y);
+        stageAInputRef.current?.focus({ preventScroll: true });
+        return true;
+      } };
     return () => { controls.current = null; };
   });
 
@@ -2560,6 +2590,8 @@ export function InPlaceParagraphEditor({
       if (target.closest("[data-inplace-editor]") || target.closest("[data-pdf-ctxmenu]") || target.closest("[data-radix-popper-content-wrapper]")) {
         return;
       }
+      const page = stageAInputRef.current?.closest("[data-page]");
+      if (page?.contains(target)) return;
       flushCommit();
       onClose();
     };
@@ -2745,9 +2777,10 @@ export function InPlaceParagraphEditor({
   } : undefined;
 
   if (!editingActive && hasStageALines) {
+    if (deactivated) return null;
     const line = pdfLines[stageACaret.lineIdx] ?? pdfLines[0];
     const echo = layoutEcho(liveEchoOps, painted, echoLine, stageACaret,
-      getLineCharX(stageACaret.lineIdx, stageACaret.charIdx), minCharForLine(stageACaret.lineIdx), echoFace);
+      getLineCharX(stageACaret.lineIdx, stageACaret.charIdx), minCharForLine(stageACaret.lineIdx), echoFace, echoNow);
     const caretX = echo.caretX;
     const echoTop = Math.min(line.y0_bp, line.baseline_y_bp - anchor.font_size_bp * 0.92);
     const echoHeight = Math.max(line.y1_bp, line.baseline_y_bp + anchor.font_size_bp * 0.3) - echoTop;
@@ -2763,8 +2796,7 @@ export function InPlaceParagraphEditor({
         data-inplace-editor=""
         className="pointer-events-none absolute inset-0 z-20"
       >
-        {/* Typed glyphs on paper-white boxes until the real TeX frame replaces them in the same paint. */}
-        {(echo.runs.length > 0 || echo.erasers.length > 0) && (
+        {echo.visible && (
           <svg
             aria-hidden
             data-turbo-echo={echo.runs.map(run => run.text).join("")}
@@ -2772,29 +2804,28 @@ export function InPlaceParagraphEditor({
             preserveAspectRatio="none"
             className="pointer-events-none absolute inset-0 size-full"
           >
-            {echo.erasers.map(([from, to], i) => (
-              <rect key={`erase-${i}`} x={from} y={echoTop} width={Math.max(0, to - from)} height={echoHeight} fill="#ffffff" />
-            ))}
+            <rect x={echo.from} y={echoTop} width={echo.to - echo.from} height={echoHeight} fill="white" />
             {echo.runs.map((run, i) => (
-              <g key={`run-${i}`}>
-                <rect x={run.x} y={echoTop} width={run.width} height={echoHeight} fill="#ffffff" />
-                <text x={run.x} y={line.baseline_y_bp} textLength={run.width} lengthAdjust="spacingAndGlyphs"
-                  fill="#111111" style={{ font: echoFace.font, whiteSpace: "pre" }}>{run.text}</text>
-              </g>
+              <text key={i} x={run.x} y={line.baseline_y_bp} textLength={run.width} lengthAdjust="spacingAndGlyphs"
+                fill="#111" style={{ font: echoFace.font, whiteSpace: "pre",
+                  textDecoration: run.pending ? "underline dotted rgba(16,185,129,0.65)" : undefined }}>{run.text}</text>
             ))}
+            {echo.suffixWidth > 0 && <text data-turbo-suffix="" x={caretX} y={line.baseline_y_bp} textLength={echo.suffixWidth}
+              lengthAdjust="spacingAndGlyphs" fill="#111" style={{ font: echoFace.font, whiteSpace: "pre" }}>{echo.suffix}</text>}
           </svg>
         )}
         {/* Pure-PDF native blinking caret, moved by transform so it glides between glyphs. */}
         <div
           aria-hidden
           data-stage-a-caret-visual=""
+          data-stage-a-char={echo.charIdx}
           style={{
             height: `${caretHeightBp * scale}px`,
             transform: `translate3d(${caretX * scale - 1}px, ${caretTopBp * scale}px, 0)`,
             transition: caretGlides ? CARET_GLIDE : "none",
           }}
           className="pdf-caret pointer-events-none absolute top-0 left-0 w-[2px] rounded-full bg-brand shadow-[0_0_4px_rgba(5,150,105,0.3)]"
-        />
+        >{echoPending && <span key={liveEchoOps.at(-1)?.n} className="pdf-caret-ripple" />}</div>
         {imeComposingText && !onStageAEdit && (
           <div
             style={{
@@ -2853,7 +2884,6 @@ export function InPlaceParagraphEditor({
             e.stopPropagation();
             onContextMenu?.(e, { x_bp: caretX, y_bp: caretCenterY });
           }}
-          onBlur={() => setEchoOps(ops => ops.length ? [] : ops)}
           onKeyDown={e => {
             if (composingRef.current || e.nativeEvent.isComposing) return;
             committedImeRef.current = "";

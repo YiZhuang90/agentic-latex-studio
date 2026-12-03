@@ -1024,8 +1024,10 @@ _PROSE_ENV_WRAP_RE = re.compile(
     r"^\s*\\begin\s*\{([a-zA-Z*]+)\}(?:\[[^\]]*\])?\s*([\s\S]*?)\s*\\end\s*\{\1\}\s*$"
 )
 _EQUATION_ENV_RE = re.compile(
-    r"^(\\begin\s*\{equation\*?\})([\s\S]*?)(\\end\s*\{equation\*?\})$"
+    r"(\\begin\s*\{(?P<env>" + "|".join(map(re.escape, sorted(_MATH_ONLY_ENVS))) +
+    r")\})([\s\S]*?)(\\end\s*\{(?P=env)\})"
 )
+_DISPLAY_MATH_RE = re.compile(_EQUATION_ENV_RE.pattern + r"|\\\[[\s\S]*?\\\]|(?<!\\)\$\$[\s\S]*?(?<!\\)\$\$")
 
 
 def _strip_tex_comment(line):
@@ -2156,12 +2158,12 @@ def _detect_math_expression(phrase_tex, macros=None):
     trimmed = (phrase_tex or "").strip()
     if not trimmed:
         return None
-    eq_m = _EQUATION_ENV_RE.match(trimmed)
+    eq_m = _EQUATION_ENV_RE.fullmatch(trimmed)
     if eq_m:
         return {
             "is_math": True,
-            "math_delim": [eq_m.group(1), eq_m.group(3)],
-            "math_inner": eq_m.group(2).strip(),
+            "math_delim": [eq_m.group(1), eq_m.group(4)],
+            "math_inner": eq_m.group(3).strip(),
             "math_macros": dict(macros or _DEFAULT_MATH_MACROS),
         }
     atoms = _top_level_atoms(trimmed)
@@ -3002,6 +3004,167 @@ def pdf_line_metric(line):
         "baseline_y_bp": round(line["baseline_y"], 2), "width_bp": round(max(0.0, x1 - x0), 2),
         "char_xs_bp": _build_char_xs_bp(line),
     }
+
+
+_PDF_CITATION = re.compile(
+    r"\[\d+(?:\s*[,;–-]\s*\d+)*\]|\((?=[^()]{1,130}\))(?:[^()]*[^\W\d_][^()]*\b\d{4}[a-z]?[^()]*)\)"
+    r"|\b[A-Z][\w’'-]+(?:\s+(?:et al\.|and [A-Z][\w’'-]+))?\s*\(\d{4}[a-z]?\)"
+)
+_PDF_REFERENCE = re.compile(
+    r"\b(?:fig(?:ure)?s?\.?|tables?|eq(?:uation)?s?\.?|sec(?:tion)?s?\.?|appendix|chapters?)\s+"
+    r"(?:\(\d+(?:\.\d+)*\)|\d+(?:\.\d+)*)", re.I,
+)
+
+
+def semantic_pdf_field(index, anchor, page, x, y, metrics, source_overrides=None, *, live=False):
+    """Find a field containing the PDF point and return its rendered rects and exact TeX span."""
+    hit = min((row for row in metrics if row["x0_bp"] - 2 <= x <= row["x1_bp"] + 2
+               and row["y0_bp"] - 2 <= y <= row["y1_bp"] + 2),
+              key=lambda row: abs(row["baseline_y_bp"] - y), default=None)
+    if hit is None:
+        return None
+    path = Path(anchor["file"])
+    try:
+        source, encoding = decode_source(_source_bytes(path, source_overrides))
+    except OSError:
+        return None
+    offsets = [0, *(m.end() for m in re.finditer("\n", source)), len(source)]
+    first, last = anchor["line_start"], anchor["line_end"]
+    start = offsets[max(0, first - 1)]
+    stop = offsets[min(last, len(offsets) - 1)]
+    macros = anchor.get("math_macros")
+    labels = index._get_label_map()
+    bib = index._get_bib_map()
+
+    def rect(row, a=0, b=None):
+        xs = row["char_xs_bp"]
+        left, right = (row["x0_bp"], row["x1_bp"]) if b is None else (xs[a], xs[b])
+        return [left, row["y0_bp"], right - left, row["y1_bp"] - row["y0_bp"]]
+
+    def result(kind, text, rects, span=None):
+        out = {"selected_text": text, "rects_bp": rects, "semantic_kind": kind}
+        if span:
+            raw = source[slice(*span)]
+            info = (_detect_math_expression(raw, macros) if kind == "math" else
+                    _detect_citation_expression(raw, bib) if kind == "cite" else _detect_cross_ref_expression(raw, labels))
+            out.update(phrase_span=list(span), phrase_tex=raw, style_context=None,
+                       direct_editable=bool(anchor.get("editable")), is_math=False, is_citation=False, is_cross_ref=False)
+            if encoding == "utf-8":
+                out["phrase_byte_span"] = utf8_byte_span(source, *span)
+            out.update(info or {})
+        else:
+            out.update(direct_editable=False, is_math=False, is_citation=False, is_cross_ref=False)
+        return out
+
+    # The same environment can own several separated PDF fragments and equation numbers.
+    low = offsets[max(0, first - 36)]
+    high = offsets[min(last + 35, len(offsets) - 1)]
+    for block in _DISPLAY_MATH_RE.finditer(source, low):
+        if block.start() >= high:
+            break
+        if block.start() >= stop or block.end() <= start:
+            continue
+        lo = source.count("\n", 0, block.start()) + 1
+        hi = lo + block[0].count("\n")
+        boxes = [box for _, file, line, box, kind in index.by_page[page]
+                 if file == str(path) and lo <= line <= hi and kind not in "[(" and box[3] < 45]
+
+        def in_block(row):
+            return any(row["x0_bp"] <= bx + bw + 8 and row["x1_bp"] >= bx - 8 and
+                       row["y0_bp"] - 2 <= by + bh and row["y1_bp"] + 2 >= by for bx, by, bw, bh in boxes)
+
+        rows = [row for row in metrics if in_block(row)] if not live else []
+        if not rows and not source[start:block.start()].strip() and not source[block.end():stop].strip():
+            # Live source may have moved since SyncTeX. Match the displayed rows by their math content.
+            inner = (_detect_math_expression(block[0], macros) or {}).get("math_inner", "")
+            inner = re.sub(r"\\(?:label|tag\*?|begin|end)\{[^{}]*\}", "", inner)
+            pieces = re.split(r"\\\\", inner)
+            math_rows = {_math_plain(piece, macros).replace(" ", "") for piece in pieces}
+            math_rows.discard("")
+            rows = [row for row in metrics if abs(row["baseline_y_bp"] - hit["baseline_y_bp"]) <= 24 * len(pieces) and
+                    _math_plain(re.sub(r"\s+\(\d+(?:\.\d+)*\)\s*$", "", row["text"])).replace(" ", "") in math_rows]
+        if hit in rows:
+            rows.sort(key=lambda row: (round(row["baseline_y_bp"] / 3), row["x0_bp"]))
+            return result("math", "\n".join(row["text"] for row in rows), list(map(rect, rows)), block.span())
+
+    # Include nearby lines in the same column so wrapped citations keep both fragments.
+    rows = sorted((row for row in metrics if abs(row["baseline_y_bp"] - hit["baseline_y_bp"]) <= 36 and
+                   row["x0_bp"] < hit["x1_bp"] and row["x1_bp"] > hit["x0_bp"]),
+                  key=lambda row: row["baseline_y_bp"])
+    starts = [0]
+    for row in rows:
+        starts.append(starts[-1] + len(row["text"]) + 1)
+    rendered = "\n".join(row["text"] for row in rows)
+
+    def fragments(a, b):
+        return [rect(row, max(0, a - off), min(len(row["text"]), b - off))
+                for row, off in zip(rows, starts) if a < off + len(row["text"]) and b > off]
+
+    def contains(rects):
+        return any(rx - 1 <= x <= rx + rw + 1 and ry - 1 <= y <= ry + rh + 1 for rx, ry, rw, rh in rects)
+
+    # SyncTeX can report an adjacent source line when PDF prose wraps or joins source lines.
+    start = offsets[max(0, first - 2)]
+    snippet = source[start:offsets[min(last + 1, len(offsets) - 1)]]
+    atoms = _collect_flat_atoms(snippet)
+    cites = [(a, b) for a, b, kind, *_ in atoms if kind == "cmd" and _CITE_CMD_RE.match(snippet[a:b])]
+    refs = list(_REF_ITEM_RE.finditer(snippet))
+
+    for kind, pattern in (("cite", _PDF_CITATION), ("ref", _PDF_REFERENCE)):
+        for match in pattern.finditer(rendered):
+            boxes = fragments(*match.span())
+            if not contains(boxes):
+                continue
+            span = None
+            if kind == "cite":
+                span = _match_single_citation(snippet, atoms, match[0], bib,
+                                              context_before=rendered[:match.start()], context_after=rendered[match.end():])
+                if span is None and len(cites) == 1:
+                    span = cites[0]
+            else:
+                matching = [ref for ref in refs if plain_text(_expand_refs_for_scoring(ref[0], labels), strip_numbers=False)
+                            == plain_text(match[0], strip_numbers=False)]
+                if len(matching) == 1:
+                    span = matching[0].span()
+            if span is None:
+                literal = list(re.finditer(re.escape(" ".join(match[0].split())).replace(r"\ ", r"[\s~]+"), snippet, re.I))
+                if len(literal) == 1:
+                    span = literal[0].span()
+            absolute = tuple(start + pos for pos in span) if span else None
+            return result(kind, match[0].replace("\n", " "), boxes, absolute)
+
+    for ref in refs:
+        label = labels.get(ref[3], {})
+        number = label.get("number")
+        if not number or ref[1].strip():
+            continue
+        printed = f"({number})" if ref[2].lower() == "eqref" else number
+        for match in re.finditer(r"(?<![\w.])" + re.escape(printed) + r"(?!\w|\.\d)", rendered):
+            boxes = fragments(*match.span())
+            if contains(boxes):
+                return result("ref", match[0], boxes, (start + ref.start(), start + ref.end()))
+
+    # Normalize glyph by glyph so the matched PDF range still has exact display offsets.
+    folded = [(i, token) for i, ch in enumerate(rendered) if (token := "." if ch == "." else _math_plain(ch))]
+    compact = "".join(token for _, token in folded)
+    positions = [i for i, token in folded for _ in token]
+    for a, b, kind, *_ in atoms:
+        raw = snippet[a:b]
+        if kind != "math" or not _detect_math_expression(raw, macros):
+            continue
+        needle = _math_plain(raw, macros).replace(" ", "")
+        if not needle:
+            continue
+        for match in re.finditer(re.escape(needle), compact):
+            left, right = positions[match.start()], positions[match.end() - 1] + 1
+            if rendered[left:left + 1].isalnum() and left and rendered[left - 1].isalnum():
+                continue
+            if rendered[right - 1:right].isalnum() and rendered[right:right + 1].isalnum():
+                continue
+            boxes = fragments(left, right)
+            if contains(boxes):
+                return result("math", rendered[left:right], boxes, (start + a, start + b))
+    return None
 
 
 def _split_margin_lines(lines, pw, ph, body_x0, body_x1):

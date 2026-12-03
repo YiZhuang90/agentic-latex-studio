@@ -840,7 +840,7 @@ class Studio:
             temporary.unlink(missing_ok=True)
 
     def _turbo_edit_frame(self, tex_path, page, byte_offset, delete_len, insert_text, dpi, include_text,
-                          char_span=None, file=None, source_sha256=None, typing=False, clip_band_bp=None):
+                          char_span=None, file=None, source_sha256=None, typing=False, clip_band_bp=None, flush_source=False):
         if not is_turbo_available():
             return {"ok": False, "turbo_available": False, "turbo_active": False, "fallback": "pdflatex"}
         if (type(page) is not int or not 1 <= page < 2**31 or type(dpi) is not int or not 1 <= dpi <= 1200 or
@@ -928,6 +928,8 @@ class Studio:
                 accepted = True
                 metadata = {"source_sha256": hashlib.sha256(updated).hexdigest(), "byte_len": len(updated),
                             "delta_bytes": len(updated) - len(live), "turbo_revision": self._turbo_revision}
+                if flush_source:
+                    self._flush_turbo_writes(main)
                 return {**self._render_turbo_frame(main, session, page, dpi, started, build_id, include_text,
                                                    clip_band_bp), **metadata}
             except TurboError as exc:
@@ -1118,7 +1120,7 @@ class Studio:
                     record.last_attempted["normal"] = sig
                     trigger_initial = mounted
                     busy = True
-            state = {"backend_api_version": 3,
+            state = {"backend_api_version": 4,
                      "changed": since_seq != self.seq or include_text_layer or bool(trigger_auto) or bool(trigger_initial),
                      "state_seq": self.seq, "stale_source": stale, "build_in_progress": busy}
             if path:
@@ -1808,12 +1810,13 @@ class Studio:
         "build_id": STRING, "direction": choice("inverse", "forward"), "page": INDEX,
         "x_bp": NUMBER, "y_bp": NUMBER, "rect_bp": RECT, "selected_text": STRING,
         "context_before": STRING, "context_after": STRING,
+        "semantic_field": prop("boolean", default=False),
         "crop_preview": prop("boolean", default=False), "tex_file": STRING, "tex_path": STRING,
         "line": INDEX, "search_text": STRING,
     }, ("build_id", "direction"), app=True)
     def synctex(self, build_id, direction, page=None, x_bp=None, y_bp=None, rect_bp=None, selected_text="",
                 context_before="", context_after="",
-                crop_preview=False, tex_file=None, tex_path=None, line=None, search_text=None):
+                crop_preview=False, tex_file=None, tex_path=None, line=None, search_text=None, semantic_field=False):
         snapshot = self.resolve_snapshot(build_id, tex_path or tex_file)
         main = self.current_path(tex_path) if tex_path else snapshot.tex_path
         pending, live_lines = self._lookup_preview(main, snapshot, page)
@@ -1834,6 +1837,7 @@ class Studio:
             page, x_bp, y_bp, rect_bp, selected_text,
             context_before=context_before or "", context_after=context_after or "",
             source_overrides=pending, live_word=turbo_word_at(live_lines, x_bp, y_bp) if live_lines is not None else None,
+            semantic=semantic_field, live_lines=live_lines,
         )
         result["build_id"] = snapshot.build_id
         if crop_preview:
@@ -2377,6 +2381,7 @@ class Studio:
         "include_text": prop("boolean"),
         "clip_band_bp": prop("array", minItems=2, maxItems=2, items=prop("number", minimum=0)),
         "typing": prop("boolean"),
+        "flush_source": prop("boolean"),
         "doc_mode": choice("normal", "diff"),
     }, ("action",), app=True)
     def app_action(
@@ -2408,6 +2413,7 @@ class Studio:
         char_span=None,
         source_sha256=None,
         typing=False,
+        flush_source=False,
         doc_mode=None,
     ):
         if action == "turbo_status":
@@ -2433,7 +2439,7 @@ class Studio:
             return "TeXpresso Turbo preparation", {"turbo_available": available, "turbo_active": active}
         if action == "turbo_edit_frame":
             frame = self._turbo_edit_frame(tex_path, page, byte_offset, delete_len, insert_text, dpi, include_text,
-                                           char_span, file, source_sha256, typing, clip_band_bp)
+                                           char_span, file, source_sha256, typing, clip_band_bp, flush_source)
             return ("TeXpresso Turbo frame" if frame["ok"] else "TeXpresso Turbo frame unavailable"), frame
         path = self.current_path(tex_path)
         project_root = (find_project_root(path) or path.parent).resolve()

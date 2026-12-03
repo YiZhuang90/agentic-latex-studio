@@ -15,7 +15,7 @@ from threading import Lock, RLock
 import time
 import uuid
 
-from .synctex_engine import SyncIndex
+from .synctex_engine import SyncIndex, _extract_pdf_lines_fast, pdf_line_metric, semantic_pdf_field
 from .win_proc import retry_file_op
 
 
@@ -110,16 +110,32 @@ class Snapshot:
         return match
 
     def inverse(self, page, x, y, rect=None, selected_text="", context_before="", context_after="",
-                *, source_overrides=None, live_word=None):
-        _, derotation = self.page_matrices[page - 1]
+                *, source_overrides=None, live_word=None, semantic=False, live_lines=None):
+        rotation, derotation = self.page_matrices[page - 1]
+        page_x, page_y = x, y
         x, y = transform_point(derotation, x, y)
         raw_rect = transform_rect(derotation, rect) if rect else None
-        hint = selected_text or (self.word_at(page, x, y) if live_word is None else live_word)
-        result = self.index.inverse(
-            page, x, y, raw_rect, hint,
-            context_before=context_before, context_after=context_after,
-            source_overrides=source_overrides, live_layout=live_word is not None,
-        )
+        def lookup(hint):
+            return self.index.inverse(
+                page, x, y, raw_rect, hint, context_before=context_before, context_after=context_after,
+                source_overrides=source_overrides, live_layout=live_word is not None,
+            )
+
+        if semantic:
+            # A fragment such as a citation year can match the bibliography better than the clicked source.
+            result = lookup("") if live_lines is None else lookup(live_word or "")
+            if live_lines is None:
+                with MUPDF_LOCK:
+                    lines, *_ = _extract_pdf_lines_fast(self.pdf, page)
+                field = semantic_pdf_field(self.index, result, page, x, y, list(map(pdf_line_metric, lines)), source_overrides)
+                if field:
+                    field["rects_bp"] = [transform_rect(rotation, box) for box in field["rects_bp"]]
+            else:
+                field = semantic_pdf_field(self.index, result, page, page_x, page_y, live_lines, source_overrides, live=True)
+            if field:
+                result.update(field)
+                return result
+        result = lookup(selected_text or (self.word_at(page, x, y) if live_word is None else live_word))
         result["selected_text"] = selected_text
         return result
 

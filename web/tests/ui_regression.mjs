@@ -37,7 +37,7 @@ before(async () => {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   origin = `http://127.0.0.1:${server.address().port}`;
-  browser = await chromium.launch();
+  browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE });
 });
 
 after(async () => {
@@ -51,7 +51,7 @@ after(async () => {
 });
 
 // `turbo` serves Turbo frames that the test releases one at a time; `paragraph` makes a click open Stage A.
-function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45, 88, 58], paragraph }) {
+function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45, 88, 58], paragraph, words, field }) {
   let seq = 1;
   let mode = "normal";
   let word = "Sample";
@@ -60,6 +60,8 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
   const insertions = [];
   const turboRequests = [];
   const unexpected = [];
+  const lookups = [];
+  const annotations = [];
   const buildId = () => `build-${seq}`;
   const state = (changed = true) => ({
     ...(apiVersion === undefined ? {} : { backend_api_version: apiVersion }),
@@ -76,7 +78,7 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
     },
     diagnostics: null,
     focus_target: null,
-    text_layer: [[[...wordBox, word]]],
+    text_layer: [words ?? [[...wordBox, word]]],
   });
   const ok = structuredContent => ({ result: { content: [], structuredContent } });
   const error = text => ({ result: { content: [{ type: "text", text }], isError: true } });
@@ -121,10 +123,16 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
             return ok(state());
           }
           break;
-        case "latex_studio_app_synctex_lookup": return ok({
-          build_id: buildId(), file: texPath, direct_editable: true, source_sha256: "fixture-sha",
-          edit_span: [0, word.length], tex_snippet: word, selected_text: word,
-        });
+        case "latex_studio_app_synctex_lookup":
+          lookups.push(args);
+          return ok({
+            build_id: buildId(), file: texPath, direct_editable: true, source_sha256: "fixture-sha",
+            edit_span: [0, word.length], tex_snippet: word, selected_text: word,
+            ...(args.semantic_field && field),
+          });
+        case "latex_studio_app_annotations":
+          annotations.push(args.annotation);
+          return ok({ annotations: [] });
         case "latex_studio_app_direct_edit":
           directEdits.push(args);
           if ((apiVersion ?? 1) < 2 && "page" in args) return error("Unknown argument: page");
@@ -142,7 +150,7 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
     return error(`Unexpected mock request: ${label}`);
   }
 
-  return { reply, directEdits, insertLookups, insertions, turboRequests, unexpected };
+  return { reply, directEdits, insertLookups, insertions, turboRequests, unexpected, lookups, annotations };
 }
 
 async function withStudio(options, run) {
@@ -425,7 +433,8 @@ test("Turbo typing sends fast band frames, echoes at 0 ms, and settles at 144 DP
     // First keystroke: no Turbo base yet, so a full 108 DPI page without text.
     await input.press("a");
     assert.equal(await echo.getAttribute("data-turbo-echo"), "a", "the echo is up before the server replies");
-    assert.match(await caret.evaluate(node => node.style.transition), /transform 55ms cubic-bezier\(0\.22, 1, 0\.36, 1\)/);
+    assert.equal(await caret.locator(".pdf-caret-ripple").count(), 1);
+    assert.match(await caret.evaluate(node => node.style.transition), /transform 60ms cubic-bezier\(0\.22, 1, 0\.36, 1\)/);
     const echoed = await caretX();
     assert.ok(echoed > start + 2, `the caret advanced by the measured glyph (${start} -> ${echoed})`);
     await waitUntil(() => mock.turboRequests.length === 1, "the first typing frame");
@@ -440,7 +449,7 @@ test("Turbo typing sends fast band frames, echoes at 0 ms, and settles at 144 DP
 
     // Next keystroke: a 108 DPI strip around the paragraph, composited without a full repaint.
     await input.press("b");
-    assert.equal(await echo.getAttribute("data-turbo-echo"), "b");
+    assert.equal(await echo.getAttribute("data-turbo-echo"), "ab");
     await waitUntil(() => mock.turboRequests.length === 2, "the band frame");
     const second = mock.turboRequests[1].args;
     assert.deepEqual([second.clip_band_bp, second.include_text, second.dpi], [[0, 106], false, 108]);
@@ -465,3 +474,199 @@ test("Turbo typing sends fast band frames, echoes at 0 ms, and settles at 144 DP
     assert.equal(mock.turboRequests.length, 3, "no frames after the settle");
   });
 });
+
+const sampleBox = [40, 45, 88, 58];
+const stageA = "[data-stage-a-caret]";
+const visualCaret = "[data-stage-a-caret-visual]";
+const echoStrip = "[data-turbo-echo]";
+const selectionHighlight = "[data-pdf-selection]";
+const metric = text => stageAParagraph({ tex: text, box: sampleBox }).pdf_lines[0];
+const caretTargetX = locator => locator.evaluate(node => new DOMMatrix(node.style.transform).m41);
+
+for (const [label, original, index, typed] of [
+  ["line end", "Sample", 6, "speed"],
+  ["before punctuation", "Sample, again", 6, "speed"],
+  ["mid-word with Unicode", "Sample", 3, "spéed"],
+]) {
+  test(`Turbo keeps the caret after the last typed character at ${label}`, async () => {
+    const paragraph = stageAParagraph({ tex: original, box: sampleBox });
+    paragraph.clicked_char_in_line = paragraph.caret_text_offset = index;
+    await withStudio({ apiVersion: 3, turbo: true, paragraph }, async ({ page, app, mock }) => {
+      await tab(app, "直接改").click();
+      await page.mouse.click(...(await pagePoint(app))(40 + 8 * index, 51));
+      await app.locator(stageA).waitFor({ state: "attached" });
+      const caret = app.locator(visualCaret);
+      const echo = app.locator(echoStrip);
+      await page.keyboard.press(typed[0]);
+      await waitUntil(() => mock.turboRequests.length === 1, "first glyph request held in flight");
+      for (const glyph of Array.from(typed.slice(1, -1))) await page.keyboard.insertText(glyph);
+      const beforeD = await caretTargetX(caret);
+      await page.keyboard.press("d");
+      assert.equal(await echo.getAttribute("data-turbo-echo"), typed);
+      const afterD = await caretTargetX(caret);
+      assert.ok(afterD > beforeD);
+      assert.equal(await caret.getAttribute("data-stage-a-char"), String(index + typed.length));
+      if (index < original.length) {
+        const suffix = echo.locator("[data-turbo-suffix]");
+        assert.equal(await suffix.textContent(), original.slice(index));
+        assert.ok(Number(await suffix.getAttribute("x")) > 40 + 8 * index);
+      }
+
+      await waitUntil(async () => await echo.locator('text[style*="dotted"]').count() > 0, "delayed dotted underline");
+      mock.turboRequests[0].release({ text_lines: [metric(original.slice(0, index) + typed[0] + original.slice(index))] });
+      await waitUntil(() => mock.turboRequests.length === 2, "latest request after older text frame");
+      assert.equal(await caretTargetX(caret), afterD);
+      assert.equal(await caret.getAttribute("data-stage-a-char"), String(index + typed.length));
+      const { byte_offset, delete_len, insert_text } = mock.turboRequests[1].args;
+      const previous = original.slice(0, index) + typed[0] + original.slice(index);
+      assert.equal(previous.slice(0, byte_offset - 100) + insert_text + previous.slice(byte_offset - 100 + delete_len),
+        original.slice(0, index) + typed + original.slice(index));
+      mock.turboRequests[1].release({});
+      await echo.waitFor({ state: "detached" });
+      assert.equal(await caretTargetX(caret), afterD);
+
+      await waitUntil(() => mock.turboRequests.length === 3, "settle request");
+      const settled = metric(original.slice(0, index) + typed + original.slice(index));
+      // Legacy geometry without the final edge must still use the PDF line's right edge.
+      if (index === original.length) settled.char_xs_bp.pop();
+      mock.turboRequests[2].release({ text_lines: [settled] });
+      const scale = (await app.locator("[data-page]").boundingBox()).width / 300;
+      await waitUntil(async () => Math.abs(await caretTargetX(caret) - ((40 + 8 * (index + typed.length)) * scale - 1)) < .5,
+        "settled caret at the trailing edge of d");
+      assert.equal(await caret.getAttribute("data-stage-a-char"), String(index + typed.length));
+      assert.equal(mock.directEdits.length, 0);
+    });
+  });
+}
+
+test("Turbo queues a burst-time click, arrow and edit without falling back", async () => {
+  await withStudio({ apiVersion: 3, turbo: true, paragraph: stageAParagraph({ tex: "Sample", box: sampleBox }) }, async ({ page, app, mock }) => {
+    await tab(app, "直接改").click();
+    const point = await pagePoint(app);
+    await page.mouse.click(...point(86, 51));
+    await app.locator(stageA).waitFor({ state: "attached" });
+    await page.keyboard.press("a");
+    await waitUntil(() => mock.turboRequests.length === 1, "typing request");
+    await page.mouse.click(...point(56, 51));
+    await page.keyboard.press("ArrowLeft");
+    await page.keyboard.press("z");
+    mock.turboRequests[0].release({});
+    await waitUntil(() => mock.turboRequests.length === 2, "on-demand geometry");
+    assert.equal(mock.turboRequests[1].args.include_text, true);
+    mock.turboRequests[1].release({ ok: false, error: "preview temporarily busy" });
+    await waitUntil(() => mock.turboRequests.length === 3, "retry for missing geometry");
+    mock.turboRequests[2].release({ text_lines: [metric("Samplea")] });
+    await waitUntil(() => mock.turboRequests.length === 4, "queued edit in Turbo");
+    assert.deepEqual([mock.turboRequests[3].args.byte_offset, mock.turboRequests[3].args.insert_text], [101, "z"]);
+    assert.equal(await app.locator("[data-stage-b-prose]").count(), 0);
+    assert.equal(mock.directEdits.length, 0);
+    mock.turboRequests[3].release({});
+    await waitUntil(() => mock.turboRequests.length === 5, "settle queued edit");
+    mock.turboRequests[4].release({ text_lines: [metric("Szamplea")] });
+  });
+});
+
+test("a genuine Turbo failure logs its reason and persists accepted typing through the full build", async () => {
+  await withStudio({ apiVersion: 3, turbo: true, paragraph: stageAParagraph({ tex: "Sample", box: sampleBox }) }, async ({ page, app, mock }) => {
+    const traces = [];
+    page.on("console", event => { if (event.text().includes("[turbo-trace]")) traces.push(event.text()); });
+    await tab(app, "直接改").click();
+    await page.mouse.click(...(await pagePoint(app))(86, 51));
+    await app.locator(stageA).waitFor({ state: "attached" });
+    await page.keyboard.press("d");
+    await waitUntil(() => mock.turboRequests.length === 1, "failing typing request");
+    mock.turboRequests[0].release({ ok: false, error: "XeTeX engine unavailable" });
+    await waitUntil(() => mock.directEdits.length === 1, "fallback edit persisted");
+    assert.equal(mock.directEdits[0].replacement, "Sampled");
+    assert.ok(traces.some(trace => trace.includes("XeTeX engine unavailable")));
+  });
+});
+
+test("window blur hides the Stage A caret and clears PDF selection after pointer departure", async () => {
+  await withStudio({ apiVersion: 4, turbo: true, paragraph: stageAParagraph({ tex: "Sample", box: sampleBox }) }, async ({ page, app, mock }) => {
+    await tab(app, "直接改").click();
+    const point = await pagePoint(app);
+    const blur = () => app.locator("html").evaluate(node => node.ownerDocument.defaultView.dispatchEvent(new Event("blur")));
+    await page.mouse.click(...point(86, 51));
+    await app.locator(stageA).waitFor({ state: "attached" });
+    await page.mouse.move(6, 6);
+    await page.keyboard.press("a");
+    assert.equal(await app.locator(echoStrip).getAttribute("data-turbo-echo"), "a");
+    await page.keyboard.press("ArrowLeft");
+    await page.keyboard.press("z");
+    await blur();
+    await app.locator(visualCaret).waitFor({ state: "detached" });
+    assert.equal(await app.locator(echoStrip).count(), 0);
+    await waitUntil(() => mock.turboRequests.length === 1, "accepted edit on blur");
+    mock.turboRequests[0].release({});
+    await waitUntil(() => mock.turboRequests.length === 2, "blur settle");
+    assert.equal(mock.turboRequests[1].args.flush_source, true);
+    mock.turboRequests[1].release({ text_lines: [metric("Samplea")] });
+    await waitUntil(() => mock.turboRequests.length === 3, "queued edit is committed even though the caret is hidden");
+    assert.deepEqual([mock.turboRequests[2].args.byte_offset, mock.turboRequests[2].args.insert_text], [106, "z"]);
+    mock.turboRequests[2].release({});
+    await waitUntil(() => mock.turboRequests.length === 4, "final blur settle");
+    assert.equal(mock.turboRequests[3].args.flush_source, true);
+    mock.turboRequests[3].release({ text_lines: [metric("Sampleza")] });
+
+    await page.mouse.click(...point(85, 51));
+    await app.locator(visualCaret).waitFor();
+    await selectSample(page, app);
+    await app.locator(selectionHighlight).first().waitFor();
+    await app.locator("html").evaluate(node => {
+      const doc = node.ownerDocument;
+      Object.defineProperty(doc, "hidden", { configurable: true, value: true });
+      doc.dispatchEvent(new Event("visibilitychange"));
+      Reflect.deleteProperty(doc, "hidden");
+    });
+    await app.locator(selectionHighlight).first().waitFor({ state: "detached" });
+    assert.equal(await app.locator(visualCaret).count(), 0);
+  });
+});
+
+for (const [kind, selected, tex, words, rects, point] of [
+  ["cite", "(Author 1929)", "\\citep{author}", [[40, 45, 75, 58, "(Author"], [79, 45, 109, 58, "1929)"]],
+    [[40, 45, 69, 13]], [94, 51]],
+  ["math", "2.5 × 10³", "$2.5\\times10^3$", [[40, 45, 61, 58, "2.5"], [65, 45, 72, 58, "×"], [78, 45, 95, 58, "10³"]],
+    [[40, 45, 55, 13]], [50, 51]],
+  ["math", "x = 1\ny = 2", "\\begin{align}x&=1\\\\y&=2\\end{align}",
+    [[70, 45, 100, 58, "x = 1"], [70, 65, 104, 78, "y = 2"]], [[70, 45, 30, 13], [70, 65, 34, 13]], [80, 71]],
+  ["ref", "section 2.1", "section~\\ref{sec}", [[40, 45, 84, 58, "section"], [89, 45, 105, 58, "2.1"]],
+    [[40, 45, 65, 13]], [95, 51]],
+]) {
+  test(`double-click selects the full field ${selected.replace("\n", " / ")} in both modes`, async () => {
+    const field = { semantic_kind: kind, rects_bp: rects, selected_text: selected, phrase_tex: tex, phrase_span: [10, 10 + tex.length],
+      is_math: kind === "math", is_citation: kind === "cite", is_cross_ref: kind === "ref",
+      cite_cmd: "citep", cite_keys: ["author"], math_delim: ["$", "$"], math_inner: "x = 1" };
+    await withStudio({ apiVersion: 4, words, field }, async ({ page, app, mock }) => {
+      const absolute = (await pagePoint(app))(...point);
+      await tab(app, "划词批注").click();
+      await page.mouse.dblclick(...absolute);
+      const annotation = app.locator("#annotation");
+      await annotation.fill("Review this field");
+      await waitUntil(() => mock.lookups.some(request => request.semantic_field), "semantic lookup");
+      await waitUntil(async () => await app.locator(selectionHighlight).count() === rects.length, "every field rect highlighted");
+      await app.getByRole("button", { name: "加入批注" }).click();
+      await waitUntil(() => mock.annotations.length === 1, "annotation mutation");
+      assert.equal(mock.annotations[0].selected_text, selected);
+      assert.deepEqual(mock.annotations[0].rects_bp, rects);
+
+      await tab(app, "直接改").click();
+      await page.mouse.dblclick(...absolute);
+      await waitUntil(() => mock.lookups.filter(request => request.semantic_field).length === 2, "direct field lookup");
+      await app.locator(`[data-pdf-selection="${kind}"]`).first().waitFor();
+      await app.locator("html").evaluate(node => {
+        const doc = node.ownerDocument;
+        Object.defineProperty(doc.defaultView.navigator, "clipboard", {
+          value: { writeText: async value => { doc.documentElement.dataset.copiedField = value; } },
+        });
+      });
+      await page.keyboard.press("Control+c");
+      await waitUntil(async () => await app.locator("html").getAttribute("data-copied-field") === selected, "full field copied");
+      await page.keyboard.press("Delete");
+      await waitUntil(() => mock.directEdits.length === 1, "whole-field deletion");
+      assert.deepEqual([mock.directEdits[0].original_snippet, mock.directEdits[0].edit_span, mock.directEdits[0].replacement],
+        [tex, field.phrase_span, ""]);
+    });
+  });
+}
