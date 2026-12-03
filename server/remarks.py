@@ -203,10 +203,12 @@ def instrument_tex_with_remarks(
     *,
     file_path: str = "",
     is_unicode_engine: bool = False,
+    first_index: int = 1,
+    load_color: bool = False,
 ) -> tuple[str, list[dict]]:
     """Produce an in-memory instrumented .tex copy rendering human % remarks in-flow (1:1 line count)."""
     remarks = extract_human_remarks(tex_text, file_path=file_path)
-    if not remarks:
+    if not remarks and not load_color:
         return tex_text, []
 
     eol = "\r\n" if "\r\n" in tex_text else "\n"
@@ -231,7 +233,8 @@ def instrument_tex_with_remarks(
             )
 
     by_line = {r["line"]: r for r in remarks}
-    for r in remarks:
+    for idx, r in enumerate(remarks, first_index):
+        r.update(idx=idx, id=f"rem_{r['line']}_{idx}")
         r["_tex"] = _format_remark_tex(r, is_unicode_engine=is_unicode_engine)
 
     defer_stack: list[str] = []
@@ -298,6 +301,39 @@ def instrument_tex_with_remarks(
     if trailing_nl:
         out += eol
     return out, remarks
+
+
+def locate_turbo_remarks(lines, remarks, page):
+    """Project note markers from the live glyph geometry, including wrapped note text."""
+    text = "\n".join(line["text"] for line in lines)
+    by_idx = {remark["idx"]: remark for remark in remarks}
+    located = []
+    for match in re.finditer(r"\[Note\s*#(\d+)\s*[:\]]", text):
+        remark = by_idx.get(int(match[1]))
+        if not remark:
+            continue
+        end = match.end()
+        # The fallback marker ends at ]. A full marker has as many closing brackets
+        # as its source text plus the one added by the instrumenter.
+        if match[0].endswith(":"):
+            for _ in range(remark["text"].count("]") + 1):
+                close = text.find("]", end)
+                if close < 0:
+                    break
+                end = close + 1
+        offset, rects = 0, []
+        for line in lines:
+            size = len(line["text"])
+            a, b = max(0, match.start() - offset), min(size, end - offset)
+            if a < b:
+                xs = line["char_xs_bp"]
+                rects.append([xs[a], line["y0_bp"], xs[b], line["y1_bp"]])
+            offset += size + 1
+            if offset >= end:
+                break
+        if rects:
+            located.append({**remark, "page": page, "rects_bp": rects, "union_box_bp": _union_box(rects)})
+    return located
 
 
 def _group_word_boxes_by_line(boxes: list[tuple[float, float, float, float]]) -> list[list[float]]:
@@ -448,35 +484,19 @@ def _atomic_write_text(path: Path, text: str, encoding: str):
 
 def update_remark_in_tex(tex_path: Path, line: int, new_text: str) -> str:
     """Update the % remark on 1-based line (or delete if new_text is empty)."""
-    cleaned = " ".join((new_text or "").splitlines()).strip()
-    if not cleaned:
-        return delete_remark_in_tex(tex_path, line)
     path = Path(tex_path).resolve()
-    raw = retry_file_op(path.read_bytes)
-    text, encoding = decode_source(raw)
-    eol = "\r\n" if "\r\n" in text else "\n"
-    trailing_nl = text.endswith("\n")
-    lines = text.splitlines()
-    if not 1 <= line <= len(lines):
-        raise ValueError(f"备注行号超出范围：{line}")
-    target_line = lines[line - 1]
-    pct = _find_unescaped_percent(target_line)
-    if pct < 0:
-        raise ValueError(f"第 {line} 行未找到 % 备注")
-    code_before = target_line[:pct]
-    if code_before.strip():
-        lines[line - 1] = f"{code_before.rstrip(' \t')} % {cleaned}"
-    else:
-        lines[line - 1] = f"{code_before}% {cleaned}"
-    updated = eol.join(lines) + (eol if trailing_nl else "")
+    updated, encoding = decode_source(edit_remark_bytes(retry_file_op(path.read_bytes), line, new_text))
     _atomic_write_text(path, updated, encoding)
     return updated
 
 
 def delete_remark_in_tex(tex_path: Path, line: int) -> str:
     """Delete the % remark on 1-based line (drops standalone line or strips inline % suffix)."""
-    path = Path(tex_path).resolve()
-    raw = retry_file_op(path.read_bytes)
+    return update_remark_in_tex(tex_path, line, "")
+
+
+def edit_remark_bytes(raw: bytes, line: int, new_text: str) -> bytes:
+    cleaned = " ".join((new_text or "").splitlines()).strip()
     text, encoding = decode_source(raw)
     eol = "\r\n" if "\r\n" in text else "\n"
     trailing_nl = text.endswith("\n")
@@ -488,13 +508,15 @@ def delete_remark_in_tex(tex_path: Path, line: int) -> str:
     if pct < 0:
         raise ValueError(f"第 {line} 行未找到 % 备注")
     code_before = target_line[:pct]
-    if code_before.strip():
+    if cleaned:
+        prefix = code_before.rstrip(" \t") + " " if code_before.strip() else code_before
+        lines[line - 1] = f"{prefix}% {cleaned}"
+    elif code_before.strip():
         lines[line - 1] = code_before.rstrip(" \t")
     else:
         del lines[line - 1]
     updated = eol.join(lines) + (eol if trailing_nl and lines else "")
-    _atomic_write_text(path, updated, encoding)
-    return updated
+    return updated.encode(encoding)
 
 
 def list_project_figures(project_root: Path, main_tex_path: Path | None = None) -> list[str]:
@@ -668,9 +690,16 @@ def resolve_insert_anchor_info(
     caret_file: str | None = None,
     caret_offset: int | None = None,
     source_sha256: str | None = None,
+    source_overrides=None,
+    live_word=None,
 ) -> dict:
     """Resolve right-click PDF coordinates to a source-free insertion anchor."""
-    inv = snapshot.inverse(page, x_bp, y_bp, None, selected_text or "")
+    live = {}
+    if source_overrides:
+        live["source_overrides"] = source_overrides
+    if live_word is not None:
+        live["live_word"] = live_word
+    inv = snapshot.inverse(page, x_bp, y_bp, None, selected_text or "", **live)
     root = Path(project_root).resolve()
     main_path = Path(main_tex_path).resolve()
 
@@ -691,7 +720,8 @@ def resolve_insert_anchor_info(
         target_file = raw_file
 
     line = max(1, int(inv.get("line_start") or 1))
-    raw = retry_file_op(target_file.read_bytes)
+    raw = (source_overrides[target_file] if source_overrides and target_file in source_overrides
+           else retry_file_op(target_file.read_bytes))
     full_text, _ = decode_source(raw)
     lines = full_text.splitlines()
     if lines:
@@ -746,7 +776,7 @@ def resolve_insert_anchor_info(
         "line": line,
         "anchor_preview": anchor_preview,
         "inline_char_offset": inline_offset,
-        **({"source_sha256": source_sha256} if caret_file is not None else {}),
+        "source_sha256": hashlib.sha256(raw).hexdigest(),
         "block_after_line": block_after_line,
         "available_cites": inv.get("available_cites") or [],
         "available_labels": inv.get("available_labels") or [],
@@ -755,22 +785,19 @@ def resolve_insert_anchor_info(
     }
 
 
-def _ensure_graphicx_in_preamble(main_tex_path: Path):
-    raw = retry_file_op(main_tex_path.read_bytes)
-    text, encoding = decode_source(raw)
+def _with_graphicx(text: str) -> str:
     doc_m = re.search(r"(?m)^(?![ \t]*%)[^\r\n]*\\begin\s*\{document\}", text)
     if not doc_m:
-        return
+        return text
     preamble_clean = "\n".join(_strip_tex_comment(ln) for ln in text[:doc_m.start()].splitlines())
     if re.search(r"\\(?:use|Require)package(?:\[[^\]]*\])?\{[^}]*\bgraphicx\b[^}]*\}", preamble_clean, re.I):
-        return
+        return text
     eol = "\r\n" if "\r\n" in text else "\n"
     insert_pos = doc_m.start()
     block = r"\usepackage{graphicx}" + eol
     if insert_pos > 0 and text[insert_pos - 1] not in ("\n", "\r"):
         block = eol + block
-    updated = text[:insert_pos] + block + text[insert_pos:]
-    _atomic_write_text(main_tex_path, updated, encoding)
+    return text[:insert_pos] + block + text[insert_pos:]
 
 
 def _format_inline_payload(insert_kind: str, payload) -> str:
@@ -813,7 +840,7 @@ def _format_inline_payload(insert_kind: str, payload) -> str:
     raise ValueError(f"不支持的行内插入类型：{insert_kind}")
 
 
-def insert_at_anchor_in_tex(
+def plan_insert_at_anchor(
     target_file: Path,
     main_tex_path: Path,
     project_root: Path,
@@ -823,8 +850,9 @@ def insert_at_anchor_in_tex(
     payload,
     inline_char_offset: int | None = None,
     block_after_line: int | None = None,
-) -> Path:
-    """Insert cite/ref/inline_math/display_math/figure/remark cleanly at the anchored position."""
+    source_overrides=None,
+) -> dict[Path, bytes]:
+    """Return the source buffers changed by an anchored insertion."""
     root = Path(project_root).resolve()
     target = Path(target_file).resolve()
     main_path = Path(main_tex_path).resolve()
@@ -836,7 +864,8 @@ def insert_at_anchor_in_tex(
     ):
         raise ValueError("只能向项目内的 LaTeX 源码文件插入内容")
 
-    raw = retry_file_op(target.read_bytes)
+    overrides = source_overrides or {}
+    raw = overrides[target] if target in overrides else retry_file_op(target.read_bytes)
     text, encoding = decode_source(raw)
     eol = "\r\n" if "\r\n" in text else "\n"
     trailing_nl = text.endswith("\n")
@@ -850,8 +879,7 @@ def insert_at_anchor_in_tex(
         ins_line = max(1, min(len(lines), int(line))) if lines else 1
         lines.insert(ins_line, f"% {cleaned}")
         updated = eol.join(lines) + (eol if trailing_nl or True else "")
-        _atomic_write_text(target, updated, encoding)
-        return target
+        return {target: updated.encode(encoding)}
 
     if insert_kind in ("cite", "ref", "inline_math"):
         snippet = _format_inline_payload(insert_kind, payload)
@@ -871,8 +899,7 @@ def insert_at_anchor_in_tex(
         need_trail_space = bool(after and re.match(r"^[A-Za-z0-9(\\$]", after))
         inserted = (" " if need_lead_space else "") + snippet + (" " if need_trail_space else "")
         updated = before + inserted + after
-        _atomic_write_text(target, updated, encoding)
-        return target
+        return {target: updated.encode(encoding)}
 
     if insert_kind == "display_math":
         if isinstance(payload, dict):
@@ -897,8 +924,7 @@ def insert_at_anchor_in_tex(
         ins_after = max(1, min(len(lines), int(block_after_line or line))) if lines else 0
         lines[ins_after:ins_after] = block_lines
         updated = eol.join(lines) + (eol if trailing_nl or True else "")
-        _atomic_write_text(target, updated, encoding)
-        return target
+        return {target: updated.encode(encoding)}
 
     if insert_kind == "figure":
         if not isinstance(payload, dict):
@@ -923,8 +949,21 @@ def insert_at_anchor_in_tex(
         ins_after = max(1, min(len(lines), int(block_after_line or line))) if lines else 0
         lines[ins_after:ins_after] = block_lines
         updated = eol.join(lines) + (eol if trailing_nl or True else "")
-        _atomic_write_text(target, updated, encoding)
-        _ensure_graphicx_in_preamble(main_path)
-        return target
+        if main_path == target:
+            return {target: _with_graphicx(updated).encode(encoding)}
+        main_raw = overrides[main_path] if main_path in overrides else retry_file_op(main_path.read_bytes)
+        main_text, main_encoding = decode_source(main_raw)
+        changes = {target: updated.encode(encoding)}
+        with_graphicx = _with_graphicx(main_text)
+        if with_graphicx != main_text:
+            changes[main_path] = with_graphicx.encode(main_encoding)
+        return changes
 
     raise ValueError(f"不支持的插入类型：{insert_kind}")
+
+
+def insert_at_anchor_in_tex(target_file, main_tex_path, project_root, **kwargs) -> Path:
+    for path, content in plan_insert_at_anchor(target_file, main_tex_path, project_root, **kwargs).items():
+        text, encoding = decode_source(content)
+        _atomic_write_text(path, text, encoding)
+    return Path(target_file).resolve()

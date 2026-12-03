@@ -37,9 +37,10 @@ from server.projects import (
 )
 from server.proofreader import Proofreader, format_chunks_for_model
 from server.remarks import (
-    delete_remark_in_tex, extract_human_remarks, import_figure_dialog,
+    edit_remark_bytes, extract_human_remarks, import_figure_dialog,
     insert_at_anchor_in_tex, instrument_tex_with_remarks, list_project_figures,
-    locate_rendered_remarks, resolve_insert_anchor_info, update_remark_in_tex,
+    locate_rendered_remarks, locate_turbo_remarks, plan_insert_at_anchor, resolve_insert_anchor_info,
+    update_remark_in_tex,
 )
 from server.renderer import Renderer
 from server.superpowers import TITLES, SuperpowerEngine, manuscript_sources
@@ -237,6 +238,8 @@ class Document:
     turbo_preserve_preview: bool = False
     turbo_written_hashes: dict = field(default_factory=dict)
     turbo_previews: dict = field(default_factory=dict)
+    turbo_notes: dict = field(default_factory=dict)
+    turbo_remarks: bool = False
     undo: deque = field(default_factory=lambda: deque(maxlen=EDIT_HISTORY_LIMIT))
     redo: deque = field(default_factory=lambda: deque(maxlen=EDIT_HISTORY_LIMIT))
 
@@ -586,7 +589,7 @@ class Studio:
                 pending = {path: write.content for path, write in self._turbo_writes.items()
                            if write.main == main and read(path) == write.expected}
                 record = self.documents.get(main)
-                if not record or record.show_remarks or snapshot.build_id != record.snapshots.get("normal"):
+                if not record or (record.show_remarks and not record.turbo_remarks) or snapshot.build_id != record.snapshots.get("normal"):
                     return pending, None
                 preview = record.turbo_previews.get(page)
                 if not preview or preview[0] != snapshot.build_id or self.stale(main, "normal"):
@@ -734,11 +737,130 @@ class Studio:
         timing = {"render_ms": round(frame["render_ms"], 3)}
         if include_text:
             timing["text_ms"] = round(frame["text_ms"], 3)
-        return {"ok": True, "turbo": True, "page": page, "png_b64": base64.b64encode(frame["png"]).decode("ascii"),
+        return {"ok": True, "turbo": True, "page": page, "build_id": build_id,
+                "png_b64": base64.b64encode(frame["png"]).decode("ascii"),
                 "dpi": dpi, "band_bp": frame["band_bp"], "page_height_bp": frame["page_height_bp"],
                 "page_count": page_count, "turbo_revision": self._turbo_revision, **counts,
                 **({"text_lines": lines} if include_text else {}), **timing,
                 "elapsed_ms": round((time.perf_counter() - started) * 1000, 3)}
+
+    def _action_turbo_insert(self, main, root, target, page, mode, sha, options):
+        record = self.documents.setdefault(main, Document())
+        if (mode != "normal" or record.show_remarks or target.suffix.lower() != ".tex"
+                or not record.snapshots.get("normal") or not is_turbo_available()):
+            return None
+        started = time.perf_counter()
+        disk = {path: path.read_bytes() for path in (target, main)}
+        live = dict(disk)
+        for path in disk:
+            if pending := self._turbo_writes.get(path):
+                if pending.main != main or pending.expected != disk[path]:
+                    raise ValueError("Source changed before insertion. Select the insertion point again.")
+                live[path] = pending.content
+        if sha is not None and hashlib.sha256(live[target]).hexdigest() != sha:
+            raise ValueError("源码文件已在外部发生变动，请重新定位插入位置")
+        changes = plan_insert_at_anchor(target, main, root, source_overrides=live, **options)
+        try:
+            for content in changes.values():
+                content.decode("utf-8")
+            session = self._turbo_session(root, main)
+            session.sync_project_tex(self._turbo_writes.keys())
+            if options["insert_kind"] == "figure":
+                payload = options["payload"]
+                image = payload.get("path") or payload.get("figure_path") or payload.get("file")
+                for asset in (main.parent / image, root / image):
+                    if asset.resolve().is_relative_to(root) and asset.is_file():
+                        session.stage_asset(asset)
+                        break
+            for path, content in changes.items():
+                session.sync_full_tex(path.relative_to(root).as_posix(), content)
+        except (OSError, TurboError, UnicodeDecodeError):
+            return None
+        self._turbo_revision += 1
+        for path, content in changes.items():
+            self._queue_turbo_write(main, path, disk[path], content)
+        self._record_edit(main, {path: (live[path], content) for path, content in changes.items()}, page)
+        try:
+            frame = self._render_turbo_frame(main, session, page, 144, started, record.snapshots["normal"])
+            return {**frame, "source_sha256": hashlib.sha256(changes[target]).hexdigest()}
+        except TurboError:
+            self._flush_turbo_writes(main)
+            self.build(main, wait=False, use_fmt=True, activate=False, origin="app")
+            return self.state(tex_path=main, override_path=True, include_text_layer=True)
+
+    def _action_turbo_remarks(self, main, root, page, mode, show, edit=None):
+        record = self.documents.setdefault(main, Document())
+        build_id = record.snapshots.get("normal")
+        if mode != "normal" or not build_id or not is_turbo_available():
+            return None
+        started = time.perf_counter()
+        with self._turbo_lock:
+            paths = [main, *(path for path in sorted(record.dependencies.get("normal", {}))
+                             if path != main and path.is_relative_to(root) and path.suffix.lower() == ".tex"
+                             and path.is_file() and is_content_source(path))]
+            clean, disk_sources, instrumented, remarks = {}, {}, {}, []
+            session = None
+            saved = False
+            try:
+                session = self._turbo_session(root, main)
+                session.sync_project_tex(self._turbo_writes.keys())
+                for path in dict.fromkeys([*(paths if show else ()), *record.turbo_notes, *([edit[0]] if edit else [])]):
+                    pending = self._turbo_writes.get(path)
+                    disk = path.read_bytes()
+                    if pending and (pending.main != main or pending.expected != disk):
+                        raise ValueError("Source changed on disk before the Turbo edit could be saved")
+                    disk_sources[path] = disk
+                    clean[path] = pending.content if pending else disk
+                if edit:
+                    target, line, new_text = edit
+                    before = clean[target]
+                    updated = edit_remark_bytes(before, line, new_text)
+                    updated.decode("utf-8")
+                    clean[target] = updated
+                if show:
+                    for path, raw in reversed(tuple(clean.items())):
+                        source, _ = decode_source(raw)
+                        note_tex, meta = instrument_tex_with_remarks(
+                            source, file_path=str(path), first_index=len(remarks) + 1,
+                            load_color=path == main and bool(remarks),
+                        )
+                        if note_tex != source:
+                            instrumented[path] = note_tex.encode("utf-8")
+                        remarks.extend(meta)
+                # Restore sources whose final remark was removed, or when hiding all remarks.
+                for path in record.turbo_notes.keys() | instrumented.keys() | ({target} if edit else set()):
+                    session.sync_full_tex(path.relative_to(root).as_posix(), instrumented.get(path, clean[path]))
+                self._turbo_revision += 1
+                if edit:
+                    self._queue_turbo_write(main, target, disk_sources[target], updated)
+                    self._record_edit(main, {target: (before, updated)}, page)
+                    saved = True
+                frame = self._render_turbo_frame(main, session, page, 144, started, build_id)
+            except (OSError, TurboError, UnicodeDecodeError):
+                for path, raw in clean.items():
+                    if session and path.is_file():
+                        session.sync_full_tex(path.relative_to(root).as_posix(), raw)
+                record.turbo_notes = {}
+                record.turbo_remarks = False
+                if saved:
+                    record.show_remarks = show
+                    self.build(main, wait=False, use_fmt=True, show_remarks=show, activate=False, origin="app")
+                    return self.state(tex_path=main, override_path=True, include_text_layer=True)
+                return None
+            located = locate_turbo_remarks(frame["text_lines"], remarks, page)
+            with self.lock:
+                if record.turbo_notes != instrumented:
+                    record.rendered_remarks = []
+                    record.turbo_previews = {page: record.turbo_previews[page]}
+                record.turbo_notes = instrumented
+                record.turbo_remarks = show
+                record.show_remarks = show
+                record.remarks_count = len(remarks) if show else self._count_remarks(main)
+                record.rendered_remarks = [r for r in record.rendered_remarks if r["page"] != page] + located if show else []
+                self.seq += 1
+            return {**frame, "show_remarks": show, "rendered_remarks": record.rendered_remarks,
+                    "remarks_count": record.remarks_count, "state_seq": self.seq,
+                    "elapsed_ms": round((time.perf_counter() - started) * 1000, 3)}
 
     def _restore_history(self, main, root, action, page, dpi, doc_mode):
         started = time.perf_counter()
@@ -1011,10 +1133,11 @@ class Studio:
 
     def public_doc(self, path, mode):
         record = self.documents[path]
-        use_notes = bool(mode == "normal" and record.show_remarks and self.snapshot_for(path, "notes"))
+        use_notes = bool(mode == "normal" and record.show_remarks and not record.turbo_remarks and self.snapshot_for(path, "notes"))
         effective_mode = "notes" if use_notes else mode
         snapshot = self.snapshot_for(path, effective_mode)
-        record.remarks_count = self._count_remarks(path)
+        if not record.turbo_remarks:
+            record.remarks_count = self._count_remarks(path)
         rendered = list(record.rendered_remarks) if (mode == "normal" and record.show_remarks) else []
         if snapshot and effective_mode in ("normal", "notes") and effective_mode not in record.rendered_figures:
             try:
@@ -1035,6 +1158,7 @@ class Studio:
             "page_limit": record.page_limit,
             "target_journal": record.target_journal,
             "show_remarks": bool(mode == "normal" and record.show_remarks),
+            "turbo_remarks": mode == "normal" and record.turbo_remarks,
             "remarks_count": record.remarks_count,
             "rendered_remarks": rendered,
             "rendered_figures": rendered_figs,
@@ -1133,7 +1257,8 @@ class Studio:
             if not state["changed"]:
                 return state
             state.update(self._history_state(record))
-            use_notes = bool(path and record and mode == "normal" and record.show_remarks and self.snapshot_for(path, "notes"))
+            use_notes = bool(path and record and mode == "normal" and record.show_remarks and not record.turbo_remarks
+                             and self.snapshot_for(path, "notes"))
             snapshot = self.snapshot_for(path, "notes" if use_notes else mode) if path else None
             document = self.public_doc(path, mode) if path else None
             diag = record.info.get("notes" if use_notes else mode, record.info.get(mode, {})).get("diagnostics") if record else None
@@ -1378,6 +1503,7 @@ class Studio:
                             record.rendered_remarks = located_remarks
                             record.notes_source_hash = source_hash
                             record.show_remarks = True
+                            record.turbo_remarks = False
                     if snapshot:
                         previous = record.snapshots.get(mode)
                         record.snapshots[mode] = snapshot.build_id
@@ -1841,8 +1967,9 @@ class Studio:
         )
         result["build_id"] = snapshot.build_id
         if crop_preview:
+            clip = rect_bp or [x_bp - 50, y_bp - 30, 100, 60]
+            result["crop_box_bp"] = clip
             try:
-                clip = rect_bp or [x_bp - 50, y_bp - 30, 100, 60]
                 raster = self.renderer.render(snapshot, page, 500, clip)
                 result["crop_data_uri"] = raster["data_uri"]
             except Exception:
@@ -2348,7 +2475,7 @@ class Studio:
 
     @tool("latex_studio_app_action", "画布交互与备注操作", "切换文中备注显示、更新或删除备注、调整或替换图像、解析右键插入锚点与段落原地编辑、导入图像及无源码插入。", {
         "action": choice(
-            "toggle_remarks", "update_remark", "delete_remark",
+            "toggle_remarks", "update_remark", "delete_remark", "turbo_remarks_page",
             "resolve_insert_anchor", "resolve_paragraph_edit",
             "import_figure", "insert_at_anchor",
             "update_figure", "list_figures",
@@ -2443,13 +2570,27 @@ class Studio:
             return ("TeXpresso Turbo frame" if frame["ok"] else "TeXpresso Turbo frame unavailable"), frame
         path = self.current_path(tex_path)
         project_root = (find_project_root(path) or path.parent).resolve()
+        mode = doc_mode or (self.mode if path == self.active else "normal")
 
         if action in ("undo", "redo"):
             return action.capitalize(), self._restore_history(path, project_root, action, page, dpi, doc_mode)
 
+        if action == "turbo_remarks_page":
+            with self.build_submission, self._turbo_lock:
+                record = self.documents.get(path)
+                frame = None
+                if record and record.turbo_remarks:
+                    frame = self._action_turbo_remarks(path, project_root, page or 1, mode, True)
+                    if frame is None:
+                        self.build(path, wait=False, use_fmt=True, show_remarks=True, activate=False, origin="app")
+            return "In-flow remarks preview", frame or {"ok": False}
+
         if action == "toggle_remarks":
-            self._flush_turbo_writes(path)
             want = bool(show_remarks)
+            with self.build_submission:
+                if (frame := self._action_turbo_remarks(path, project_root, page or 1, mode, want)) is not None:
+                    return "In-flow remarks preview", frame
+                self._flush_turbo_writes(path)
             with self.lock:
                 record = self.documents.setdefault(path, Document())
                 has_notes_snap = bool(self.snapshot_for(path, "notes"))
@@ -2471,45 +2612,32 @@ class Studio:
             self.build(path, wait=False, use_fmt=True, show_remarks=True, activate=False, origin="app")
             return "已编译并显示文中备注", self.state(tex_path=path, override_path=True, include_text_layer=True)
 
-        if action == "update_remark":
+        if action in ("update_remark", "delete_remark"):
             if line is None:
-                raise ValueError("更新备注必须提供 line")
+                raise ValueError("修改备注必须提供 line")
             target = Path(file).resolve() if file else path
             if not target.is_relative_to(project_root) or not target.is_file():
                 raise ValueError("只能修改项目内的 LaTeX 源码备注")
+            deleting = action == "delete_remark"
+            label = "删除文中备注" if deleting else "更新文中备注"
+            result = "备注已删除" if deleting else "备注已更新"
+            replacement = "" if deleting else new_text or ""
             with self.build_submission, self._turbo_lock:
+                record = self.documents.setdefault(path, Document())
+                want_rem = record.show_remarks if show_remarks is None else bool(show_remarks)
+                if target.suffix.lower() == ".tex" and (frame := self._action_turbo_remarks(
+                    path, project_root, page or 1, mode, want_rem, edit=(target, int(line), replacement)
+                )) is not None:
+                    return result, frame
                 self._flush_turbo_writes(path)
                 self.checkpoints.record(path, (target,), origin="auto")
                 with self._capture_disk_edit(path, (target,), page):
-                    update_remark_in_tex(target, int(line), new_text or "")
-                self.checkpoints.record(path, (target,), origin="app", label="更新文中备注")
+                    update_remark_in_tex(target, int(line), replacement)
+                self.checkpoints.record(path, (target,), origin="app", label=label)
             with self.lock:
-                record = self.documents.setdefault(path, Document())
-                if show_remarks is not None:
-                    record.show_remarks = bool(show_remarks)
-                want_rem = record.show_remarks
+                record.show_remarks = want_rem
             self.build(path, wait=False, use_fmt=True, show_remarks=want_rem, activate=False, origin="app")
-            return "备注已更新", self.state(tex_path=path, override_path=True, include_text_layer=True)
-
-        if action == "delete_remark":
-            if line is None:
-                raise ValueError("删除备注必须提供 line")
-            target = Path(file).resolve() if file else path
-            if not target.is_relative_to(project_root) or not target.is_file():
-                raise ValueError("只能删除项目内的 LaTeX 源码备注")
-            with self.build_submission, self._turbo_lock:
-                self._flush_turbo_writes(path)
-                self.checkpoints.record(path, (target,), origin="auto")
-                with self._capture_disk_edit(path, (target,), page):
-                    delete_remark_in_tex(target, int(line))
-                self.checkpoints.record(path, (target,), origin="app", label="删除文中备注")
-            with self.lock:
-                record = self.documents.setdefault(path, Document())
-                if show_remarks is not None:
-                    record.show_remarks = bool(show_remarks)
-                want_rem = record.show_remarks
-            self.build(path, wait=False, use_fmt=True, show_remarks=want_rem, activate=False, origin="app")
-            return "备注已删除", self.state(tex_path=path, override_path=True, include_text_layer=True)
+            return result, self.state(tex_path=path, override_path=True, include_text_layer=True)
 
         if action == "resolve_insert_anchor":
             if page is None or x_bp is None or y_bp is None:
@@ -2519,16 +2647,17 @@ class Studio:
             else:
                 with self.lock:
                     record = self.documents.get(path)
-                    use_notes = bool(record and record.show_remarks and self.snapshot_for(path, "notes"))
+                    use_notes = bool(record and record.show_remarks and not record.turbo_remarks and self.snapshot_for(path, "notes"))
                     snapshot = self.snapshot_for(path, "notes" if use_notes else "normal")
                 if snapshot is None:
                     raise ValueError("当前文档尚无可用 PDF 快照")
             with self._turbo_lock:
-                if file is not None:
-                    self._flush_turbo_writes(path)
+                pending, live_lines = self._lookup_preview(path, snapshot, page)
                 anchor = resolve_insert_anchor_info(
                     snapshot, int(page), float(x_bp), float(y_bp), selected_text or "", project_root, path,
                     caret_file=file, caret_offset=inline_char_offset, source_sha256=source_sha256,
+                    source_overrides=pending,
+                    live_word=turbo_word_at(live_lines, x_bp, y_bp) if live_lines is not None else None,
                 )
             return "已解析插入锚点", anchor
 
@@ -2540,7 +2669,7 @@ class Studio:
             else:
                 with self.lock:
                     record = self.documents.get(path)
-                    use_notes = bool(record and record.show_remarks and self.snapshot_for(path, "notes"))
+                    use_notes = bool(record and record.show_remarks and not record.turbo_remarks and self.snapshot_for(path, "notes"))
                     snapshot = self.snapshot_for(path, "notes" if use_notes else "normal")
                 if snapshot is None:
                     raise ValueError("当前文档尚无可用 PDF 快照")
@@ -2588,17 +2717,19 @@ class Studio:
                 "cite": "引文", "ref": "交叉引用", "inline_math": "行内公式",
                 "display_math": "独立公式", "figure": "独立图像", "remark": "备注",
             }
+            options = dict(line=int(line), insert_kind=insert_kind, payload=payload,
+                           inline_char_offset=inline_char_offset, block_after_line=block_after_line)
             with self.build_submission, self._turbo_lock:
+                if not show_remarks and insert_kind != "remark":
+                    frame = self._action_turbo_insert(path, project_root, target, page or 1, mode, source_sha256, options)
+                    if frame is not None:
+                        return f"已插入{labels.get(insert_kind, '内容')}", frame
                 self._flush_turbo_writes(path)
                 if source_sha256 is not None and hashlib.sha256(read(target)).hexdigest() != source_sha256:
                     raise ValueError("源码文件已在外部发生变动，请重新定位插入位置")
                 self.checkpoints.record(path, (target, path), origin="auto")
                 with self._capture_disk_edit(path, (target, path), page):
-                    insert_at_anchor_in_tex(
-                        target, path, project_root,
-                        line=int(line), insert_kind=insert_kind, payload=payload,
-                        inline_char_offset=inline_char_offset, block_after_line=block_after_line,
-                    )
+                    insert_at_anchor_in_tex(target, path, project_root, **options)
                 self.checkpoints.record(path, (target, path), origin="app", label=f"插入{labels.get(insert_kind, '内容')}")
             with self.lock:
                 record = self.documents.setdefault(path, Document())

@@ -78,8 +78,6 @@ const EN_MAP: Record<string, string> = {
   "预览": "Preview",
   "对比": "Diff",
   "正文备注": "In-flow Remarks",
-  "划词批注": "Select & Annotate",
-  "框选区域": "Box Select",
   "直接改": "Direct Edit",
   "文内搜索": "Find in PDF",
   "搜索 PDF 文本…": "Search PDF text…",

@@ -3,6 +3,7 @@ import base64
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import cached_property
 import hashlib
 import json
 from pathlib import Path
@@ -15,7 +16,7 @@ from threading import Lock, RLock
 import time
 import uuid
 
-from .synctex_engine import SyncIndex, _extract_pdf_lines_fast, pdf_line_metric, semantic_pdf_field
+from .synctex_engine import SyncIndex, _extract_pdf_lines_fast, pdf_line_metric, region_only_boxes, semantic_pdf_field
 from .win_proc import retry_file_op
 
 
@@ -152,11 +153,25 @@ class Snapshot:
         return " ".join(word[4] for word in nearby if word[5:7] == line)
 
     def text_layer(self):
+        return self._text_layer
+
+    @cached_property
+    def _text_layer(self):
         import pymupdf as fitz
 
+        regions = region_only_boxes(self.index)
         with MUPDF_LOCK, fitz.open(stream=self.pdf, filetype="pdf") as document:
-            return [[[*(round(value, 2) for value in fitz.Rect(word[:4]) * page.rotation_matrix), word[4]]
-                     for word in page.get_text("words")] for page in document]
+            layers = []
+            for page in document:
+                words = []
+                for x0, y0, x1, y1, word, *_ in page.get_text("words"):
+                    y = (y0 + y1) / 2
+                    region = any(bx - 3 <= x1 and bx + bw + 3 >= x0 and by - 2 <= y <= by + bh + 2
+                                 for bx, by, bw, bh in regions[page.number + 1])
+                    box = fitz.Rect(x0, y0, x1, y1) * page.rotation_matrix
+                    words.append([*(round(value, 2) for value in box), word, *([True] if region else [])])
+                layers.append(words)
+            return layers
 
 
 class Worker:

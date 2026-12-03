@@ -50,7 +50,8 @@ class Annotations:
             file = entry.get("tex_file") or entry.get("file")
             line = entry.get("line") or entry.get("line_start")
             search = entry.get("search_text") or entry.get("selected_text")
-            if not snapshot or (entry.get("semantic_kind") and entry.get("rects_bp") and entry.get("build_id") == snapshot.build_id):
+            pinned = entry.get("semantic_kind") or entry.get("crop_box_bp")
+            if not snapshot or (pinned and entry.get("rects_bp") and entry.get("build_id") == snapshot.build_id):
                 output.append(entry)
                 continue
             try:

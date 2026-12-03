@@ -51,7 +51,8 @@ after(async () => {
 });
 
 // `turbo` serves Turbo frames that the test releases one at a time; `paragraph` makes a click open Stage A.
-function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45, 88, 58], paragraph, words, field }) {
+function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45, 88, 58], paragraph, words, field,
+                   actionFrames = false, existingAnnotations = [] }) {
   let seq = 1;
   let mode = "normal";
   let word = "Sample";
@@ -62,7 +63,12 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
   const unexpected = [];
   const lookups = [];
   const annotations = [];
+  const remarkActions = [];
+  let showRemarks = false;
+  let remark = "Check this derivation";
   const buildId = () => `build-${seq}`;
+  const marks = () => showRemarks && remark ? [{ id: "rem_1", file: texPath, line: 1, text: remark, page: 1,
+    rects_bp: [[105, 45, 177, 58]], union_box_bp: [105, 45, 177, 58] }] : [];
   const state = (changed = true) => ({
     ...(apiVersion === undefined ? {} : { backend_api_version: apiVersion }),
     state_seq: seq,
@@ -74,14 +80,18 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
     ...(turbo ? { turbo_available: true } : {}),
     active_doc: {
       tex_path: texPath, doc_mode: mode, build_id: buildId(), page_count: 1,
-      page_sizes_bp: [[300, 400]], page_fps: [buildId()], timing_ms: 15,
+      page_sizes_bp: [[300, 400]], page_fps: [buildId()], timing_ms: 15, show_remarks: showRemarks,
+      turbo_remarks: showRemarks && actionFrames,
     },
+    rendered_remarks: marks(), annotations: existingAnnotations,
     diagnostics: null,
     focus_target: null,
     text_layer: [words ?? [[...wordBox, word]]],
   });
   const ok = structuredContent => ({ result: { content: [], structuredContent } });
   const error = text => ({ result: { content: [{ type: "text", text }], isError: true } });
+  const actionFrame = args => ({ ok: true, turbo: true, page: args.page, png_b64: pixel.split(",")[1], page_count: 1,
+    dpi: 144, show_remarks: showRemarks, remarks_count: Number(!!remark), rendered_remarks: marks(), text_lines: [] });
 
   function reply(request) {
     if (request.method === "ui/initialize") return { result: {
@@ -119,8 +129,16 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
           }
           if (args.action === "insert_at_anchor") {
             insertions.push(args);
+            if (actionFrames) return ok(actionFrame(args));
             seq++;
             return ok(state());
+          }
+          if (actionFrames && ["toggle_remarks", "update_remark", "delete_remark"].includes(args.action)) {
+            remarkActions.push(args.action);
+            showRemarks = args.show_remarks;
+            if (args.action === "update_remark") remark = args.new_text;
+            if (args.action === "delete_remark") remark = "";
+            return ok(actionFrame(args));
           }
           break;
         case "latex_studio_app_synctex_lookup":
@@ -150,7 +168,7 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
     return error(`Unexpected mock request: ${label}`);
   }
 
-  return { reply, directEdits, insertLookups, insertions, turboRequests, unexpected, lookups, annotations };
+  return { reply, directEdits, insertLookups, insertions, turboRequests, unexpected, lookups, annotations, remarkActions };
 }
 
 async function withStudio(options, run) {
@@ -219,7 +237,9 @@ for (const theme of ["light", "dark"]) {
   test(`toolbar mode highlights survive tooltip close in ${theme} mode`, async () => {
     await withStudio({ apiVersion: 2, theme }, async ({ page, app }) => {
       assert.equal(await app.locator("html").evaluate(node => node.classList.contains("dark")), theme === "dark");
-      for (const name of ["划词批注", "框选区域", "直接改"]) {
+      assert.equal(await tab(app, "直接改").getAttribute("aria-selected"), "true");
+      assert.equal(await app.getByRole("tablist", { name: "PDF 交互模式" }).getByRole("tab").count(), 2);
+      for (const name of ["批注", "直接改"]) {
         await tab(app, name).click();
         await assertToolbarHighlight(page, app, "PDF 交互模式", name);
       }
@@ -242,6 +262,61 @@ async function pagePoint(app) {
   assert.ok(bounds, "PDF page is visible");
   return (x_bp, y_bp) => [bounds.x + bounds.width * x_bp / 300, bounds.y + bounds.height * y_bp / 400];
 }
+
+test("smart annotation selects glyphs natively and boxes blank, structural, and Alt starts", async () => {
+  const words = [[40, 45, 88, 58, "Sample"], [110, 45, 152, 58, "text"], [68, 99, 115, 114, "x=42", true]];
+  const existingAnnotations = [{ id: "saved", build_id: "build-1", page: 1, rects_bp: [[55, 150, 40, 13]],
+    comment: "Saved annotation", line: 4, status: "open" }];
+  await withStudio({ apiVersion: 4, words, existingAnnotations }, async ({ page, app, mock }) => {
+    await tab(app, "批注").click();
+    const paper = app.getByLabel("第 1 页", { exact: true });
+    const point = await pagePoint(app);
+    const cursor = () => paper.evaluate(node => getComputedStyle(node).cursor);
+    const composer = app.locator("#annotation");
+    await page.mouse.move(...point(42, 51));
+    await waitUntil(async () => await cursor() === "text", "text cursor");
+    await page.mouse.down();
+    await page.mouse.move(...point(150, 51), { steps: 8 });
+    assert.ok(await paper.evaluate(node => node.ownerDocument.getSelection().toString().length), "native drag selection");
+    await page.mouse.up();
+    await composer.waitFor();
+    await waitUntil(() => mock.lookups.length === 1, "text SyncTeX lookup");
+    assert.equal(mock.lookups[0].crop_preview, false);
+    assert.match(mock.lookups[0].selected_text, /Sample.*text/);
+    await page.keyboard.press("Escape");
+    await composer.waitFor({ state: "hidden" });
+
+    for (const [start, end, alt] of [[[35, 75], [130, 113], false], [[74, 106], [125, 132], false], [[45, 51], [114, 81], true]]) {
+      const count = mock.lookups.length;
+      await page.mouse.move(...point(...start));
+      if (alt) await page.keyboard.down("Alt");
+      await waitUntil(async () => await cursor() === "crosshair", "box cursor");
+      await page.mouse.down();
+      await page.mouse.move(...point(...end), { steps: 5 });
+      await paper.locator(".border-dashed").waitFor();
+      await page.mouse.up();
+      if (alt) await page.keyboard.up("Alt");
+      await composer.waitFor();
+      await waitUntil(() => mock.lookups.length === count + 1, "box SyncTeX lookup");
+      assert.equal(mock.lookups.at(-1).crop_preview, true);
+      assert.ok(mock.lookups.at(-1).rect_bp[2] > 20);
+      await page.keyboard.press("Escape");
+      await composer.waitFor({ state: "hidden" });
+    }
+
+    await page.mouse.move(...point(35, 75));
+    await page.mouse.down();
+    await page.mouse.move(...point(60, 100));
+    await page.keyboard.press("Escape");
+    await page.mouse.up();
+    await page.mouse.click(...point(47, 50));
+    await page.mouse.click(...point(37, 76));
+    await page.mouse.click(...point(65, 156));
+    await app.getByRole("button", { name: "Saved annotation" }).waitFor();
+    assert.equal(await composer.count(), 0);
+    assert.equal(mock.lookups.length, 4);
+  });
+});
 
 async function selectSample(page, app, from = 41, to = 87) {
   await tab(app, "直接改").click();
@@ -302,6 +377,39 @@ test("formula insertion retries a legacy MCP error with backend version 1", asyn
     assert.equal(mock.insertions[0].file, texPath);
     assert.match(mock.insertions[0].payload.latex, /x\^2/);
     assert.equal(await app.getByRole("button", { name: "报错提示" }).count(), 0);
+  });
+});
+
+test("insert and remark actions paint their Turbo frames without a PDF build", async () => {
+  await withStudio({ apiVersion: 4, turbo: true, actionFrames: true }, async ({ page, app, mock }) => {
+    const liveCanvas = app.locator('article[data-page="1"] canvas[data-turbo-strips="0"]');
+    await selectSample(page, app);
+    await page.keyboard.press("Control+Shift+M");
+    const insert = app.getByRole("dialog", { name: "确认插入" });
+    await insert.getByRole("textbox", { name: "公式 LaTeX 内容" }).fill("x^2");
+    await insert.getByRole("button", { name: "确认", exact: true }).click();
+    await liveCanvas.waitFor();
+    assert.equal(mock.insertions[0].insert_kind, "inline_math");
+
+    const toggle = app.getByRole("button", { name: "正文备注" });
+    await toggle.click();
+    await waitUntil(async () => await toggle.getAttribute("aria-pressed") === "true", "remarks shown");
+    await liveCanvas.waitFor();
+    const openRemark = async () => page.mouse.click(...(await pagePoint(app))(130, 52));
+    await openRemark();
+    const edit = app.getByPlaceholder("输入备注内容…", { exact: true });
+    await edit.fill("Revised remark");
+    await app.getByRole("button", { name: "保存", exact: true }).click();
+    await waitUntil(() => mock.remarkActions.includes("update_remark"), "remark updated");
+    await liveCanvas.waitFor();
+    await openRemark();
+    assert.equal(await edit.inputValue(), "Revised remark");
+    await app.getByRole("button", { name: "删除", exact: true }).click();
+    await liveCanvas.waitFor();
+    await toggle.click();
+    await waitUntil(async () => await toggle.getAttribute("aria-pressed") === "false", "remarks hidden");
+    await liveCanvas.waitFor();
+    assert.deepEqual(mock.remarkActions, ["toggle_remarks", "update_remark", "delete_remark", "toggle_remarks"]);
   });
 });
 
@@ -375,6 +483,39 @@ function stageAParagraph({ tex, box, chars = Array.from(tex) }) {
     line_height_bp: 12, line_count: 1, first_line_indent_bp: 0, caret_text_offset: chars.length,
   };
 }
+
+test("a single direct-edit click opens the display formula editor", async () => {
+  const box = [40, 45, 88, 58];
+  const tex = "\\begin{align}x&=42\\end{align}";
+  const paragraph = { ...stageAParagraph({ tex, box, chars: Array.from("x=42") }), block_kind: "math",
+    math_delim: ["\\begin{align}", "\\end{align}"], math_inner: "x&=42" };
+  await withStudio({ apiVersion: 4, words: [[...box, "x=42", true]], paragraph }, async ({ page, app }) => {
+    await page.mouse.click(...(await pagePoint(app))(57, 51));
+    const editor = app.getByRole("textbox", { name: "公式 LaTeX 内容" });
+    await editor.waitFor();
+    assert.equal(await editor.inputValue(), "x&=42");
+  });
+});
+
+test("author macros stay protected and colored prose keeps its wrapper during direct edits", async () => {
+  const box = [40, 45, 136, 58];
+  for (const [tex, rendered, fragment, wrapper] of [
+    ["Test Author\\aff{1}", "Test Author1", '[data-atom-kind="raw"]', "\\aff{1}"],
+    ["\\textcolor{red}{laminar flow}", "laminar flow", '[data-tex-color="red"]', "\\textcolor{red}{"],
+  ]) {
+    const paragraph = stageAParagraph({ tex, box, chars: Array.from(rendered) });
+    await withStudio({ apiVersion: 4, words: [[...box, rendered]], paragraph }, async ({ page, app, mock }) => {
+      await page.mouse.click(...(await pagePoint(app))(60, 51));
+      await app.getByRole("textbox", { name: "原位光标输入" }).press("z");
+      const node = app.locator(`[data-stage-b-prose] ${fragment}`);
+      await node.waitFor();
+      if (wrapper === "\\aff{1}") assert.equal(await node.getAttribute("contenteditable"), "false");
+      await page.keyboard.press("Control+Enter");
+      await waitUntil(() => mock.directEdits.length > 0, "paragraph persisted");
+      assert.ok(mock.directEdits[0].replacement.includes(wrapper));
+    });
+  }
+});
 
 test("popovers, bars, and dialogs keep 24 px from every viewport edge", async () => {
   const box = [236, 45, 290, 58];
@@ -640,7 +781,7 @@ for (const [kind, selected, tex, words, rects, point] of [
       cite_cmd: "citep", cite_keys: ["author"], math_delim: ["$", "$"], math_inner: "x = 1" };
     await withStudio({ apiVersion: 4, words, field }, async ({ page, app, mock }) => {
       const absolute = (await pagePoint(app))(...point);
-      await tab(app, "划词批注").click();
+      await tab(app, "批注").click();
       await page.mouse.dblclick(...absolute);
       const annotation = app.locator("#annotation");
       await annotation.fill("Review this field");

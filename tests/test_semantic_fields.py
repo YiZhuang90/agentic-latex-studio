@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 
 from server.annotations import Annotations
-from server.synctex_engine import pdf_line_metric, semantic_pdf_field
+from server.synctex_engine import pdf_line_metric, resolve_paragraph_edit_anchor, semantic_pdf_field
 
 
 def metric(text, x=40, y=45):
@@ -85,6 +85,59 @@ class SemanticFields(unittest.TestCase):
 
     def test_no_field_on_adjacent_prose(self):
         self.assertIsNone(self.field(r"The value is $e=1$.", [metric("The value is e=1.")], (78, 51)))
+
+    def test_paragraph_edit_scopes_preserve_structural_delimiters(self):
+        cases = (
+            (r"\caption [Short caption] {Long caption" + "\ncontinued}", "Long caption\ncontinued", "caption", "continued"),
+            (r"\title{Printed title}", "Printed title", "title", "Printed title"),
+            (r"\shorttitle{Running title}", "Running title", "title", "Running title"),
+            (r"\section{A heading}", "A heading", "heading", "A heading"),
+            (r"\subsection{Subheading}", "Subheading", "heading", "Subheading"),
+            (r"\subsubsection*{Deeper heading}", "Deeper heading", "heading", "Deeper heading"),
+            (r"\paragraph[Short]{Paragraph heading}", "Paragraph heading", "heading", "Paragraph heading"),
+            (r"\author{Éloïse Example\aff{1}}", r"Éloïse Example\aff{1}", "metadata", "Éloïse Example"),
+            (r"\affiliation{Institute of Flow}", "Institute of Flow", "metadata", "Institute of Flow"),
+            (r"\affil[1]{Institute of Flow}", "Institute of Flow", "metadata", "Institute of Flow"),
+            (r"\address{University Avenue}", "University Avenue", "metadata", "University Avenue"),
+            (r"\corresp{Contact author\email{a@b.org}}", "a@b.org", "metadata", "a@b.org"),
+            (r"\textcolor{red}{laminar to turbulent flow}", r"\textcolor{red}{laminar to turbulent flow}", "prose", "laminar to turbulent flow"),
+            (r"\color{red}laminar flow", r"\color{red}laminar flow", "prose", "laminar flow"),
+            (r"\hl{laminar flow}", r"\hl{laminar flow}", "prose", "laminar flow"),
+            (r"\begin{tabular}{ll}\toprule First \& second & 42 \\ \bottomrule\end{tabular}", "42", "cell", "42"),
+            (r"\begin{tabular*}{200pt}{ll}\hline First & 42 \\\end{tabular*}", "42", "cell", "42"),
+            (r"\begin{array}{cc}a & 42 \\\end{array}", "42", "cell", "42"),
+        )
+        for source, expected, kind, word in cases:
+            with self.subTest(source=source):
+                self.source.write_bytes(source.encode())
+                start = source.index(word) if word in source else source.index("continued")
+                self.index.inverse = lambda *_args, **_kwargs: {
+                    "file": str(self.source), "line_start": source.count("\n", 0, start) + 1,
+                    "phrase_span": [start, start + len(word)],
+                }
+                self.index.by_source_line = {}
+                snap = SimpleNamespace(index=self.index, page_sizes=[(300, 400)])
+                result = resolve_paragraph_edit_anchor(snap, 1, 43, 52, word, self.source.parent, self.source,
+                                                       live_lines=[metric(word)])
+                self.assertTrue(result["direct_editable"], result)
+                self.assertEqual((result["tex_snippet"], result["block_kind"]), (expected, kind))
+                a, b = result["byte_span"]
+                self.assertEqual(source.encode()[a:b].decode(), expected)
+
+    def test_paragraph_click_returns_editable_display_formula(self):
+        for opening, closing in [(r"\begin{align}", r"\end{align}"), (r"\begin{gather}", r"\end{gather}"),
+                                 (r"\begin{equation}", r"\end{equation}"), (r"\[", r"\]")]:
+            with self.subTest(environment=opening):
+                formula = f"{opening}\nx=42\n{closing}"
+                self.source.write_bytes(formula.encode())
+                self.index.inverse = lambda *_args, **_kwargs: {"file": str(self.source), "line_start": 2}
+                snap = SimpleNamespace(index=self.index, page_sizes=[(300, 400)])
+                result = resolve_paragraph_edit_anchor(snap, 1, 46, 54, "x", self.source.parent, self.source,
+                                                       live_lines=[metric("x = 42")])
+                self.assertTrue(result["direct_editable"], result)
+                self.assertEqual(result["tex_snippet"], formula)
+                self.assertEqual(result["block_kind"], "math")
+                self.assertEqual(result["math_inner"].strip(), "x=42")
 
     def test_annotation_keeps_precise_geometry_for_the_selected_build(self):
         store = Annotations(self.source.parent)

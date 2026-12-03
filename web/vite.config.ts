@@ -35,12 +35,13 @@ export default defineConfig({
               || /<(?:script|link|img)\b[^>]*\s(?:src|href)\s*=/i.test(app.source)) {
             this.error("External URL in standalone app.html");
           }
-          if (new TextEncoder().encode(app.source).length >= 1_048_576) {
-            this.error("Standalone app.html must be smaller than 1 MiB");
+          const size = new TextEncoder().encode(app.source).length;
+          if (size >= 1_048_576) {
+            this.error(`Standalone app.html is ${size} bytes and must be smaller than 1 MiB`);
           }
         },
       },
     },
   ],
-  build: { outDir: "../dist", emptyOutDir: false, rollupOptions: { input: "app.html" } },
+  build: { target: "es2022", outDir: "../dist", emptyOutDir: false, rollupOptions: { input: "app.html" } },
 });

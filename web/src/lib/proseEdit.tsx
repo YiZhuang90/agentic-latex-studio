@@ -149,7 +149,10 @@ type ProseNode =
   | { kind: "math"; raw: string; open: string; close: string; inner: string }
   | { kind: "cite"; raw: string; cmd: string; opts: string; keys: string[] }
   | { kind: "ref"; raw: string; cmd: string; key: string }
-  | { kind: "style"; style: "bold" | "italic" | "underline" | "strike" | "color" | "note"; cmd: string; color?: string; contentStart: number; children: ProseNode[] };
+  | { kind: "raw"; raw: string; text: string }
+  | { kind: "style"; style: StyleFrame["style"]; cmd: string; color?: string; contentStart: number; children: ProseNode[] };
+
+type ChipNode = Extract<ProseNode, { kind: "math" | "cite" | "ref" | "raw" }>;
 
 function readBalancedBraces(src: string, start: number): { content: string; end: number } | null {
   if (src[start] !== "{") return null;
@@ -251,6 +254,13 @@ function parseProseNodes(src: string, turbo = false): { nodes: ProseNode[]; supp
 
     // Backslash commands
     if (ch === "\\") {
+      if (src[i + 1] === "\\") {
+        flush();
+        const raw = src.slice(i).match(/^\\\\\*?(?:\[[^\]]*\])?/)![0];
+        nodes.push({ kind: "raw", raw, text: "" });
+        i += raw.length;
+        continue;
+      }
       // Thin space \, -> \u2009
       if (src[i + 1] === ",") {
         buf += "\u2009";
@@ -313,7 +323,7 @@ function parseProseNodes(src: string, turbo = false): { nodes: ProseNode[]; supp
       }
 
       // Inline formatting commands
-      if (cmdName === "textbf" || cmdName === "emph" || cmdName === "textit" || cmdName === "underline" || cmdName === "sout") {
+      if (/^(textbf|emph|textit|underline|sout|hl|note)$/.test(cmdName)) {
         const arg = readBalancedBraces(src, afterCmd);
         if (arg) {
           flush();
@@ -323,6 +333,8 @@ function parseProseNodes(src: string, turbo = false): { nodes: ProseNode[]; supp
           const style = cmdName === "textbf" ? "bold"
             : cmdName === "underline" ? "underline"
             : cmdName === "sout" ? "strike"
+            : cmdName === "hl" ? "highlight"
+            : cmdName === "note" ? "note"
             : "italic";
           nodes.push({ kind: "style", style, cmd: cmdName, contentStart: afterCmd + 1, children: sub.nodes });
           i = arg.end;
@@ -330,31 +342,29 @@ function parseProseNodes(src: string, turbo = false): { nodes: ProseNode[]; supp
         }
       }
 
-      if (cmdName === "note") {
-        const bodyArg = readBalancedBraces(src, afterCmd);
-        if (bodyArg) {
-          flush();
-          const sub = parseProseNodes(bodyArg.content, turbo);
-          if (!sub.supported) supported = false;
-          if (sub.hasChips) hasChips = true;
-          nodes.push({ kind: "style", style: "note", cmd: "note", contentStart: afterCmd + 1, children: sub.nodes });
-          i = bodyArg.end;
-          continue;
-        }
-      }
-
-      if (cmdName === "textcolor") {
+      if (cmdName === "textcolor" || cmdName === "color") {
         const colorArg = readBalancedBraces(src, afterCmd);
-        const bodyArg = colorArg ? readBalancedBraces(src, colorArg.end) : null;
+        const bodyArg = colorArg && (cmdName === "color"
+          ? { content: src.slice(colorArg.end), end: src.length } : readBalancedBraces(src, colorArg.end));
         if (colorArg && bodyArg) {
           flush();
           const sub = parseProseNodes(bodyArg.content, turbo);
           if (!sub.supported) supported = false;
           if (sub.hasChips) hasChips = true;
-          nodes.push({ kind: "style", style: "color", cmd: "textcolor", color: colorArg.content.trim(), contentStart: colorArg.end + 1, children: sub.nodes });
+          nodes.push({ kind: "style", style: "color", cmd: cmdName === "color" ? "color-declaration" : cmdName,
+            color: colorArg.content.trim(), contentStart: colorArg.end + Number(cmdName === "textcolor"), children: sub.nodes });
           i = bodyArg.end;
           continue;
         }
+      }
+
+      if (/^(aff|author|affil|affiliation|corresp|email|address|orcid|thanks|and|fnref|label)$/.test(cmdName)) {
+        flush();
+        const arg = readBalancedBraces(src, afterCmd);
+        const end = arg?.end ?? afterCmd;
+        nodes.push({ kind: "raw", raw: src.slice(i, end), text: arg?.content.replace(/\\[A-Za-z]+|[{}]/g, "") ?? "" });
+        i = end;
+        continue;
       }
 
       // Unknown LaTeX command -> mark unsupported for visual mode
@@ -518,7 +528,7 @@ let chipIdSeq = 0;
 
 function createChipElement(
   doc: Document,
-  node: Extract<ProseNode, { kind: "math" | "cite" | "ref" }>,
+  node: ChipNode,
   macros: Record<string, string>,
   citeMap: Map<string, CiteOption>,
   labelMap: Map<string, LabelOption>,
@@ -532,7 +542,9 @@ function createChipElement(
 
   const paperChipCls = "inline cursor-pointer rounded-[1px] bg-brand/[0.04] px-0 py-0 underline decoration-brand/35 decoration-1 underline-offset-2 transition-colors hover:bg-brand/14 hover:decoration-brand/75";
 
-  if (node.kind === "math") {
+  if (node.kind === "raw") {
+    span.textContent = node.text;
+  } else if (node.kind === "math") {
     span.dataset.delimOpen = node.open;
     span.dataset.delimClose = node.close;
     span.dataset.mathInner = node.inner;
@@ -583,44 +595,21 @@ function appendProseNodesToDom(
           if (line) container.appendChild(doc.createTextNode(line));
         });
       }
-    } else if (node.kind === "math" || node.kind === "cite" || node.kind === "ref") {
-      container.appendChild(createChipElement(doc, node, macros, citeMap, labelMap, inlinePaper));
     } else if (node.kind === "style") {
-      let el: HTMLElement;
-      if (node.style === "bold") {
-        el = doc.createElement("strong");
-        el.dataset.texCmd = "textbf";
-      } else if (node.style === "italic") {
-        el = doc.createElement("em");
-        el.dataset.texCmd = node.cmd || "emph";
-      } else if (node.style === "underline") {
-        el = doc.createElement("u");
-        el.dataset.texCmd = "underline";
-      } else if (node.style === "strike") {
-        el = doc.createElement("s");
-        el.dataset.texCmd = "sout";
-      } else if (node.style === "note") {
-        el = doc.createElement("span");
-        el.dataset.texNote = "1";
-        el.style.color = "#dc2626";
-        el.className = "before:content-['['] after:content-[']']";
-      } else {
-        el = doc.createElement("span");
-        el.dataset.texColor = node.color ?? "";
-        const css = colorCss(node.color ?? "");
-        if (css) el.style.color = css;
-      }
+      const el = createStyleEl(doc, { ...node, id: "" }, true, true);
       appendProseNodesToDom(el, node.children, macros, citeMap, labelMap, inlinePaper);
       container.appendChild(el);
+    } else {
+      container.appendChild(createChipElement(doc, node, macros, citeMap, labelMap, inlinePaper));
     }
   }
 }
 
-function serializeChildNodes(parent: Node): string {
+function serializeChildNodes(parent: Node, cell = false): string {
   if (parent instanceof HTMLElement && Array.from(parent.children).some(c => c instanceof HTMLElement && c.dataset.pdfLine !== undefined)) {
     const clone = parent.cloneNode(true) as HTMLElement;
     unwrapPdfLineContainers(clone);
-    return serializeChildNodes(clone);
+    return serializeChildNodes(clone, cell);
   }
   const parts: string[] = [];
   const children = Array.from(parent.childNodes);
@@ -632,7 +621,7 @@ function serializeChildNodes(parent: Node): string {
         .replace(/\u00A0/g, "~")
         .replace(/§/g, "\\S")
         .replace(/\u200B/g, "");
-      parts.push(text);
+      parts.push(cell ? text.replace(/\\&|&/g, "\\&") : text);
       continue;
     }
     if (child.nodeType !== Node.ELEMENT_NODE) continue;
@@ -648,24 +637,26 @@ function serializeChildNodes(parent: Node): string {
     const tag = el.tagName.toUpperCase();
     if (tag === "BR") {
       if (idx === children.length - 1 && parts.length === 0) continue;
-      parts.push("\n");
+      parts.push(cell ? " " : "\n");
       continue;
     }
 
-    const inner = serializeChildNodes(el);
+    const inner = serializeChildNodes(el, cell);
     if (el.dataset.pdfLine !== undefined) {
       parts.push(inner);
       if (el.dataset.joinSpace === "1" && idx < children.length - 1) parts.push(" ");
       continue;
     }
     if (tag === "DIV" || tag === "P") {
-      if (parts.length > 0 && !parts[parts.length - 1].endsWith("\n")) parts.push("\n");
+      if (parts.length > 0 && !parts[parts.length - 1].endsWith("\n")) parts.push(cell ? " " : "\n");
       parts.push(inner);
       continue;
     }
     if (!inner) continue;
 
-    if (el.dataset.texNote === "1") {
+    if (el.dataset.texCmd === "hl") {
+      parts.push(`\\hl{${inner}}`);
+    } else if (el.dataset.texNote === "1") {
       parts.push(`\\note{${inner}}`);
     } else if (tag === "STRONG" || tag === "B") {
       parts.push(`\\textbf{${inner}}`);
@@ -676,7 +667,9 @@ function serializeChildNodes(parent: Node): string {
     } else if (tag === "S" || tag === "STRIKE" || tag === "DEL") {
       parts.push(`\\sout{${inner}}`);
     } else if (el.dataset.texColor) {
-      parts.push(`\\textcolor{${el.dataset.texColor}}{${inner}}`);
+      const color = `\\color{${el.dataset.texColor}}`;
+      parts.push(el.dataset.texCmd === "color" ? `{${color} ${inner}}`
+        : el.dataset.texCmd === "color-declaration" ? `${color} ${inner}` : `\\text${color.slice(1)}{${inner}}`);
     } else {
       let wrapped = inner;
       const fw = el.style.fontWeight;
@@ -1449,7 +1442,7 @@ function resolveOffsetPosition(root: HTMLElement, targetOffset: number): { node:
 
 interface StyleFrame {
   id: string;
-  style: "bold" | "italic" | "underline" | "strike" | "color" | "note";
+  style: "bold" | "italic" | "underline" | "strike" | "color" | "note" | "highlight";
   cmd: string;
   color?: string;
 }
@@ -1457,7 +1450,7 @@ interface StyleFrame {
 interface LineAtom {
   kind: "word" | "chip" | "chip_part";
   text?: string;
-  chipNode?: Extract<ProseNode, { kind: "math" | "cite" | "ref" }>;
+  chipNode?: ChipNode;
   splitChipId?: string;
   partText?: string;
   partHtml?: string;
@@ -1543,6 +1536,8 @@ function flattenProseToLineAtoms(
           trailingSpace,
         });
       }
+    } else if (node.kind === "raw") {
+      out.push({ kind: "chip", chipNode: node, styles: [...styles], norm: normWord(node.text), visLen: node.text.length, trailingSpace: false });
     } else if (node.kind === "cite") {
       const label = formatCiteChipLabel(node.keys, node.cmd, citeMap);
       const words = label.match(/\S+\s*/g) ?? [label];
@@ -1715,11 +1710,15 @@ function createStyleEl(doc: Document, frame: StyleFrame, isFirstOfGroup: boolean
     el.className = cn(isFirstOfGroup && "before:content-['[']", isLastOfGroup && "after:content-[']']");
   } else {
     el = doc.createElement("span");
-    el.dataset.texColor = frame.color ?? "";
-    const css = colorCss(frame.color ?? "");
-    if (css) el.style.color = css;
+    el.dataset.texCmd = frame.cmd;
+    if (frame.style === "highlight") el.style.backgroundColor = "#ff0";
+    else {
+      el.dataset.texColor = frame.color ?? "";
+      const css = colorCss(frame.color ?? "");
+      if (css) el.style.color = css;
+    }
   }
-  el.dataset.splitGroup = frame.id;
+  if (frame.id) el.dataset.splitGroup = frame.id;
   return el;
 }
 
@@ -2285,7 +2284,7 @@ export function InPlaceParagraphEditor({
     window.clearTimeout(debounceTimer.current);
     const el = editorRef.current;
     if (!el) return;
-    const nextTex = serializeChildNodes(el);
+    const nextTex = serializeChildNodes(el, anchor.block_kind === "cell");
     if (nextTex !== lastCommittedRef.current) {
       lastCommittedRef.current = nextTex;
       onCommit(nextTex);
@@ -2330,9 +2329,9 @@ export function InPlaceParagraphEditor({
     mapped.setStart(boundary, selection.focusOffset);
     mapped.collapse(true);
     mapped.insertNode(document.createTextNode(marker));
-    const marked = serializeChildNodes(clone);
+    const marked = serializeChildNodes(clone, anchor.block_kind === "cell");
     const offset = marked.indexOf(marker);
-    const tex = serializeChildNodes(root);
+    const tex = serializeChildNodes(root, anchor.block_kind === "cell");
     return offset >= 0 && marked.slice(0, offset) + marked.slice(offset + 1) === tex
       ? { ...point, tex, offset }
       : point;
@@ -2481,13 +2480,13 @@ export function InPlaceParagraphEditor({
       }
       isLineLockedRef.current = true;
       setIsLineLocked(true);
-      if (initialDirtyFromTex === undefined) lastCommittedRef.current = serializeChildNodes(el);
+      if (initialDirtyFromTex === undefined) lastCommittedRef.current = serializeChildNodes(el, anchor.block_kind === "cell");
     } else {
       if (anchor.prefix_text) el.appendChild(makePrefixSpan());
       appendProseNodesToDom(el, parsed.nodes, macros, citeMap, labelMap, true);
       isLineLockedRef.current = false;
       setIsLineLocked(false);
-      if (initialDirtyFromTex === undefined) lastCommittedRef.current = serializeChildNodes(el);
+      if (initialDirtyFromTex === undefined) lastCommittedRef.current = serializeChildNodes(el, anchor.block_kind === "cell");
       let chosenSpacing = "0em";
       const targetH = targetFitLinesPx + lineHeightPx * 0.4;
       for (const ls of ["0em", "-0.008em", "-0.015em", "-0.022em", "-0.03em", "-0.036em", "-0.04em"]) {
@@ -2705,7 +2704,7 @@ export function InPlaceParagraphEditor({
   function handleChipClick(event: ReactMouseEvent<HTMLDivElement>) {
     const target = event.target as HTMLElement | null;
     const chip = target?.closest<HTMLSpanElement>("[data-atom-kind]");
-    if (!chip || !editorRef.current?.contains(chip)) {
+    if (!chip || chip.dataset.atomKind === "raw" || !editorRef.current?.contains(chip)) {
       if (activeChip) setActiveChip(null);
       return;
     }

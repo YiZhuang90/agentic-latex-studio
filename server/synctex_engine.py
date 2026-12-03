@@ -2933,11 +2933,16 @@ class SyncIndex:
 
 
 _SCOPED_TEXT_CMD_RE = re.compile(
-    r"\\(?P<cmd>caption|title|section|subsection|subsubsection|paragraph|subparagraph|chapter)\*?(?:\[[^\]]*\])?\s*\{"
+    r"\\(?P<cmd>caption|title|shorttitle|section|subsection|subsubsection|paragraph|subparagraph|chapter)\*?"
+    r"\s*(?:\[[^\]]*\]\s*)?\{"
 )
 _METADATA_CMD_RE = re.compile(
-    r"\\(?P<cmd>author|affiliation|affil|institute|address|date|thanks|corresp|email|shorttitle|shortauthor|dedicatory|preprint)\*?(?:\[[^\]]*\])?\s*\{"
+    r"\\(?P<cmd>author|affiliation|affil|institute|address|date|thanks|corresp|email|shortauthor|dedicatory|preprint)\*?"
+    r"\s*(?:\[[^\]]*\]\s*)?\{"
 )
+_TABLE_ENV_RE = re.compile(r"\\begin\s*\{(tabular\*?|tabularx|array)\}([\s\S]*?)\\end\s*\{\1\}")
+_TABLE_RULE_RE = re.compile(r"(?:\s|\\(?:hline|toprule|midrule|bottomrule)(?![a-zA-Z])|\\cline\s*\{[^{}]*\})*")
+_ALIGNMENT_TOKEN = re.compile(r"\\(?:\\\*?(?:\[[^\]]*\])?|[a-zA-Z]+|[^\n])|[{}&%]")
 _NON_PROSE_ENVS = {
     "equation", "equation*", "align", "align*", "gather", "gather*",
     "multline", "multline*", "flalign", "flalign*", "eqnarray", "eqnarray*",
@@ -2948,7 +2953,7 @@ _PARA_BOUNDARY_CMD_RE = re.compile(
     r"^\s*\\(?:section|subsection|subsubsection|chapter|paragraph|subparagraph|title|caption|"
     r"author|affiliation|affil|institute|address|date|thanks|corresp|email|shorttitle|shortauthor|dedicatory|preprint|"
     r"maketitle|tableofcontents|label|centering|includegraphics|bibliography|bibliographystyle|"
-    r"begin\{|end\{|newpage|clearpage|vspace|hspace|noindent\s*$)"
+    r"begin\{|end\{|newpage|clearpage|vspace|hspace|noindent\s*$|\[|\]|\$\$)"
 )
 _BOILERPLATE_LABELS = {"key words", "key words:", "keywords", "keywords:", "abstract", "references"}
 
@@ -3350,31 +3355,28 @@ def _extract_pdf_lines_fast(pdf_bytes: bytes, page_num: int) -> tuple[list[dict]
     return cleaned, margin_lines, pw, ph, body_x0, body_x1
 
 
-def _find_enclosing_scoped_command(full_text: str, line_start_off: int, line_end_off: int) -> tuple[int, int, str] | None:
+def _find_enclosing_scoped_command(full_text: str, line_start_off: int, line_end_off: int, word: str,
+                                   pattern=_SCOPED_TEXT_CMD_RE) -> tuple[int, int, str] | None:
     """If line lies inside \\caption{...}, \\title{...}, or \\section*{...}, return (start, end, block_kind)."""
-    search_from = max(0, line_start_off - 2500)
-    best = None
-    pos = search_from
-    while pos < line_end_off:
-        m = _SCOPED_TEXT_CMD_RE.search(full_text, pos, line_end_off)
-        if not m:
-            break
+    matches = []
+    for m in pattern.finditer(full_text, 0, line_end_off):
         open_b = m.end() - 1
         line_s = full_text.rfind("\n", 0, m.start()) + 1
-        if not re.search(r"(?<!\\)%", full_text[line_s:m.start()]):
+        if _find_inline_percent_offset(full_text[line_s:m.start()]) < 0:
             close_b = _scan_balanced_group(full_text, open_b, "{", "}")
-            if open_b < line_end_off and close_b > line_start_off:
+            if close_b > max(open_b + 1, line_start_off) and full_text[close_b - 1] == "}":
                 cmd = m.group("cmd").lower()
-                kind = "caption" if cmd == "caption" else ("title" if cmd == "title" else "heading")
-                best = (open_b + 1, close_b - 1, kind)
-        pos = m.end()
-    return best
+                kind = ("metadata" if pattern is _METADATA_CMD_RE else "caption" if cmd == "caption"
+                        else "title" if cmd in ("title", "shorttitle") else "heading")
+                matches.append((open_b + 1, close_b - 1, kind))
+    return max(matches, key=lambda hit: (_lexical_overlap_score(word, full_text[hit[0]:hit[1]]),
+                                         hit[0] - hit[1]), default=None)
 
 
-def _find_title_command(full_text: str) -> tuple[int, int] | None:
-    """Locate \\title[...]{...} outside comments (often declared in preamble before \\maketitle)."""
+def _find_title_command(full_text: str, command="title") -> tuple[int, int] | None:
+    """Locate a title declaration outside comments."""
     head = full_text[:8000]
-    for m in re.finditer(r"\\title\*?(?:\[[^\]]*\])?\{", head):
+    for m in re.finditer(r"\\" + command + r"\*?\s*(?:\[[^\]]*\]\s*)?\{", head):
         line_s = head.rfind("\n", 0, m.start()) + 1
         if re.search(r"(?<!\\)%", head[line_s:m.start()]):
             continue
@@ -3385,23 +3387,95 @@ def _find_title_command(full_text: str) -> tuple[int, int] | None:
     return None
 
 
-def _find_enclosing_metadata_command(full_text: str, line_start_off: int, line_end_off: int) -> tuple[int, int, str] | None:
-    """Detect clicks inside \\author{...}, \\affiliation{...}, etc. so raw macros never leak onto paper."""
-    search_from = max(0, line_start_off - 2500)
-    best = None
-    pos = search_from
-    while pos < line_end_off:
-        m = _METADATA_CMD_RE.search(full_text, pos, line_end_off)
-        if not m:
-            break
-        open_b = m.end() - 1
-        line_s = full_text.rfind("\n", 0, m.start()) + 1
-        if not re.search(r"(?<!\\)%", full_text[line_s:m.start()]):
-            close_b = _scan_balanced_group(full_text, open_b, "{", "}")
-            if open_b < line_end_off and close_b > line_start_off:
-                best = (open_b + 1, close_b - 1, m.group("cmd").lower())
-        pos = m.end()
-    return best
+def _without_comments(source):
+    # Retain offsets and line numbering for the edit span and SyncTeX.
+    return re.sub(r"\\[^\n]|%[^\n]*", lambda m: " " * len(m[0]) if m[0].startswith("%") else m[0], source)
+
+
+def region_only_boxes(index):
+    """Find compact SyncTeX boxes belonging to tables and display formulas."""
+    boxes = defaultdict(list)
+    for key, nodes in index.by_file.items():
+        path = Path(nodes[0][1])
+        if path.suffix.lower() not in (".tex", ".ltx"):
+            continue
+        try:
+            source = _without_comments(decode_source(path.read_bytes())[0])
+        except OSError:
+            continue
+        lines = set()
+        for pattern in (_DISPLAY_MATH_RE, _TABLE_ENV_RE):
+            for block in pattern.finditer(source):
+                opening = re.match(r"\\begin\s*\{[^{}]+\}|\\\[|\$\$", block[0])
+                start = block.start() + (opening.end() if opening else 0)
+                while start < block.end() and source[start].isspace():
+                    start += 1
+                lines.update(range(source.count("\n", 0, start) + 1, source.count("\n", 0, block.end()) + 2))
+        for line in lines:
+            for page, _, _, rect, kind in index.by_source_line[key].get(line, ()):
+                if kind != "[" and rect[2] < 350 and 0 < rect[3] < 40:
+                    boxes[page].append(rect)
+    return boxes
+
+
+def _table_cells(source, table):
+    pos, end = table.span(2)
+    if table[1] in ("tabular*", "tabularx"):
+        width = re.match(r"\s*\{", source[pos:end])
+        if not width:
+            return
+        pos = _scan_balanced_group(source, pos + width.end() - 1)
+    columns = re.match(r"\s*(?:\[[^\]]*\]\s*)?\{", source[pos:end])
+    if not columns:
+        return
+    pos = _scan_balanced_group(source, pos + columns.end() - 1)
+    start, depth, row = pos, 0, []
+    for token in _ALIGNMENT_TOKEN.finditer(source, pos, end):
+        value = token[0]
+        if value == "{":
+            depth += 1
+        elif value == "}":
+            depth -= 1
+        elif not depth and (value == "&" or value.startswith(r"\\")):
+            row.append((_TABLE_RULE_RE.match(source, start, token.start()).end(), token.start()))
+            start = token.end()
+            if value != "&":
+                yield row
+                row = []
+    if start <= end:
+        yield [*row, (_TABLE_RULE_RE.match(source, start, end).end(), end)]
+
+
+def _table_cell_scope(source, table, start, end, word, clicked_line, page_lines, x):
+    rows = [row for row in _table_cells(source, table) if row[0][0] <= end and row[-1][1] >= start]
+    candidates = [(a, b) for row in rows for a, b in row if a < b and source[a:b].strip()]
+    if not candidates:
+        return None
+    normalized = str.casefold
+    query = normalized(word.strip())
+    scores = [max(_lexical_overlap_score(word, source[a:b]),
+                  float(bool(query and query in normalized(plain_text(source[a:b], strip_numbers=False)))))
+              for a, b in candidates]
+    best = max(scores)
+    matches = [cell for cell, score in zip(candidates, scores) if score == best]
+    if len(matches) > 1:
+        # A repeated value on the same row is disambiguated by its PDF occurrence.
+        hits = []
+        baseline = clicked_line["baseline_y"]
+        for line in page_lines:
+            if abs(line["baseline_y"] - baseline) > 3:
+                continue
+            xs = pdf_line_metric(line)["char_xs_bp"]
+            if query:
+                hits.extend((xs[m.start()] + xs[m.end()]) / 2 for m in re.finditer(re.escape(query), normalized(line["text"])))
+        if len(hits) == len(matches):
+            occurrence, _ = min(enumerate(sorted(hits)), key=lambda item: abs(item[1] - x))
+            return (*matches[occurrence], "cell")
+        exact = [pair for pair in matches if pair[0] <= start < end <= pair[1]]
+        if len(exact) != 1:
+            return None
+        matches = exact
+    return (*matches[0], "cell")
 
 
 def _detect_prefix_weight_style(first_line: dict, prefix_len: int) -> tuple[str, str]:
@@ -3795,10 +3869,18 @@ def resolve_paragraph_edit_anchor(
             "style_context": {"bold": False, "italic": False, "underline": False, "strike": False, "color": "", "is_note": False},
         }
 
-    # 1. Reject clicks directly on lineno margin numbers or running headers/page numbers
+    # 1. Only a running title with its own declaration is editable in the margin.
+    running_title = None
     for mln in margin_lines:
         mx0, my0, mx1, my1 = mln["bbox"]
         if (mx0 - 3.0) <= x_bp <= (mx1 + 3.0) and (my0 - 2.0) <= y_bp <= (my1 + 2.0):
+            main = Path(main_tex_path).resolve()
+            source = decode_source(_source_bytes(main, source_overrides))[0]
+            span = _find_title_command(source, "shorttitle")
+            if span and _lexical_overlap_score(mln["text"], source[slice(*span)]) >= 0.85:
+                running_title = (*span, "title")
+                prose_lines = [mln]
+                break
             return reject("此处为模板自动生成内容（页眉/行号/页码），无法原地编辑")
 
     # 2. Locate clicked prose line on page (require horizontal proximity so margin/lineno clicks reject cleanly)
@@ -3838,7 +3920,7 @@ def resolve_paragraph_edit_anchor(
     root = Path(project_root).resolve()
     main_path = Path(main_tex_path).resolve()
     raw_file = Path(inv["file"]).resolve()
-    target_file = raw_file if (raw_file.is_relative_to(root) and raw_file.is_file()) else main_path
+    target_file = raw_file if (not running_title and raw_file.is_relative_to(root) and raw_file.is_file()) else main_path
 
     if (
         not target_file.is_relative_to(root)
@@ -3869,7 +3951,7 @@ def resolve_paragraph_edit_anchor(
         anchor_e_off = anchor_s_off + len(lines[line_no - 1])
 
     # 4. Scope to \caption{}/\section{}/\title{} OR guard metadata/preamble OR expand prose paragraph
-    scoped = _find_enclosing_scoped_command(full_text, anchor_s_off, anchor_e_off)
+    scoped = running_title or _find_enclosing_scoped_command(full_text, anchor_s_off, anchor_e_off, query_word)
     if scoped is None and page == 1:
         title_span = _find_title_command(full_text)
         if title_span is not None:
@@ -3884,17 +3966,28 @@ def resolve_paragraph_edit_anchor(
                 scoped = (ts, te, "title")
 
     if scoped is None:
-        meta = _find_enclosing_metadata_command(full_text, anchor_s_off, anchor_e_off)
-        if meta is not None:
-            ms, me, _mcmd = meta
-            inner_meta = full_text[ms:me].strip()
-            if not inner_meta or re.search(r"\\[A-Za-z]+|\\\\", inner_meta):
-                return reject("作者与单位信息含模板宏，请选中具体姓名或通过批注修改", str(target_file), line_no)
-            scoped = (ms, me, "prose")
-        else:
-            doc_begin = full_text.find(r"\begin{document}")
-            if doc_begin >= 0 and anchor_s_off < doc_begin:
-                return reject("此处位于导言区元数据，请通过源码或批注修改", str(target_file), line_no)
+        scoped = _find_enclosing_scoped_command(full_text, anchor_s_off, anchor_e_off, query_word, _METADATA_CMD_RE)
+    math = None
+    if scoped is None:
+        masked = _without_comments(full_text)
+        for table in _TABLE_ENV_RE.finditer(masked):
+            if table.start(2) < anchor_e_off and anchor_s_off < table.end(2):
+                scoped = _table_cell_scope(masked, table, anchor_s_off, anchor_e_off,
+                                           query_word, clicked_line, prose_lines, x_bp)
+                if scoped is None:
+                    return reject("请点击表格单元格中的内容", str(target_file), line_no)
+                break
+        if scoped is None:
+            for block in _DISPLAY_MATH_RE.finditer(masked):
+                if block.start() < anchor_e_off and anchor_s_off < block.end():
+                    math = _detect_math_expression(full_text[slice(*block.span())], inv.get("math_macros"))
+                    if math:
+                        scoped = (*block.span(), "math")
+                        break
+    if scoped is None:
+        doc_begin = full_text.find(r"\begin{document}")
+        if doc_begin >= 0 and anchor_s_off < doc_begin:
+            return reject("此处位于导言区元数据，请通过源码或批注修改", str(target_file), line_no)
 
     is_scoped_cmd = scoped is not None
     if scoped is not None:
@@ -3954,6 +4047,19 @@ def resolve_paragraph_edit_anchor(
 
     para_start, para_end = span_start, span_end
     tex_snippet = full_text[span_start:span_end]
+    if block_kind == "cell":
+        # PyMuPDF sometimes emits several adjacent cells as one line.
+        plain = plain_text(tex_snippet, strip_numbers=False).strip()
+        metric = pdf_line_metric(clicked_line)
+        positions = metric["char_xs_bp"]
+        matches = list(re.finditer(re.escape(plain), clicked_line["text"], re.I)) if plain else []
+        if matches:
+            match = min(matches, key=lambda m: abs((positions[m.start()] + positions[m.end()]) / 2 - x_bp))
+            a, b = match.span()
+            clicked_line = {**clicked_line, "text": match[0],
+                            "bbox": [positions[a], metric["y0_bp"], positions[b], metric["y1_bp"]],
+                            "char_boxes": [(metric["text"][i], positions[i], positions[i + 1]) for i in range(a, b)]}
+            clicked_line.pop("metric", None)
     macros = inv.get("math_macros") or {}
     bib_map = snapshot.index._get_bib_map()
     label_map = snapshot.index._get_label_map()
@@ -3988,7 +4094,7 @@ def resolve_paragraph_edit_anchor(
     clicked_is_centered = _is_centered_line(clicked_line)
 
     top_i = clicked_idx
-    while top_i > 0:
+    while top_i > 0 and block_kind not in ("cell", "math"):
         cur_ln = prose_lines[top_i]
         prev_ln = prose_lines[top_i - 1]
         vgap = cur_ln["bbox"][1] - prev_ln["bbox"][3]
@@ -4018,7 +4124,7 @@ def resolve_paragraph_edit_anchor(
         top_i -= 1
 
     bot_i = clicked_idx
-    while bot_i + 1 < len(prose_lines):
+    while bot_i + 1 < len(prose_lines) and block_kind not in ("cell", "math"):
         cur_ln = prose_lines[bot_i]
         nxt_ln = prose_lines[bot_i + 1]
         vgap = nxt_ln["bbox"][1] - cur_ln["bbox"][3]
@@ -4046,7 +4152,7 @@ def resolve_paragraph_edit_anchor(
                 break
         bot_i += 1
 
-    para_lines = prose_lines[top_i : bot_i + 1]
+    para_lines = [clicked_line] if block_kind == "cell" else prose_lines[top_i : bot_i + 1]
     line_count = len(para_lines)
     px0 = min(ln["bbox"][0] for ln in para_lines)
     py0 = min(ln["bbox"][1] for ln in para_lines)
@@ -4133,7 +4239,7 @@ def resolve_paragraph_edit_anchor(
         first_line_indent_bp = 0.0
         px0 = min(px0, col_x0)
         px1 = max(px1, col_x1)
-    elif text_align == "center" or is_continuation or block_kind == "caption":
+    elif text_align == "center" or is_continuation or block_kind in ("caption", "cell"):
         first_line_indent_bp = 0.0
     elif line_count >= 2:
         body_left = min(ln["bbox"][0] for ln in para_lines[1:])
@@ -4218,4 +4324,5 @@ def resolve_paragraph_edit_anchor(
         "available_labels": inv.get("available_labels") or _format_available_labels(label_map),
         "math_macros": macros,
         "style_context": style_ctx,
+        **(math or {}),
     }

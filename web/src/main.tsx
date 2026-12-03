@@ -1,5 +1,5 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
-import { Activity, AlertCircle, Atom, BookOpen, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Copy, Download, Eye, FileText, FolderArchive, FolderOpen, FolderPlus, GitCompare, History, ImagePlus, Layers, Link2, ListTree, Maximize, MessageSquare, MessageSquarePlus, Minus, Package, PencilLine, Plus, Quote, RefreshCw, Scan, Search, Settings, Sigma, Sparkles, StickyNote, X, Zap } from "lucide-react";
+import { Activity, AlertCircle, Atom, BookOpen, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Copy, Download, Eye, FileText, FolderArchive, FolderOpen, FolderPlus, GitCompare, History, ImagePlus, Layers, Link2, ListTree, Maximize, MessageSquare, MessageSquarePlus, Minus, Package, PencilLine, Plus, Quote, RefreshCw, Search, Settings, Sigma, Sparkles, StickyNote, X, Zap } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { z } from "zod/v4";
@@ -507,8 +507,7 @@ function Studio() {
   const [page, setPage] = useState(1);
   const [pageInput, setPageInput] = useState("1");
   const [zoom, setZoom] = useState(1);
-  const [interactionMode, setInteractionMode] = useState<"text" | "box" | "edit">("text");
-  const boxMode = interactionMode === "box";
+  const [interactionMode, setInteractionMode] = useState<"annotate" | "edit">("edit");
   const [drawer, setDrawer] = useState(false);
   const [drawerWidth, setDrawerWidth] = useState(336);
   const [drawerHeight, setDrawerHeight] = useState(260);
@@ -1571,7 +1570,7 @@ function Studio() {
     try {
       await image.decode();
       const active = latest.current?.active_doc;
-      if (active?.tex_path !== document || active.doc_mode !== "normal" || active.show_remarks || turboPageSeq.current.get(key) !== seq) return false;
+      if (active?.tex_path !== document || active.doc_mode !== "normal" || !!active.show_remarks !== !!frame.show_remarks || turboPageSeq.current.get(key) !== seq) return false;
       const band = frame.band_bp && frame.page_height_bp ? frame.band_bp : undefined;
       const base = turboFramesRef.current[key];
       // A strip needs a Turbo base below it; the idle settle frame repaints the page otherwise.
@@ -2416,12 +2415,40 @@ function Studio() {
   function runActionState(errMsg: string, args: Record<string, unknown>, okMsg?: string) {
     if (!doc) return;
     void run(errMsg, async () => {
-      const res = await scheduler.call<unknown>(tool.action, { tex_path: doc.tex_path, page, ...args });
+      await inPlaceChain.current;
+      const res = await scheduler.call<TurboEditFrameResponse>(tool.action, { tex_path: doc.tex_path, page, ...(state?.backend_api_version && state.backend_api_version >= 4 ? { doc_mode: doc.doc_mode } : {}), ...args });
       const nextState = extractStudioState(res);
       if (nextState) publish(nextState);
+      else if (res?.turbo) await presentActionFrame(doc.tex_path, page, res);
       if (okMsg) setFeedback({ text: okMsg });
     });
   }
+
+  async function presentActionFrame(path: string, target: number, frame: TurboEditFrameResponse, paging = false) {
+    const current = latest.current;
+    const active = current?.active_doc;
+    if (!active || active.tex_path !== path || active.doc_mode !== "normal" || (paging && !active.turbo_remarks)) return;
+    if (paging && frame.state_seq !== undefined && frame.state_seq < current.state_seq) return;
+    if (!paging) {
+      clearTurboPreview();
+      setInPlacePara(undefined);
+    }
+    const show = frame.show_remarks ?? false;
+    publish({ ...current, state_seq: Math.max(current.state_seq, frame.state_seq ?? 0),
+      undo_count: frame.undo_count, redo_count: frame.redo_count,
+      can_undo: !!frame.undo_count, can_redo: !!frame.redo_count,
+      show_remarks: show, rendered_remarks: frame.rendered_remarks, remarks_count: frame.remarks_count ?? current.remarks_count,
+      active_doc: { ...active, build_id: frame.build_id ?? active.build_id, show_remarks: show, turbo_remarks: show },
+    });
+    await presentTurbo(path, target, markTurboEdit(path, target), frame);
+  }
+
+  useEffect(() => {
+    if (!doc?.turbo_remarks || turboPageSeq.current.has(turboPageKey(doc.tex_path, page))) return;
+    const path = doc.tex_path;
+    void scheduler.call<TurboEditFrameResponse>(tool.action, { action: "turbo_remarks_page", tex_path: path, page })
+      .then(frame => { if (frame.turbo) void presentActionFrame(path, page, frame, true); }).catch(() => {});
+  }, [doc?.tex_path, doc?.turbo_remarks, page]);
 
   function toggleRemarks(next: boolean) {
     if (!doc || unavailable || building) return;
@@ -2597,6 +2624,17 @@ function Studio() {
       const span: [number, number] = Array.isArray(anchor.edit_span)
         ? anchor.edit_span
         : [anchor.edit_span.start, anchor.edit_span.end];
+      if (anchor.block_kind === "math") {
+        const [x, y, x1, y1] = anchor.paragraph_box_bp;
+        const rect: Rect = [x, y, x1 - x, y1 - y];
+        setGrounded({ id: ++lookupSeq.current, page: info.page, document: doc.tex_path, status: "ready",
+          selection: { text: anchor.tex_snippet, rect, box: false, jump: false },
+          anchor: { ...anchor, edit_span: span, phrase_byte_span: anchor.byte_span, is_math: true,
+            line_start: anchor.line, line_end: anchor.line, file_uri: "", confidence: 1,
+            source_sha256: anchor.source_sha256 ?? "", selected_text: anchor.tex_snippet, build_id: doc.build_id! },
+        });
+        return;
+      }
       inPlaceLiveRef.current = {
         file: anchor.file,
         span,
@@ -2788,7 +2826,7 @@ function Studio() {
     const nativeSelection = window.getSelection();
     if ((action === "copy" || action === "cut") && nativeSelection && !nativeSelection.isCollapsed) return;
     if (!grounded || grounded.document !== doc?.tex_path || grounded.selection.box || !(grounded.selection.text || grounded.selection.semanticPoint)) return;
-    if (action !== "copy" && (interactionMode === "box" || doc.doc_mode !== "normal" || operation.current)) return;
+    if (action !== "copy" && (interactionMode !== "edit" || doc.doc_mode !== "normal" || operation.current)) return;
     event.preventDefault();
     if (event.repeat) return;
 
@@ -3163,11 +3201,15 @@ function Studio() {
           <Separator orientation="vertical" className="mx-0.5 hidden h-5 bg-border sm:block" />
 
           {/* Zone 2: PDF Pointer Interaction Mode & Search */}
-          <Tabs value={interactionMode} onValueChange={value => setInteractionMode(value as "text" | "box" | "edit")}>
+          <Tabs value={interactionMode} onValueChange={value => {
+            setInteractionMode(value as "annotate" | "edit");
+            setGrounded(undefined);
+            leaveTurboDraft();
+            if (value === "annotate") setInPlacePara(undefined);
+          }}>
             <TabsList aria-label={t("PDF 交互模式", "PDF Interaction Mode")}>
               {([
-                ["text", "划词批注", MessageSquarePlus],
-                ["box", "框选区域", Scan],
+                ["annotate", "批注", MessageSquarePlus],
                 ["edit", "直接改", PencilLine],
               ] as const).map(([modeKey, label, ModeIcon]) => (
                 <Tooltip key={modeKey}>
@@ -3487,16 +3529,28 @@ function Studio() {
               const pageSelectedFig = selectedFigure?.page === target ? selectedFigure : undefined;
               const pageInsert = insertPopup?.page === target ? insertPopup : undefined;
               const pageInPlace = inPlacePara?.page === target ? inPlacePara : undefined;
+              const pageAnnotations = pending.filter(entry => entry.page === target && entry.build_id === doc.build_id);
               const frameKey = turboPageKey(doc.tex_path, target);
-              const turboFrame = turboEnabled ? turboFrames[frameKey] : undefined;
+              const turboFrame = doc.doc_mode === "normal" ? turboFrames[frameKey] : undefined;
               return <PdfPageSurface key={`${doc.tex_path}:${target}`} build={doc.build_id!} page={target} fingerprint={doc.page_fps?.[index] ?? ""}
                 size={size} baseWidth={base} zoom={zoom} epoch={epoch} viewport={viewport} scheduler={scheduler}
                 turboFrame={turboFrame}
-                words={state?.text_layer?.[index] ?? emptyWords} boxMode={boxMode} directEditMode={interactionMode === "edit"} interactive={!working}
+                words={state?.text_layer?.[index] ?? emptyWords} directEditMode={interactionMode === "edit"} interactive={!working}
                 inWindow={pageDistance <= 2} isCurrent={pageDistance === 0} pageDistance={pageDistance}
                 matches={searchOverlays.get(target) ?? []}
                 activeMatch={activeMatch?.page === target ? activeMatch.rects : undefined}
-                annotations={pending.flatMap(entry => entry.page === target && entry.build_id === doc.build_id ? entry.rects_bp ?? [] : [])}
+                annotations={pageAnnotations.flatMap(entry => entry.rects_bp ?? [])}
+                onPaperClick={(x, y) => {
+                  lookupSeq.current++;
+                  setGrounded(undefined);
+                  const entry = pageAnnotations.find(note => note.rects_bp?.some(([a, b, w, h]) => x >= a && x <= a + w && y >= b && y <= b + h));
+                  if (entry) {
+                    setTab("annotations");
+                    setDrawer(true);
+                    highlight(doc.build_id!, target, entry.rects_bp ?? []);
+                    requestAnimationFrame(() => document.getElementById(`note-${entry.id}`)?.focus());
+                  }
+                }}
                 remarks={pageRemarks}
                 activeRemarkId={pageActiveRemark?.id}
                 figures={pageFigures}
@@ -3736,13 +3790,15 @@ function Studio() {
                               if (resolved) {
                                 const { crop_data_uri: _preview, ...source } = resolved;
                                 mutate("add", currentAnchor.document, { ...source, tex_file: resolved.file, line: resolved.line_start,
-                                  page: currentAnchor.page, rects_bp: resolved.rects_bp ?? selection.rects ?? [selection.rect],
+                                  page: currentAnchor.page, rects_bp: selection.box ? [selection.rect] : resolved.rects_bp ?? selection.rects ?? [selection.rect],
+                                  ...(selection.box && { crop_box_bp: selection.rect }),
                                   selected_text: resolved.semantic_kind ? resolved.selected_text : selection.text,
                                   comment: comment.trim(), status: "open" });
                               } else {
                                 mutate("add", currentAnchor.document, {
                                   file: currentAnchor.document, tex_file: currentAnchor.document, page: currentAnchor.page,
                                   rects_bp: selection.rects ?? [selection.rect], selected_text: selection.text, comment: comment.trim(), status: "open",
+                                  ...(selection.box && { crop_box_bp: selection.rect, build_id: doc.build_id }),
                                 });
                               }
                             })()}>{t("加入批注")}</Button>
@@ -4360,7 +4416,7 @@ function Studio() {
                     <Badge variant={unresolved(entry) ? "accent" : "default"}>{unresolved(entry) ? t("待处理") : t("已解决")}</Badge>
                     <span className="min-w-0 break-all text-xs text-muted-foreground" title={entry.file ?? entry.tex_file}>{filename(entry.file ?? entry.tex_file ?? "")}{entry.line_start || entry.line ? (lang === "en" ? ` · Line ${entry.line_start ?? entry.line}` : ` · 第 ${entry.line_start ?? entry.line} 行`) : ""}</span>
                   </div>
-                  <Button variant="ghost" className="h-auto w-full justify-start whitespace-pre-wrap break-all px-0 text-left" disabled={working || !doc?.build_id || (!entry.page && !entry.line && !entry.line_start && !entry.selected_text)} onClick={() => {
+                  <Button id={`note-${entry.id}`} variant="ghost" className="h-auto w-full justify-start whitespace-pre-wrap break-all px-0 text-left" disabled={working || !doc?.build_id || (!entry.page && !entry.line && !entry.line_start && !entry.selected_text)} onClick={() => {
                     if (entry.page && entry.build_id && entry.build_id === doc?.build_id) highlight(entry.build_id, entry.page, entry.rects_bp ?? []);
                     else forward({ file: entry.file ?? entry.tex_file ?? null, line: entry.line_start ?? entry.line ?? null }, entry.selected_text);
                   }}>{entry.comment || entry.instruction || entry.selected_text || t("查看批注位置")}</Button>

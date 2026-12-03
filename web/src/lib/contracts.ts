@@ -1,6 +1,6 @@
 export type Rect = [number, number, number, number];
 export type BBox = [number, number, number, number];
-export type Word = [number, number, number, number, string];
+export type Word = [number, number, number, number, string, boolean?];
 export type Size = [number, number];
 export type OutlineEntry = [number, string, number];
 
@@ -73,7 +73,9 @@ export interface ParagraphEditAnchor {
   first_line_indent_bp: number;
   caret_text_offset: number;
   is_page_slice?: boolean;
-  block_kind?: "prose" | "heading" | "caption" | "title";
+  block_kind?: "prose" | "heading" | "caption" | "title" | "metadata" | "cell" | "math";
+  math_delim?: [string, string];
+  math_inner?: string;
   prefix_text?: string;
   prefix_weight?: "bold" | "normal";
   prefix_style?: "italic" | "normal";
@@ -104,6 +106,7 @@ export interface DocumentState {
   used_fmt: boolean;
   workshop_conflict_warning: string | null;
   show_remarks?: boolean;
+  turbo_remarks?: boolean;
   remarks_count?: number;
   rendered_remarks?: RenderedRemark[];
   rendered_figures?: RenderedFigure[];
@@ -257,6 +260,7 @@ export interface Anchor {
   confidence: number;
   build_id: string;
   crop_data_uri?: string;
+  crop_box_bp?: Rect;
   semantic_kind?: "math" | "cite" | "ref";
   rects_bp?: Rect[];
 }
@@ -361,9 +365,14 @@ export interface StudioState extends StateStamp {
 export interface TurboEditFrameResponse {
   ok: boolean;
   turbo?: boolean;
+  build_id?: string | null;
   reason?: string;
   undo_count?: number;
   redo_count?: number;
+  show_remarks?: boolean;
+  rendered_remarks?: RenderedRemark[];
+  remarks_count?: number;
+  state_seq?: number;
   page?: number;
   png_b64?: string;
   dpi?: number;

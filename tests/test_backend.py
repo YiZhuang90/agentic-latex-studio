@@ -581,6 +581,156 @@ class TurboTests(TemporaryCase):
         session.close()
         self.assertEqual(engines(), [])
 
+    def test_live_turbo_recovers_missing_stage_and_replays_unsaved_source(self):
+        if not is_turbo_available():
+            self.skipTest("Ubuntu WSL2 TeXpresso installation is unavailable")
+        source = self.directory / "recover.tex"
+        original = b"\\documentclass{article}\n\\begin{document}\nOld buffer.\n\\end{document}\n"
+        source.write_bytes(original)
+        session = TurboSession(self.directory, source)
+        self.addCleanup(session.close)
+        session.render_page(1)
+        session.sync_full_tex(source.name, original.replace(b"Old", b"Unsaved"))
+        session._process.kill()
+        session._process.wait(timeout=5)
+        session._reap('rm -rf -- "$1"\n')
+        frame = session.render_page(1)
+        self.assertIn("Unsaved buffer.", " ".join(line["text"] for line in frame["lines"]))
+        self.assertEqual(source.read_bytes(), original)
+
+    def test_insert_turbo_queues_source_and_stages_assets_before_render(self):
+        main = self.directory / "main.tex"
+        source = self.directory / "body.tex"
+        original = b"Body text.\n"
+        main.write_bytes(b"\\documentclass{article}\n\\begin{document}\n\\input{body}\n\\end{document}\n")
+        source.write_bytes(original)
+        asset = self.directory / "imported.png"
+        asset.write_bytes(b"new figure")
+        studio = Studio(self.directory / "studio")
+        studio.select(main, "normal")
+        studio.documents[main].snapshots["normal"] = "fixture"
+        bridge = self.mock_turbo(studio, main)
+        args = dict(tex_path=main, file=str(source), line=1, page=1)
+        with patch.object(studio, "build") as compile_pdf, patch("server.mcp_server.TURBO_WRITE_DELAY", 60):
+            current = original
+            for kind, payload, token in (
+                ("inline_math", {"latex": "x=2"}, b"$x=2$"),
+                ("cite", {"key": "source", "command": "cite"}, rb"\cite{source}"),
+                ("ref", {"key": "eq:one"}, rb"\ref{eq:one}"),
+                ("display_math", {"latex": "y=4"}, rb"\begin{equation}"),
+                ("figure", {"path": asset.name, "caption": "Imported figure"}, rb"\includegraphics"),
+            ):
+                with self.subTest(kind=kind):
+                    _, result = studio.app_action("insert_at_anchor", **args, insert_kind=kind, payload=payload,
+                                                  source_sha256=hashlib.sha256(current).hexdigest())
+                    self.assertTrue(result["turbo"])
+                    self.assertEqual(result["dpi"], 144)
+                    self.assertIn("text_lines", result)
+                    current = studio._turbo_writes[source].content
+                    self.assertIn(token, current)
+                    self.assertEqual(result["source_sha256"], hashlib.sha256(current).hexdigest())
+                    self.assertEqual(source.read_bytes(), original)
+            bridge.stage_asset.assert_called_once_with(asset)
+            self.assertIn(rb"\usepackage{graphicx}", studio._turbo_writes[main].content)
+            _, restored = studio.app_action("undo", tex_path=main, page=1)
+            self.assertTrue(restored["turbo"])
+            self.assertNotIn(rb"\includegraphics", studio._turbo_writes[source].content)
+            self.assertNotIn(main, studio._turbo_writes)
+            studio._flush_turbo_writes(main)
+            compile_pdf.assert_not_called()
+
+    def test_remarks_turbo_only_writes_clean_source_and_returns_marker_rects(self):
+        source = self.directory / "main.tex"
+        original = b"\\documentclass{article}\n\\begin{document}\nBody. % Original comment\n\\end{document}\n"
+        source.write_bytes(original)
+        studio = Studio(self.directory / "studio")
+        studio.select(source, "normal")
+        studio.documents[source].snapshots["normal"] = "fixture"
+        bridge = self.mock_turbo(studio, source)
+        buffers = {}
+        bridge.sync_full_tex.side_effect = buffers.__setitem__
+
+        def extract(page):
+            source = buffers.get("main.tex", b"").decode()
+            text = "Body. [Note #1: Revised comment]" if "Revised" in source else "Body. [Note #1: Original comment]"
+            return {"lines": [dict(text=text, x0=30, y0=40, x1=30 + 5 * len(text), y1=50, baseline_y=48,
+                                    chars=[dict(c=c, x0=30 + 5*i, x1=35 + 5*i) for i, c in enumerate(text)])]}
+
+        bridge.extract_page_text.side_effect = extract
+        with patch.object(studio, "build") as compile_pdf, patch("server.mcp_server.TURBO_WRITE_DELAY", 60):
+            _, on = studio.app_action("toggle_remarks", tex_path=source, page=1, show_remarks=True)
+            self.assertTrue(on["turbo"])
+            self.assertEqual(on["rendered_remarks"][0]["line"], 3)
+            self.assertIn(rb"\usepackage{xcolor}", buffers[source.name])
+            self.assertEqual(source.read_bytes(), original)
+            _, update = studio.app_action("update_remark", tex_path=source, page=1, line=3, new_text="Revised comment")
+            self.assertEqual(update["rendered_remarks"][0]["text"], "Revised comment")
+            self.assertIn(b"% Revised comment", studio._turbo_writes[source].content)
+            _, off = studio.app_action("toggle_remarks", tex_path=source, page=1, show_remarks=False)
+            self.assertTrue(off["turbo"])
+            self.assertFalse(off["show_remarks"])
+            self.assertEqual(buffers[source.name], studio._turbo_writes[source].content)
+            _, remove = studio.app_action("delete_remark", tex_path=source, page=1, line=3, show_remarks=True)
+            self.assertTrue(remove["turbo"])
+            self.assertEqual(remove["rendered_remarks"], [])
+            studio._flush_turbo_writes(source)
+            self.assertEqual(source.read_bytes(), original.replace(b" % Original comment", b""))
+            compile_pdf.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("pdflatex"), "Requires pdflatex")
+    def test_live_turbo_action_frames_show_inserted_figure_and_remarks(self):
+        if not is_turbo_available():
+            self.skipTest("Ubuntu WSL2 TeXpresso installation is unavailable")
+        root = self.directory / "manuscript"
+        root.mkdir()
+        source = root / "main.tex"
+        source.write_text("\\documentclass{article}\n\\usepackage{xcolor}\n\\begin{document}\n"
+                          "A proof establishes the result. % Check the derivation\n\\end{document}\n", encoding="utf-8")
+        studio = Studio(self.directory / "studio")
+        self.addCleanup(studio.close)
+        studio.select(source, "normal")
+        studio.build(source, wait=True, origin="app")
+        session = studio._turbo_session(root, source)
+        session.render_page(1)
+        figure = root / "new.png"
+        Image.new("RGB", (48, 32), (255, 0, 0)).save(figure)
+        args = dict(tex_path=source, page=1)
+
+        with patch.object(studio, "build", wraps=studio.build) as compile_pdf:
+            _, formula = studio.app_action("insert_at_anchor", **args, line=4, insert_kind="inline_math",
+                                           payload={"latex": "x=43"})
+            self.assertTrue(formula["turbo"], formula)
+            self.assertIn("43", " ".join(line["text"] for line in formula["text_lines"]))
+            _, on = studio.app_action("toggle_remarks", **args, show_remarks=True)
+            self.assertEqual(on["rendered_remarks"][0]["text"], "Check the derivation")
+            _, update = studio.app_action("update_remark", **args, line=4, new_text="Consult the reference")
+            self.assertEqual(update["rendered_remarks"][0]["text"], "Consult the reference")
+            _, remove = studio.app_action("delete_remark", **args, line=4)
+            self.assertEqual(remove["rendered_remarks"], [])
+            _, off = studio.app_action("toggle_remarks", **args, show_remarks=False)
+            self.assertTrue(off["turbo"])
+            _, image = studio.app_action("insert_at_anchor", **args, line=4, insert_kind="figure",
+                                          payload={"path": figure.name, "caption": "A newly added figure"})
+            self.assertTrue(image["turbo"], image)
+            self.assertIn("A newly added figure", " ".join(line["text"] for line in image["text_lines"]))
+            with Image.open(BytesIO(base64.b64decode(image["png_b64"]))) as png:
+                self.assertIn(b"\xff\0\0" * 4, png.convert("RGB").tobytes())
+            second = root / "another.png"
+            Image.new("RGB", (48, 32), "blue").save(second)
+            _, warm_figure = studio.app_action("insert_at_anchor", **args, line=5, insert_kind="figure",
+                                                payload={"path": second.name, "caption": "Second imported figure"})
+            self.assertTrue(warm_figure["turbo"], warm_figure)
+            self.assertIn("Second imported figure", " ".join(line["text"] for line in warm_figure["text_lines"]))
+            compile_pdf.assert_not_called()
+        studio._flush_turbo_writes(source)
+        self.assertNotIn("Note ", source.read_text(encoding="utf-8"))
+        print("Turbo action frames (warm WSL, 144 DPI with text): " + ", ".join(
+            f"{name} {frame['elapsed_ms']:.1f} ms" for name, frame in (
+                ("formula", formula), ("remarks on", on), ("update", update), ("delete", remove),
+                ("remarks off", off), ("first figure with graphicx load", image), ("warm figure", warm_figure),
+            )
+        ))
+
     def test_live_turbo_puff_fast_typing_frames_benchmark(self):
         puff = Path(r"D:\Projects\Puff")
         if not is_turbo_available() or not (puff / "main_v2.tex").is_file():
@@ -2669,7 +2819,8 @@ class PDFTests(TemporaryCase):
         self.assertNotIn("secret review note", extracted)
         self.assertIn("secret review note", min_tex.read_text(encoding="utf-8"))
 
-    def test_remarks_extract_instrument_crud_and_pdflatex_compile(self):
+    @patch("server.mcp_server.is_turbo_available", return_value=False)
+    def test_remarks_extract_instrument_crud_and_pdflatex_compile(self, _unavailable):
         from server.mcp_server import dispatch
         from server.remarks import (
             delete_remark_in_tex, extract_human_remarks, instrument_tex_with_remarks,
@@ -2826,7 +2977,7 @@ class PDFTests(TemporaryCase):
         self.assertIn(r"\Rey", anc["math_macros"])
 
         # 2. Insert all 6 kinds (mocking rebuild to stay fast, then asserting exact TeX output)
-        with patch.object(studio, "build") as mocked_build:
+        with patch.object(studio, "build") as mocked_build, patch("server.mcp_server.is_turbo_available", return_value=False):
             # 2a. cite
             r_cite = dispatch(studio, "tools/call", {
                 "name": "latex_studio_app_action",
@@ -3100,7 +3251,7 @@ class PDFTests(TemporaryCase):
         self.assertIn("compiling", st)
         self.assertIn("busy", st)
         self.assertEqual(st["compiling"], st["build_in_progress"])
-        with patch.object(studio, "build") as spy_build:
+        with patch.object(studio, "build") as spy_build, patch("server.mcp_server.is_turbo_available", return_value=False):
             res_ins = dispatch(studio, "tools/call", {
                 "name": "latex_studio_app_action",
                 "arguments": {
@@ -3246,7 +3397,7 @@ class PDFTests(TemporaryCase):
         self.assertEqual(pa["available_cites"][0]["key"], "hof2008")
         self.assertLess(elapsed_ms, 500.0)
 
-        # 2. Scoped \title{...}, guarded \author{...}, \section{...}, and \caption{...}
+        # 2. Scoped title, author, section, and caption.
         res_title = dispatch(studio, "tools/call", {
             "name": "latex_studio_app_action",
             "arguments": {
@@ -3277,9 +3428,8 @@ class PDFTests(TemporaryCase):
             },
         })
         auth_pa = res_auth["structuredContent"]
-        self.assertFalse(auth_pa["direct_editable"], auth_pa)
-        self.assertNotIn(r"\author", auth_pa["tex_snippet"])
-        self.assertNotIn(r"\aff", auth_pa["tex_snippet"])
+        self.assertTrue(auth_pa["direct_editable"], auth_pa)
+        self.assertEqual(auth_pa["tex_snippet"], r"Test Author\aff{1}")
 
         res_sec = dispatch(studio, "tools/call", {
             "name": "latex_studio_app_action",
@@ -3368,6 +3518,52 @@ class PDFTests(TemporaryCase):
             self.assertGreater(len(d2["state"]["text_layer"]), 0)
             self.assertIn("decaying turbulent puffs", tex.read_text(encoding="utf-8"))
             self.assertEqual(spy_build.call_count, 2)
+
+    def test_edit_scopes_with_real_synctex_for_caption_metadata_color_table_and_equation(self):
+        source = self.directory / "scopes.tex"
+        source.write_text("\n".join((
+            r"\documentclass{article}", r"\usepackage{amsmath,xcolor,booktabs}",
+            r"\newcommand\affiliation[1]{\par#1\par}", r"\begin{document}",
+            r"\affiliation{Institute of Fluid Mechanics}", r"\section{Measured Flow}",
+            r"\textcolor{red}{Laminar to turbulent flow}",
+            r"\begin{figure}[h]", r"\caption[Short entry]{Measured pressure at the", "downstream station.}", r"\end{figure}",
+            r"\begin{tabular}{ll}", r"\toprule", r"First value & Copper alloy \\",
+            r"Repeat & Repeat \\", r"\bottomrule", r"\end{tabular}",
+            r"\begin{align}", r"x &= 42 \\", r"y &= 81", r"\end{align}", r"\end{document}",
+        )) + "\n", encoding="utf-8")
+        studio = Studio(self.directory / "studio")
+        self.addCleanup(studio.close)
+        studio.select(source, "normal")
+        self.assertEqual(studio.build(source, wait=True, origin="app")["status"], "ok")
+        snap = studio.snapshot_for(source, "normal")
+        tagged = [word[4] for word in snap.text_layer()[0] if len(word) == 6]
+        self.assertIn("Copper", tagged)
+        self.assertIn("42", tagged)
+        self.assertNotIn("Laminar", tagged)
+        raw = source.read_bytes()
+        cases = (
+            ("Fluid Mechanics", "Institute of Fluid Mechanics", "metadata"),
+            ("Measured Flow", "Measured Flow", "heading"),
+            ("turbulent", r"\textcolor{red}{Laminar to turbulent flow}", "prose"),
+            ("downstream station", "Measured pressure at the\ndownstream station.", "caption"),
+            ("Copper alloy", "Copper alloy", "cell"),
+            ("Repeat", "Repeat", "cell"),
+            ("81", "\\begin{align}\nx &= 42 \\\\\ny &= 81\n\\end{align}", "math"),
+        )
+        with fitz.open(stream=snap.pdf, filetype="pdf") as pdf:
+            for phrase, expected, kind in cases:
+                hits = pdf[0].search_for(phrase)
+                self.assertTrue(hits, phrase)
+                for index, hit in enumerate(hits):
+                    with self.subTest(phrase=phrase, occurrence=index):
+                        _, anchor = studio.app_action("resolve_paragraph_edit", tex_path=source, page=1,
+                                                      x_bp=(hit.x0 + hit.x1) / 2, y_bp=(hit.y0 + hit.y1) / 2)
+                        self.assertTrue(anchor["direct_editable"], anchor)
+                        self.assertEqual(anchor["block_kind"], kind)
+                        a, b = anchor["byte_span"]
+                        self.assertEqual(raw[a:b].decode().replace("\r\n", "\n"), expected)
+                        if phrase == "Repeat":
+                            self.assertEqual(a, raw.index(b"Repeat & Repeat") + (9 if index else 0))
 
     def test_resolve_paragraph_edit_cross_page_slicing_and_direct_edit(self):
         from server.mcp_server import dispatch

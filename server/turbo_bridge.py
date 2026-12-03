@@ -50,7 +50,7 @@ done
 # This avoids a new wsl.exe process or a round trip through the WSL UNC mount per frame.
 # The relay also owns TeXpresso's stdin so that a relay-only (als-band Y0 Y1) line can crop
 # the next page dump to a horizontal strip before it crosses the VM boundary.
-_RELAY_HEAD = """import os, signal, struct, subprocess, sys, zlib
+_RELAY_HEAD = """import base64, json, os, signal, struct, subprocess, sys, zlib
 from pathlib import Path
 from threading import Thread
 
@@ -69,6 +69,12 @@ band = []
 def forward():
     try:
         for line in sys.stdin.buffer:
+            if line.startswith(b"ALS-ASSET "):
+                name, data = json.loads(line[10:])
+                asset = root / name
+                asset.parent.mkdir(parents=True, exist_ok=True)
+                asset.write_bytes(base64.b64decode(data))
+                continue
             if line.startswith(b"(als-band "):
                 try:
                     band[:] = [int(value) for value in line[10:].strip().rstrip(b")").split()]
@@ -437,7 +443,8 @@ class TurboSession:
             try:
                 if not self.active:
                     self._stop()
-                    self._reap()
+                    self._reap('rm -rf -- "$1"\n')
+                    self._stage()
                     self._start()
                 self._send(b"".join(self._pending) + command)
                 self._pending.clear()
@@ -450,10 +457,10 @@ class TurboSession:
                 if not line.startswith(b"DONE-" + kind + b" "):
                     raise _Disconnected("Unexpected TeXpresso response")
                 return line.split(), data, band
-            except (Empty, OSError, _Disconnected) as exc:
+            except (Empty, OSError, subprocess.SubprocessError, _Disconnected) as exc:
                 self._stop()
                 if attempt:
-                    details = b"".join(self._errors)[-2000:].decode("utf-8", errors="replace").strip()
+                    details = b"".join(self._errors)[-2000:].decode("utf-8", errors="replace").strip() or str(exc)
                     raise TurboError(f"TeXpresso did not complete the preview. {details}".rstrip()) from exc
 
     def _source(self, rel_path):
@@ -497,6 +504,15 @@ class TurboSession:
                 raise TurboError("Turbo session is closed")
             _, name = self._source(rel_path)
             self._sync_full(name, content.encode("utf-8") if isinstance(content, str) else content)
+
+    def stage_asset(self, path):
+        path = Path(path).resolve()
+        if not path.is_relative_to(self.project_dir) or not path.is_file():
+            raise ValueError("Turbo needs an existing asset inside the project")
+        with self._lock:
+            rel = path.relative_to(self.project_dir).as_posix()
+            data = base64.b64encode(path.read_bytes()).decode("ascii")
+            self._pending.append(b"ALS-ASSET " + json.dumps([rel, data]).encode("ascii") + b"\n")
 
     def sync_project_tex(self, pending, *, discover=False):
         """Keep the VFS current without replacing unsaved live edits."""
