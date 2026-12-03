@@ -26,7 +26,7 @@ from server.checkpoints import Checkpoints
 from server.compiler import Compiler, file_stamp, read
 from server.differ import read_revision, write_diff
 from server.exporter import (
-    default_export_path, export_arxiv_zip, export_diff_pdf, export_pdf,
+    collect_pdf_remarks, default_export_path, export_arxiv_zip, export_diff_pdf, export_pdf,
     export_source_zip, normal_build_dir_for, pick_save_path, reveal_in_explorer,
 )
 from server.figures import edit_figure_bytes, locate_rendered_figures, scan_includegraphics
@@ -40,7 +40,7 @@ from server.remarks import (
     edit_remark_bytes, extract_human_remarks, import_figure_dialog,
     insert_at_anchor_in_tex, instrument_tex_with_remarks, list_project_figures,
     locate_rendered_remarks, locate_turbo_remarks, plan_insert_at_anchor, resolve_insert_anchor_info,
-    update_remark_in_tex,
+    pick_open_file, update_remark_in_tex,
 )
 from server.renderer import Renderer
 from server.superpowers import TITLES, SuperpowerEngine, manuscript_sources
@@ -2050,9 +2050,10 @@ class Studio:
         "edit_span": prop("array", minItems=2, maxItems=2, items=prop("integer", minimum=0)),
         "original_snippet": STRING, "replacement": STRING,
         "show_remarks": prop("boolean"), "page": INDEX, "doc_mode": choice("normal", "diff"),
+        "force_pdflatex": prop("boolean", default=False),
     }, ("tex_path", "target_file", "source_sha256", "edit_span", "original_snippet", "replacement"), app=True)
     def direct_edit(self, tex_path, target_file, source_sha256, edit_span, original_snippet, replacement,
-                    show_remarks=None, page=None, doc_mode=None):
+                    show_remarks=None, page=None, doc_mode=None, force_pdflatex=False):
         started = time.perf_counter()
         main_path = self.current_path(tex_path)
         root = (find_project_root(main_path) or main_path.parent).resolve()
@@ -2109,7 +2110,7 @@ class Studio:
             new_start = start + preamble_delta
             metadata = {"source_sha256": hashlib.sha256(updated).hexdigest(),
                         "edit_span": [new_start, new_start + len(normalized)]}
-            if self._can_turbo_action(record, mode, (file_path, main_path)):
+            if not force_pdflatex and self._can_turbo_action(record, mode, (file_path, main_path)):
                 disk_sources, live, changes = {file_path: disk}, {file_path: raw}, {file_path: updated}
                 if main_preamble_update:
                     disk_sources[main_path] = main_disk
@@ -2429,6 +2430,8 @@ class Studio:
         "strip_lineno": prop("boolean", default=False),
         "strip_comments": prop("boolean", default=True),
         "flatten_inputs": prop("boolean", default=False),
+        "include_annotations": prop("boolean", default=False),
+        "include_remarks": prop("boolean", default=True),
         "target_path": STRING,
     }, app=True)
     def app_export(
@@ -2442,6 +2445,8 @@ class Studio:
         strip_comments=True,
         flatten_inputs=False,
         target_path=None,
+        include_annotations=False,
+        include_remarks=True,
     ):
         if action == "reveal":
             return "已定位导出文件", reveal_in_explorer(target_path or output_path or "")
@@ -2457,8 +2462,16 @@ class Studio:
             return "选择导出位置", pick_save_path(init_dir, default_p.name, default_p.suffix)
 
         self._flush_turbo_writes(path)
+        annotation_options = {}
+        if include_annotations and mode in ("pdf", "diff_pdf"):
+            annotation_options = {
+                "include_annotations": True,
+                "annotations": self.annotations.apply("list", path),
+                "remarks": collect_pdf_remarks(path, project_root) if include_remarks else (),
+            }
         if mode == "pdf":
             normal_bytes = None
+            snapshot = None
             if not strip_notes and not strip_lineno:
                 snapshot = self.snapshot_for(path, "normal")
                 record = self.documents.get(path)
@@ -2473,6 +2486,8 @@ class Studio:
                 strip_notes=strip_notes,
                 strip_lineno=strip_lineno,
                 normal_pdf_bytes=normal_bytes,
+                snapshot=snapshot,
+                **annotation_options,
             )
             return "PDF 导出完成", result
 
@@ -2486,6 +2501,8 @@ class Studio:
                 project_root, project_name,
                 output_path=output_path,
                 diff_pdf_bytes=snapshot.pdf if snapshot else None,
+                snapshot=snapshot,
+                **annotation_options,
             )
             return "Diff PDF 导出完成", result
 
@@ -2518,7 +2535,7 @@ class Studio:
         "action": choice(
             "toggle_remarks", "update_remark", "delete_remark", "turbo_remarks_page",
             "resolve_insert_anchor", "resolve_paragraph_edit",
-            "import_figure", "insert_at_anchor",
+            "import_figure", "import_pdf_annotations", "insert_at_anchor",
             "update_figure", "list_figures",
             "turbo_status", "turbo_prepare", "turbo_edit_frame",
             "undo", "redo",
@@ -2530,6 +2547,7 @@ class Studio:
         "new_text": STRING,
         "new_width_ratio": NUMBER,
         "new_path": STRING,
+        "pdf_path": STRING,
         "build_id": STRING,
         "page": INDEX,
         "x_bp": NUMBER,
@@ -2587,6 +2605,7 @@ class Studio:
         typing=False,
         flush_source=False,
         doc_mode=None,
+        pdf_path=None,
     ):
         if action == "turbo_status":
             path = self.current_path(tex_path) if tex_path else self.active
@@ -2729,6 +2748,31 @@ class Studio:
 
         if action == "import_figure":
             return "导入图像", import_figure_dialog(project_root, path)
+
+        if action == "import_pdf_annotations":
+            picked = pdf_path if pdf_path is not None else pick_open_file(
+                project_root, "导入 PDF 批注", [("PDF 文件", "*.pdf")],
+            )
+            if picked and not (review_pdf := Path(picked).expanduser().resolve()).is_file():
+                raise ValueError("所选 PDF 文件不存在")
+            with self.build_submission, self._turbo_lock:
+                with self.lock:
+                    record = self.documents.get(path)
+                    use_notes = mode == "normal" and record and record.show_remarks and not record.turbo_remarks
+                    snapshot = self.snapshot_for(path, "notes" if use_notes else mode) or self.snapshot_for(path, "normal")
+                    if not picked:
+                        entries = self.annotations.apply("list", path)
+                        return "已取消", {"cancelled": True, "imported_count": 0, "skipped_count": 0,
+                                          "annotations": self.annotations.project(entries, snapshot)}
+                if snapshot is None:
+                    raise ValueError("请先编译文档以生成 SyncTeX 定位信息")
+                    pending = {file: write.content for file, write in self._turbo_writes.items()
+                               if write.main == path and read(file) == write.expected}
+                result = self.annotations.import_pdf(path, review_pdf, snapshot, source_overrides=pending)
+                if result["imported_count"]:
+                    with self.lock:
+                        self.seq += 1
+            return "已导入 PDF 批注", result
 
         if action == "list_figures":
             return "项目图像列表", {"available_figures": list_project_figures(project_root, path)}

@@ -50,9 +50,9 @@ after(async () => {
   }
 });
 
-// `turbo` serves Turbo frames that the test releases one at a time; `paragraph` makes a click open Stage A.
+// `turbo` serves frames that the test releases one at a time. `paragraph` resolves direct-edit clicks.
 function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45, 88, 58], paragraph, words, field,
-                   actionFrames = false, existingAnnotations = [], insertAnchor, heading, figures, documentClass, message = false }) {
+                   actionFrames = false, existingAnnotations = [], reviewAnnotations, insertAnchor, heading, figures, documentClass, message = false }) {
   let seq = 1;
   let mode = "normal";
   let word = "Sample";
@@ -66,6 +66,8 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
   const remarkActions = [];
   const messages = [];
   const figureEdits = [];
+  const pdfImports = [];
+  const exports = [];
   let showRemarks = false;
   let remark = "Check this derivation";
   const buildId = () => `build-${seq}`;
@@ -118,8 +120,22 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
         case "latex_studio_app_project": return ok({ projects: [] });
         case "latex_studio_app_checkpoints": return ok({ entries: [] });
         case "latex_studio_app_proofread": return ok({ status: "idle" });
+        case "latex_studio_app_export":
+          exports.push(args);
+          return ok({ status: "ok", mode: args.mode, output_path: "C:/ui-regression/export.pdf",
+            size_bytes: 100, file_count: 1, figure_count: 0, included_files: [], has_bbl: false, warnings: [] });
         case "latex_studio_app_action":
           if (args.action === "resolve_paragraph_edit") return ok(paragraph ?? { direct_editable: false });
+          if (args.action === "import_pdf_annotations" && reviewAnnotations) {
+            pdfImports.push(args);
+            const imported = pdfImports.length === 1;
+            if (imported) {
+              existingAnnotations = [...existingAnnotations, ...reviewAnnotations];
+              seq++;
+            }
+            return ok({ annotations: existingAnnotations, imported_count: imported ? reviewAnnotations.length : 0,
+              skipped_count: imported ? 0 : reviewAnnotations.length });
+          }
           if (args.action === "turbo_prepare" && turbo) return ok({ turbo_available: true, turbo_active: true });
           if (args.action === "turbo_edit_frame" && turbo) {
             return new Promise(resolve => turboRequests.push({ args, release: frame => resolve(ok({
@@ -181,7 +197,8 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
     return error(`Unexpected mock request: ${label}`);
   }
 
-  return { reply, directEdits, insertLookups, insertions, turboRequests, unexpected, lookups, annotations, remarkActions, messages, figureEdits };
+  return { reply, directEdits, insertLookups, insertions, turboRequests, unexpected, lookups, annotations,
+    remarkActions, messages, figureEdits, pdfImports, exports };
 }
 
 async function withStudio(options, run) {
@@ -681,22 +698,33 @@ test("a single direct-edit click opens the display formula editor", async () => 
   });
 });
 
-test("author macros stay protected and colored prose keeps its wrapper during direct edits", async () => {
+test("plain-text fallback preserves LaTeX and edits only on confirmation", async () => {
   const box = [40, 45, 136, 58];
-  for (const [tex, rendered, fragment, wrapper] of [
-    ["Test Author\\aff{1}", "Test Author1", '[data-atom-kind="raw"]', "\\aff{1}"],
-    ["\\textcolor{red}{laminar flow}", "laminar flow", '[data-tex-color="red"]', "\\textcolor{red}{"],
+  for (const [tex, rendered, replacement] of [
+    ["Test Author\\aff{1}", "Test Author1", "Test Editor\\aff{1}"],
+    ["\\textcolor{red}{laminar flow}", "laminar flow", "\\textcolor{red}{turbulent flow}"],
   ]) {
     const paragraph = stageAParagraph({ tex, box, chars: Array.from(rendered) });
     await withStudio({ apiVersion: 4, words: [[...box, rendered]], paragraph }, async ({ page, app, mock }) => {
-      await page.mouse.click(...(await pagePoint(app))(60, 51));
-      await app.getByRole("textbox", { name: "原位光标输入" }).press("z");
-      const node = app.locator(`[data-stage-b-prose] ${fragment}`);
-      await node.waitFor();
-      if (wrapper === "\\aff{1}") assert.equal(await node.getAttribute("contenteditable"), "false");
-      await page.keyboard.press("Control+Enter");
-      await waitUntil(() => mock.directEdits.length > 0, "paragraph persisted");
-      assert.ok(mock.directEdits[0].replacement.includes(wrapper));
+      const point = (await pagePoint(app))(60, 51);
+      const popup = app.getByRole("dialog", { name: "编辑段落" });
+      const input = popup.getByRole("textbox", { name: "段落 LaTeX 源文" });
+      await page.mouse.click(...point);
+      assert.equal(await input.inputValue(), tex);
+      await input.fill("discarded");
+      await popup.getByRole("button", { name: "取消" }).click();
+      await popup.waitFor({ state: "hidden" });
+      await page.mouse.click(...point);
+      assert.equal(await input.inputValue(), tex);
+      await input.fill(replacement);
+      assert.equal(mock.directEdits.length, 0);
+      assert.equal(await app.locator("[contenteditable=true]").count(), 0);
+      await popup.getByRole("button", { name: "确认" }).click();
+      await popup.waitFor({ state: "hidden" });
+      assert.equal(mock.directEdits.length, 1);
+      assert.deepEqual(mock.directEdits[0], { page: 1, tex_path: texPath, target_file: texPath,
+        source_sha256: "sha-0", edit_span: paragraph.edit_span, original_snippet: tex,
+        replacement, show_remarks: false, force_pdflatex: true });
     });
   }
 });
@@ -715,15 +743,15 @@ test("popovers, bars, and dialogs keep 24 px from every viewport edge", async ()
     await page.keyboard.press("Escape");
     await insert.waitFor({ state: "hidden" });
 
-    // The Stage B chip editor is positioned by hand from the paragraph's left edge.
+    // The plain-text editor stays within the safe viewport even at the edge of the page.
     const point = await pagePoint(app);
     await page.mouse.click(...point(260, 51));
-    const stageA = app.getByRole("textbox", { name: "原位光标输入" });
-    await stageA.waitFor({ state: "attached" });
-    await stageA.press("z");
-    await app.locator('[data-stage-b-prose] [data-atom-kind="math"]').click();
-    await assertInsideViewport(page, app.locator("[data-chip-editor]"), "inline formula chip editor");
+    const plain = app.getByRole("dialog", { name: "编辑段落" });
+    const plainBox = await assertInsideViewport(page, plain, "plain-text paragraph editor");
+    assert.ok(760 - plainBox.x - plainBox.width >= 23.5);
+    assert.ok(plainBox.x >= 23.5 && plainBox.y >= 23.5 && 620 - plainBox.y - plainBox.height >= 23.5);
     await page.keyboard.press("Escape");
+    await plain.waitFor({ state: "hidden" });
 
     // Client points on the visible page: the middle, then just inside the bottom-right corner.
     for (const [x, y, label] of [[150, 300, "insert toolbar"], [730, 540, "insert toolbar at the viewport corner"]]) {
@@ -883,7 +911,7 @@ test("Turbo queues a burst-time click, arrow and edit without falling back", asy
     mock.turboRequests[2].release({ text_lines: [metric("Samplea")] });
     await waitUntil(() => mock.turboRequests.length === 4, "queued edit in Turbo");
     assert.deepEqual([mock.turboRequests[3].args.byte_offset, mock.turboRequests[3].args.insert_text], [101, "z"]);
-    assert.equal(await app.locator("[data-stage-b-prose]").count(), 0);
+    assert.equal(await app.getByRole("dialog", { name: "编辑段落" }).count(), 0);
     assert.equal(mock.directEdits.length, 0);
     mock.turboRequests[3].release({});
     await waitUntil(() => mock.turboRequests.length === 5, "settle queued edit");
@@ -903,7 +931,57 @@ test("a genuine Turbo failure logs its reason and persists accepted typing throu
     mock.turboRequests[0].release({ ok: false, error: "XeTeX engine unavailable" });
     await waitUntil(() => mock.directEdits.length === 1, "fallback edit persisted");
     assert.equal(mock.directEdits[0].replacement, "Sampled");
+    assert.equal(mock.directEdits[0].force_pdflatex, true);
     assert.ok(traces.some(trace => trace.includes("XeTeX engine unavailable")));
+    await app.locator(stageA).waitFor({ state: "detached" });
+    await page.mouse.click(...(await pagePoint(app))(55, 51));
+    await app.getByRole("textbox", { name: "段落 LaTeX 源文" }).waitFor();
+    assert.equal(mock.turboRequests.length, 1);
+  });
+});
+
+test("standard annotations are an opt-in for Clean and Diff PDF exports", async () => {
+  await withStudio({ apiVersion: 4 }, async ({ app, mock }) => {
+    await app.getByRole("button", { name: "导出论文" }).click();
+    const dialog = app.getByRole("dialog", { name: "导出论文" });
+    const toggle = dialog.getByRole("switch", { name: "附带标准 PDF 批注" });
+    const submit = dialog.locator('button[type="submit"]');
+    assert.equal(await toggle.getAttribute("aria-checked"), "false");
+    await submit.click();
+    await waitUntil(() => mock.exports.length === 1, "clean export");
+    assert.deepEqual([mock.exports[0].mode, mock.exports[0].include_annotations], ["pdf", false]);
+    await toggle.click();
+    await submit.click();
+    await waitUntil(() => mock.exports.length === 2, "annotated PDF export");
+    assert.deepEqual([mock.exports[1].mode, mock.exports[1].include_annotations], ["pdf", true]);
+    await dialog.getByRole("radio", { name: /Diff 对比 PDF/ }).click();
+    await submit.click();
+    await waitUntil(() => mock.exports.length === 3, "annotated Diff export");
+    assert.deepEqual([mock.exports[2].mode, mock.exports[2].include_annotations], ["diff_pdf", true]);
+    await dialog.getByRole("radio", { name: /arXiv/ }).click();
+    await toggle.waitFor({ state: "hidden" });
+  });
+});
+
+test("the annotations drawer imports reviewed PDFs and dispatches author-tagged comments", async () => {
+  const imported = { id: "pdf-note", page: 1, file: texPath, line_start: 3, line_end: 3, selected_text: "Sample",
+    tex_snippet: "Sample", rects_bp: [[40, 45, 48, 13]], author: "Advisor", comment: "Check the model.", status: "open" };
+  await withStudio({ apiVersion: 4, message: true, reviewAnnotations: [imported] }, async ({ app, mock }) => {
+    await app.getByRole("button", { name: /文档面板/ }).click();
+    await app.getByRole("button", { name: "批注", exact: true }).click();
+    const drawer = app.getByRole("complementary", { name: "文档详情" });
+    const button = drawer.getByRole("button", { name: "导入 PDF" });
+    await button.hover();
+    await app.getByRole("tooltip", { name: "导入 PDF 批注" }).waitFor();
+    await button.click();
+    await app.getByText("已导入 1 条外部 PDF 批注", { exact: true }).waitFor();
+    assert.deepEqual(mock.pdfImports, [{ action: "import_pdf_annotations", tex_path: texPath, doc_mode: "normal" }]);
+    await drawer.getByRole("button", { name: "[PDF · Advisor] Check the model." }).waitFor();
+    await drawer.getByRole("button", { name: "汇总全部待办批注发给 Agent" }).click();
+    await waitUntil(() => mock.messages.length === 1, "imported comment sent to the agent");
+    assert.match(mock.messages[0], /\[PDF · Advisor\] Check the model\./);
+    await button.click();
+    await app.getByText("已导入 0 条外部 PDF 批注 · 已跳过 1 条", { exact: true }).waitFor();
   });
 });
 

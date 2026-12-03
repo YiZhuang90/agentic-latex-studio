@@ -551,10 +551,9 @@ def list_project_figures(project_root: Path, main_tex_path: Path | None = None) 
     return found
 
 
-def import_figure_dialog(project_root: Path, main_tex_path: Path | None = None) -> dict:
-    """Open OS file picker for image/PDF and copy chosen file into <project_root>/figures/."""
-    root = Path(project_root).resolve()
-    script = """import ctypes, sys
+def pick_open_file(initial_dir: Path, title: str, filetypes: list[tuple[str, str]]) -> str:
+    """Open the native file picker in a DPI-aware subprocess."""
+    script = """import ctypes, json, sys
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
 except Exception:
@@ -575,26 +574,30 @@ try:
 except Exception:
     pass
 chosen = filedialog.askopenfilename(
-    title="导入图像文件",
-    filetypes=[
-        ("图像与 PDF 文件", "*.pdf *.png *.jpg *.jpeg *.eps *.svg"),
-        ("所有文件", "*.*"),
-    ],
+    initialdir=sys.argv[1], title=sys.argv[2], filetypes=json.loads(sys.argv[3]),
 )
 sys.stdout.buffer.write((chosen or "").encode("utf-8"))
 """
     try:
         result = subprocess.run(
-            [sys.executable, "-c", script],
+            [sys.executable, "-c", script, str(initial_dir), title, json.dumps(filetypes)],
             stdin=subprocess.DEVNULL, capture_output=True, timeout=120, check=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        chosen = result.stdout.decode("utf-8").strip()
     except subprocess.CalledProcessError as exc:
-        stderr_text = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
-        return {"imported_path": "", "error": stderr_text or str(exc),
-                "available_figures": list_project_figures(root, main_tex_path)}
-    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        raise ValueError((exc.stderr or b"").decode("utf-8", errors="replace").strip() or str(exc)) from exc
+    return result.stdout.decode("utf-8").strip()
+
+
+def import_figure_dialog(project_root: Path, main_tex_path: Path | None = None) -> dict:
+    """Open OS file picker for image/PDF and copy chosen file into <project_root>/figures/."""
+    root = Path(project_root).resolve()
+    try:
+        chosen = pick_open_file(
+            root, "导入图像文件",
+            [("图像与 PDF 文件", "*.pdf *.png *.jpg *.jpeg *.eps *.svg"), ("所有文件", "*.*")],
+        )
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return {"imported_path": "", "error": str(exc) or type(exc).__name__,
                 "available_figures": list_project_figures(root, main_tex_path)}
 

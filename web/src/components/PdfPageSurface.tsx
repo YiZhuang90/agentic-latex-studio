@@ -49,7 +49,7 @@ interface Props {
   pendingResize?: { id: string; origBox: BBox; origRatio: number; targetRatio: number; replacing?: boolean };
   pulse?: { rects: Rect[]; key: number };
   onSelect: (page: number, selection: Selection) => void;
-  onClickProse?: (info: { page: number; x_bp: number; y_bp: number; clicked_word: string }) => void;
+  onClickProse?: (info: { page: number; x_bp: number; y_bp: number; clicked_word: string; clientX: number; clientY: number }) => void;
   onPaperClick: (x: number, y: number) => void;
   onRemarkClick?: (remark: RenderedRemark) => void;
   onSelectFigure?: (figure: RenderedFigure | undefined) => void;
@@ -766,11 +766,11 @@ export function PdfPageSurface({
           const hitWord = hitTestPageLines(lines, point[0], point[1], 10);
           if (hitWord) {
             const clickedWord = lines[hitWord.lineIdx]?.words[hitWord.wordIdx]?.text ?? "";
-            onClickProse({ page, x_bp: point[0], y_bp: point[1], clicked_word: clickedWord });
+            onClickProse({ page, x_bp: point[0], y_bp: point[1], clicked_word: clickedWord, clientX: event.clientX, clientY: event.clientY });
             return;
           }
           if (lines.length === 0) {
-            onClickProse({ page, x_bp: point[0], y_bp: point[1], clicked_word: "" });
+            onClickProse({ page, x_bp: point[0], y_bp: point[1], clicked_word: "", clientX: event.clientX, clientY: event.clientY });
             return;
           }
         }

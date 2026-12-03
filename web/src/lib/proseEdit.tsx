@@ -13,11 +13,9 @@ import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../components/ui/tooltip";
-import type { Anchor, CiteOption, LabelCategory, LabelOption, ParagraphEditAnchor, PdfLineMetric, RefItem, Size } from "./contracts";
+import type { Anchor, LabelCategory, LabelOption, ParagraphEditAnchor, PdfLineMetric, RefItem, Size } from "./contracts";
 import type { Lang } from "./i18n";
 import { headingLevels, type HeadingLevel } from "./shortcuts";
-import { CitationEditor, renderMathPreviewHtml, VisualMathEditor } from "./mathEdit";
-import { useViewportSafe } from "./safeViewport";
 import { cn } from "./utils";
 
 export interface DirectEditSavePayload {
@@ -38,24 +36,6 @@ const TEXT_COLORS = [
   { name: "orange", label: "橙色", labelEn: "Orange", hex: "#f97316" },
   { name: "purple", label: "紫色", labelEn: "Purple", hex: "#a855f7" },
 ] as const;
-
-const COLOR_HEX_MAP: Record<string, string> = {
-  red: "#ef4444",
-  blue: "#3b82f6",
-  teal: "#10b981",
-  orange: "#f97316",
-  purple: "#a855f7",
-  green: "#16a34a",
-  gray: "#71717a",
-  magenta: "#d946ef",
-  cyan: "#06b6d4",
-};
-
-function colorCss(name: string): string | undefined {
-  const key = name.trim().toLowerCase();
-  if (!key) return undefined;
-  return COLOR_HEX_MAP[key] ?? (/^[a-z]+$|^#[0-9a-f]{3,6}$/i.test(key) ? key : undefined);
-}
 
 const CATEGORY_LABELS: Record<LabelCategory, string> = {
   fig: "图",
@@ -120,54 +100,10 @@ function applyPhraseStyles(
   return out;
 }
 
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
-function formatCiteChipLabel(keys: string[], cmd: string, citeMap: Map<string, CiteOption>): string {
-  const isTextual = cmd === "citet" || cmd === "textcite";
-  const names = keys.map(k => {
-    const raw = (citeMap.get(k)?.label ?? k).trim();
-    if (isTextual) return raw;
-    return raw.replace(/^\((.*)\)$/, "$1").replace(/\s*\((\d{4}[a-z]?)\)/g, " $1").trim();
-  });
-  const joined = names.join("; ");
-  if (isTextual) return joined;
-  return `(${joined})`;
-}
-
-function formatCiteChipHtml(keys: string[], cmd: string, citeMap: Map<string, CiteOption>): string {
-  return escapeHtml(formatCiteChipLabel(keys, cmd, citeMap)).replace(/\bet al\./g, "<em>et al.</em>");
-}
-
-function formatRefChipLabel(cmd: string, key: string, labelMap: Map<string, LabelOption>, bareNumber = false): string {
-  const info = labelMap.get(key);
-  if (info?.number) {
-    if (cmd === "eqref") return `(${info.number})`;
-    if (bareNumber && cmd !== "autoref" && cmd !== "cref" && cmd !== "Cref") return info.number;
-    const cat = CATEGORY_LABELS[info.category];
-    return cat !== "标" ? `${cat} ${info.number}` : info.number;
-  }
-  return key;
-}
-
-/* -------------------------------------------------------------------------- */
-/*  LaTeX Mixed-Prose Parser -> Rich DOM + DOM -> LaTeX Serializer            */
-/* -------------------------------------------------------------------------- */
-
 type ProseNode =
-  | { kind: "text"; text: string; start: number; end: number }
-  | { kind: "math"; raw: string; open: string; close: string; inner: string }
-  | { kind: "cite"; raw: string; cmd: string; opts: string; keys: string[] }
-  | { kind: "ref"; raw: string; cmd: string; key: string }
-  | { kind: "raw"; raw: string; text: string }
-  | { kind: "style"; style: StyleFrame["style"]; cmd: string; color?: string; contentStart: number; children: ProseNode[] };
-
-type ChipNode = Extract<ProseNode, { kind: "math" | "cite" | "ref" | "raw" }>;
+  | { kind: "text"; start: number; end: number }
+  | { kind: "opaque" }
+  | { kind: "style"; contentStart: number; children: ProseNode[] };
 
 function readBalancedBraces(src: string, start: number): { content: string; end: number } | null {
   if (src[start] !== "{") return null;
@@ -187,17 +123,16 @@ function readBalancedBraces(src: string, start: number): { content: string; end:
   return { content: src.slice(start + 1, i - 1), end: i };
 }
 
-function parseProseNodes(src: string, turbo = false): { nodes: ProseNode[]; supported: boolean; hasChips: boolean } {
+function parseProseNodes(src: string): { nodes: ProseNode[]; supported: boolean } {
   const nodes: ProseNode[] = [];
   let supported = true;
-  let hasChips = false;
   let buf = "";
   let bufferStart = 0;
   let i = 0;
 
   const flush = () => {
     if (buf) {
-      nodes.push({ kind: "text", text: buf, start: bufferStart, end: i });
+      nodes.push({ kind: "text", start: bufferStart, end: i });
       buf = "";
     }
   };
@@ -205,7 +140,7 @@ function parseProseNodes(src: string, turbo = false): { nodes: ProseNode[]; supp
   while (i < src.length) {
     const ch = src[i];
     if (!buf) bufferStart = i;
-    if (turbo && ch === "\\") {
+    if (ch === "\\") {
       const literal = src.slice(i).match(TURBO_LITERAL);
       if (literal) {
         buf += literal[0];
@@ -232,9 +167,7 @@ function parseProseNodes(src: string, turbo = false): { nodes: ProseNode[]; supp
       }
       if (found > i + 1) {
         flush();
-        const inner = src.slice(i + 1, found);
-        nodes.push({ kind: "math", raw: src.slice(i, found + 1), open: "$", close: "$", inner });
-        hasChips = true;
+        nodes.push({ kind: "opaque" });
         i = found + 1;
         continue;
       }
@@ -253,10 +186,9 @@ function parseProseNodes(src: string, turbo = false): { nodes: ProseNode[]; supp
           flush();
           const innerStart = m[0].length;
           const innerContent = src.slice(i + innerStart, balanced.end - 1);
-          const sub = parseProseNodes(innerContent, turbo);
+          const sub = parseProseNodes(innerContent);
           if (!sub.supported) supported = false;
-          if (sub.hasChips) hasChips = true;
-          nodes.push({ kind: "style", style: "color", cmd: "color", color: m[1].trim(), contentStart: i + innerStart, children: sub.nodes });
+          nodes.push({ kind: "style", contentStart: i + innerStart, children: sub.nodes });
           i = balanced.end;
           continue;
         }
@@ -272,7 +204,7 @@ function parseProseNodes(src: string, turbo = false): { nodes: ProseNode[]; supp
       if (src[i + 1] === "\\") {
         flush();
         const raw = src.slice(i).match(/^\\\\\*?(?:\[[^\]]*\])?/)![0];
-        nodes.push({ kind: "raw", raw, text: "" });
+        nodes.push({ kind: "opaque" });
         i += raw.length;
         continue;
       }
@@ -287,9 +219,7 @@ function parseProseNodes(src: string, turbo = false): { nodes: ProseNode[]; supp
         const endIdx = src.indexOf("\\)", i + 2);
         if (endIdx > i + 2) {
           flush();
-          const inner = src.slice(i + 2, endIdx);
-          nodes.push({ kind: "math", raw: src.slice(i, endIdx + 2), open: "\\(", close: "\\)", inner });
-          hasChips = true;
+          nodes.push({ kind: "opaque" });
           i = endIdx + 2;
           continue;
         }
@@ -317,9 +247,7 @@ function parseProseNodes(src: string, turbo = false): { nodes: ProseNode[]; supp
         const citeMatch = src.slice(i).match(/^\\([A-Za-z*]+)((?:\[[^\]]*\])*)\{([^{}]+)\}/);
         if (citeMatch) {
           flush();
-          const keys = citeMatch[3].split(",").map(s => s.trim()).filter(Boolean);
-          nodes.push({ kind: "cite", raw: citeMatch[0], cmd: citeMatch[1], opts: citeMatch[2] ?? "", keys });
-          hasChips = true;
+          nodes.push({ kind: "opaque" });
           i += citeMatch[0].length;
           continue;
         }
@@ -330,8 +258,7 @@ function parseProseNodes(src: string, turbo = false): { nodes: ProseNode[]; supp
         const refMatch = src.slice(i).match(/^\\((?:eq|page|auto|c|C)?ref)\{([^{}]+)\}/);
         if (refMatch) {
           flush();
-          nodes.push({ kind: "ref", raw: refMatch[0], cmd: refMatch[1], key: refMatch[2].trim() });
-          hasChips = true;
+          nodes.push({ kind: "opaque" });
           i += refMatch[0].length;
           continue;
         }
@@ -342,16 +269,9 @@ function parseProseNodes(src: string, turbo = false): { nodes: ProseNode[]; supp
         const arg = readBalancedBraces(src, afterCmd);
         if (arg) {
           flush();
-          const sub = parseProseNodes(arg.content, turbo);
+          const sub = parseProseNodes(arg.content);
           if (!sub.supported) supported = false;
-          if (sub.hasChips) hasChips = true;
-          const style = cmdName === "textbf" ? "bold"
-            : cmdName === "underline" ? "underline"
-            : cmdName === "sout" ? "strike"
-            : cmdName === "hl" ? "highlight"
-            : cmdName === "note" ? "note"
-            : "italic";
-          nodes.push({ kind: "style", style, cmd: cmdName, contentStart: afterCmd + 1, children: sub.nodes });
+          nodes.push({ kind: "style", contentStart: afterCmd + 1, children: sub.nodes });
           i = arg.end;
           continue;
         }
@@ -363,11 +283,9 @@ function parseProseNodes(src: string, turbo = false): { nodes: ProseNode[]; supp
           ? { content: src.slice(colorArg.end), end: src.length } : readBalancedBraces(src, colorArg.end));
         if (colorArg && bodyArg) {
           flush();
-          const sub = parseProseNodes(bodyArg.content, turbo);
+          const sub = parseProseNodes(bodyArg.content);
           if (!sub.supported) supported = false;
-          if (sub.hasChips) hasChips = true;
-          nodes.push({ kind: "style", style: "color", cmd: cmdName === "color" ? "color-declaration" : cmdName,
-            color: colorArg.content.trim(), contentStart: colorArg.end + Number(cmdName === "textcolor"), children: sub.nodes });
+          nodes.push({ kind: "style", contentStart: colorArg.end + Number(cmdName === "textcolor"), children: sub.nodes });
           i = bodyArg.end;
           continue;
         }
@@ -377,12 +295,12 @@ function parseProseNodes(src: string, turbo = false): { nodes: ProseNode[]; supp
         flush();
         const arg = readBalancedBraces(src, afterCmd);
         const end = arg?.end ?? afterCmd;
-        nodes.push({ kind: "raw", raw: src.slice(i, end), text: arg?.content.replace(/\\[A-Za-z]+|[{}]/g, "") ?? "" });
+        nodes.push({ kind: "opaque" });
         i = end;
         continue;
       }
 
-      // Unknown LaTeX command -> mark unsupported for visual mode
+      // Unknown LaTeX command -> mark unsupported for source caret mapping
       supported = false;
       buf += cmdMatch[0];
       i = afterCmd;
@@ -401,7 +319,7 @@ function parseProseNodes(src: string, turbo = false): { nodes: ProseNode[]; supp
   }
 
   flush();
-  return { nodes, supported, hasChips };
+  return { nodes, supported };
 }
 
 const TURBO_ESCAPES: Record<string, string> = {
@@ -424,7 +342,7 @@ function texGlyphs(text: string) {
 }
 
 function plainTurboRuns(tex: string, includeStyles = false) {
-  const parsed = parseProseNodes(tex, true);
+  const parsed = parseProseNodes(tex);
   const collect = (nodes: ProseNode[], base: number): { start: number; end: number; glyphs: ReturnType<typeof texGlyphs> }[] =>
     nodes.flatMap(node => {
       if (node.kind === "style" && includeStyles) return collect(node.children, base + node.contentStart);
@@ -536,196 +454,7 @@ export function matchTurboProse(tex: string, lines: PdfLineMetric[], prefix = ""
   return [];
 }
 
-const EMPTY_MACROS: Record<string, string> = Object.freeze({});
-const EMPTY_CITES: CiteOption[] = [];
-const EMPTY_LABELS: LabelOption[] = [];
 let chipIdSeq = 0;
-
-function createChipElement(
-  doc: Document,
-  node: ChipNode,
-  macros: Record<string, string>,
-  citeMap: Map<string, CiteOption>,
-  labelMap: Map<string, LabelOption>,
-  inlinePaper = false
-): HTMLSpanElement {
-  const span = doc.createElement("span");
-  span.contentEditable = "false";
-  span.dataset.chipId = `chip_${++chipIdSeq}`;
-  span.dataset.atomKind = node.kind;
-  span.dataset.tex = node.raw;
-
-  const paperChipCls = "inline cursor-pointer rounded-[1px] bg-brand/[0.04] px-0 py-0 underline decoration-brand/35 decoration-1 underline-offset-2 transition-colors hover:bg-brand/14 hover:decoration-brand/75";
-
-  if (node.kind === "raw") {
-    span.textContent = node.text;
-  } else if (node.kind === "math") {
-    span.dataset.delimOpen = node.open;
-    span.dataset.delimClose = node.close;
-    span.dataset.mathInner = node.inner;
-    span.title = `${node.raw}（点击可视化编辑公式）`;
-    span.className = inlinePaper
-      ? paperChipCls
-      : "mx-0.5 inline-flex cursor-pointer items-baseline rounded border border-brand/35 bg-brand-soft px-1.5 py-0.5 align-baseline font-serif text-[13.5px] leading-none text-brand transition-colors hover:border-brand/60 hover:bg-brand/20";
-    span.innerHTML = renderMathPreviewHtml(node.inner, macros, inlinePaper);
-  } else if (node.kind === "cite") {
-    span.dataset.citeCmd = node.cmd;
-    span.dataset.citeKeys = node.keys.join(",");
-    span.title = `${node.raw}（点击编辑文献引用）`;
-    span.className = inlinePaper
-      ? paperChipCls
-      : "mx-0.5 inline-flex cursor-pointer items-baseline rounded border border-brand/35 bg-brand-soft px-1.5 py-0.5 align-baseline font-sans text-[11px] leading-tight font-medium text-brand transition-colors hover:border-brand/60 hover:bg-brand/20";
-    span.innerHTML = formatCiteChipHtml(node.keys, node.cmd, citeMap);
-  } else {
-    span.dataset.refCmd = node.cmd;
-    span.dataset.refKey = node.key;
-    const info = labelMap.get(node.key);
-    span.title = `${node.raw}${info?.title ? ` — ${info.title}` : ""}（点击切换或跳转目标）`;
-    span.className = inlinePaper
-      ? paperChipCls
-      : "mx-0.5 inline-flex cursor-pointer items-baseline rounded border border-brand/35 bg-brand-soft px-1.5 py-0.5 align-baseline font-sans text-[11px] leading-tight font-medium text-brand transition-colors hover:border-brand/60 hover:bg-brand/20";
-    span.textContent = formatRefChipLabel(node.cmd, node.key, labelMap, inlinePaper);
-  }
-  return span;
-}
-
-function appendProseNodesToDom(
-  container: HTMLElement,
-  nodes: ProseNode[],
-  macros: Record<string, string>,
-  citeMap: Map<string, CiteOption>,
-  labelMap: Map<string, LabelOption>,
-  inlinePaper = false
-) {
-  const doc = container.ownerDocument;
-  for (const node of nodes) {
-    if (node.kind === "text") {
-      if (inlinePaper) {
-        const flowed = node.text.replace(/\r?\n/g, " ").replace(/ {2,}/g, " ");
-        if (flowed) container.appendChild(doc.createTextNode(flowed));
-      } else {
-        const lines = node.text.split("\n");
-        lines.forEach((line, idx) => {
-          if (idx > 0) container.appendChild(doc.createElement("br"));
-          if (line) container.appendChild(doc.createTextNode(line));
-        });
-      }
-    } else if (node.kind === "style") {
-      const el = createStyleEl(doc, { ...node, id: "" }, true, true);
-      appendProseNodesToDom(el, node.children, macros, citeMap, labelMap, inlinePaper);
-      container.appendChild(el);
-    } else {
-      container.appendChild(createChipElement(doc, node, macros, citeMap, labelMap, inlinePaper));
-    }
-  }
-}
-
-function serializeChildNodes(parent: Node, cell = false): string {
-  if (parent instanceof HTMLElement && Array.from(parent.children).some(c => c instanceof HTMLElement && c.dataset.pdfLine !== undefined)) {
-    const clone = parent.cloneNode(true) as HTMLElement;
-    unwrapPdfLineContainers(clone);
-    return serializeChildNodes(clone, cell);
-  }
-  const parts: string[] = [];
-  const children = Array.from(parent.childNodes);
-  for (let idx = 0; idx < children.length; idx++) {
-    const child = children[idx];
-    if (child.nodeType === Node.TEXT_NODE) {
-      const text = (child.textContent ?? "")
-        .replace(/\u2009/g, "\\,")
-        .replace(/\u00A0/g, "~")
-        .replace(/§/g, "\\S")
-        .replace(/\u200B/g, "");
-      parts.push(cell ? text.replace(/\\&|&/g, "\\&") : text);
-      continue;
-    }
-    if (child.nodeType !== Node.ELEMENT_NODE) continue;
-    const el = child as HTMLElement;
-
-    if (el.dataset.prefix || el.dataset.chipContinuation === "1") continue;
-
-    if (el.dataset.atomKind) {
-      parts.push(el.dataset.tex ?? "");
-      continue;
-    }
-
-    const tag = el.tagName.toUpperCase();
-    if (tag === "BR") {
-      if (idx === children.length - 1 && parts.length === 0) continue;
-      parts.push(cell ? " " : "\n");
-      continue;
-    }
-
-    const inner = serializeChildNodes(el, cell);
-    if (el.dataset.pdfLine !== undefined) {
-      parts.push(inner);
-      if (el.dataset.joinSpace === "1" && idx < children.length - 1) parts.push(" ");
-      continue;
-    }
-    if (tag === "DIV" || tag === "P") {
-      if (parts.length > 0 && !parts[parts.length - 1].endsWith("\n")) parts.push(cell ? " " : "\n");
-      parts.push(inner);
-      continue;
-    }
-    if (!inner) continue;
-
-    if (el.dataset.texCmd === "hl") {
-      parts.push(`\\hl{${inner}}`);
-    } else if (el.dataset.texNote === "1") {
-      parts.push(`\\note{${inner}}`);
-    } else if (tag === "STRONG" || tag === "B") {
-      parts.push(`\\textbf{${inner}}`);
-    } else if (tag === "EM" || tag === "I") {
-      parts.push(`\\${el.dataset.texCmd || "emph"}{${inner}}`);
-    } else if (tag === "U") {
-      parts.push(`\\underline{${inner}}`);
-    } else if (tag === "S" || tag === "STRIKE" || tag === "DEL") {
-      parts.push(`\\sout{${inner}}`);
-    } else if (el.dataset.texColor) {
-      const color = `\\color{${el.dataset.texColor}}`;
-      parts.push(el.dataset.texCmd === "color" ? `{${color} ${inner}}`
-        : el.dataset.texCmd === "color-declaration" ? `${color} ${inner}` : `\\text${color.slice(1)}{${inner}}`);
-    } else {
-      let wrapped = inner;
-      const fw = el.style.fontWeight;
-      if (fw === "bold" || Number(fw) >= 600) wrapped = `\\textbf{${wrapped}}`;
-      if (el.style.fontStyle === "italic") wrapped = `\\emph{${wrapped}}`;
-      const td = el.style.textDecoration || el.style.textDecorationLine || "";
-      if (td.includes("underline")) wrapped = `\\underline{${wrapped}}`;
-      if (td.includes("line-through")) wrapped = `\\sout{${wrapped}}`;
-      parts.push(wrapped);
-    }
-  }
-  return parts.join("");
-}
-
-function unwrapElement(el: HTMLElement) {
-  const parent = el.parentNode;
-  if (!parent) return;
-  while (el.firstChild) parent.insertBefore(el.firstChild, el);
-  parent.removeChild(el);
-}
-
-function findStyleAncestor(root: HTMLElement, node: Node | null, predicate: (el: HTMLElement) => boolean): HTMLElement | null {
-  let cur: Node | null = node;
-  while (cur && cur !== root) {
-    if (cur.nodeType === Node.ELEMENT_NODE && predicate(cur as HTMLElement)) {
-      return cur as HTMLElement;
-    }
-    cur = cur.parentNode;
-  }
-  return null;
-}
-
-function placeCaretAtEnd(el: HTMLElement) {
-  const sel = window.getSelection();
-  if (!sel) return;
-  const range = el.ownerDocument.createRange();
-  range.selectNodeContents(el);
-  range.collapse(false);
-  sel.removeAllRanges();
-  sel.addRange(range);
-}
 
 function stripInlineTexStyles(tex: string): string {
   let out = tex;
@@ -1314,589 +1043,6 @@ export function CrossRefEditor({
   );
 }
 
-/* -------------------------------------------------------------------------- */
-/*  InPlaceParagraphEditor Component (Word-Like Paper-Surface Cursor Editor)  */
-/* -------------------------------------------------------------------------- */
-
-function placeCaretAtTextOffset(root: HTMLElement, targetOffset: number) {
-  const doc = root.ownerDocument;
-  const sel = doc.defaultView?.getSelection();
-  if (!sel) return;
-  let acc = 0;
-  let placed = false;
-
-  const walk = (parent: Node) => {
-    const kids = Array.from(parent.childNodes);
-    for (let idx = 0; idx < kids.length; idx++) {
-      const child = kids[idx];
-      if (placed) return;
-      if (child.nodeType === Node.TEXT_NODE) {
-        const len = child.textContent?.length ?? 0;
-        if (acc + len >= targetOffset) {
-          const range = doc.createRange();
-          range.setStart(child, Math.max(0, Math.min(len, targetOffset - acc)));
-          range.collapse(true);
-          sel.removeAllRanges();
-          sel.addRange(range);
-          placed = true;
-          return;
-        }
-        acc += len;
-      } else if (child.nodeType === Node.ELEMENT_NODE) {
-        const el = child as HTMLElement;
-        if (el.dataset.prefix) continue;
-        if (el.dataset.atomKind) {
-          const len = Math.max(1, el.textContent?.length ?? 1);
-          if (acc + len >= targetOffset) {
-            const range = doc.createRange();
-            if (targetOffset - acc <= len / 2) range.setStartBefore(el);
-            else range.setStartAfter(el);
-            range.collapse(true);
-            sel.removeAllRanges();
-            sel.addRange(range);
-            placed = true;
-            return;
-          }
-          acc += len;
-        } else if (el.tagName === "BR") {
-          acc += 1;
-        } else {
-          walk(el);
-          if (!placed && el.dataset.pdfLine !== undefined && el.dataset.joinSpace === "1" && idx < kids.length - 1) {
-            acc += 1;
-          }
-        }
-      }
-    }
-  };
-  walk(root);
-  if (!placed) placeCaretAtEnd(root);
-}
-
-function getCaretTextOffset(root: HTMLElement, targetNode: Node | null, targetOffset: number): number {
-  if (!targetNode || !root.contains(targetNode)) return 0;
-  let acc = 0;
-  let found = false;
-
-  const walk = (parent: Node) => {
-    const kids = Array.from(parent.childNodes);
-    if (parent === targetNode) {
-      for (let i = 0; i < Math.min(targetOffset, kids.length); i++) {
-        const k = kids[i];
-        if (k.nodeType === Node.TEXT_NODE) acc += k.textContent?.length ?? 0;
-        else if (k.nodeType === Node.ELEMENT_NODE) {
-          const ke = k as HTMLElement;
-          if (!ke.dataset.prefix) {
-            acc += ke.textContent?.length ?? 0;
-            if (ke.dataset.pdfLine !== undefined && ke.dataset.joinSpace === "1" && i < kids.length - 1) acc += 1;
-          }
-        }
-      }
-      found = true;
-      return;
-    }
-    for (let idx = 0; idx < kids.length; idx++) {
-      const child = kids[idx];
-      if (found) return;
-      if (child === targetNode && child.nodeType === Node.TEXT_NODE) {
-        acc += Math.min(targetOffset, child.textContent?.length ?? 0);
-        found = true;
-        return;
-      }
-      if (child.nodeType === Node.TEXT_NODE) {
-        acc += child.textContent?.length ?? 0;
-      } else if (child.nodeType === Node.ELEMENT_NODE) {
-        const el = child as HTMLElement;
-        if (el.dataset.prefix) continue;
-        if (el.dataset.atomKind) {
-          if (el === targetNode || el.contains(targetNode)) {
-            acc += Math.min(targetOffset, Math.max(1, el.textContent?.length ?? 1));
-            found = true;
-            return;
-          }
-          acc += Math.max(1, el.textContent?.length ?? 1);
-        } else if (el.tagName === "BR") {
-          acc += 1;
-        } else {
-          walk(el);
-          if (!found && el.dataset.pdfLine !== undefined && el.dataset.joinSpace === "1" && idx < kids.length - 1) {
-            acc += 1;
-          }
-        }
-      }
-    }
-  };
-  walk(root);
-  return acc;
-}
-
-function resolveOffsetPosition(root: HTMLElement, targetOffset: number): { node: Node; offset: number } | null {
-  let acc = 0;
-  let result: { node: Node; offset: number } | null = null;
-  const walk = (parent: Node) => {
-    for (const child of Array.from(parent.childNodes)) {
-      if (result) return;
-      if (child.nodeType === Node.TEXT_NODE) {
-        const len = child.textContent?.length ?? 0;
-        if (acc + len >= targetOffset) {
-          result = { node: child, offset: Math.max(0, Math.min(len, targetOffset - acc)) };
-          return;
-        }
-        acc += len;
-      } else if (child.nodeType === Node.ELEMENT_NODE) {
-        const el = child as HTMLElement;
-        if (el.dataset.prefix) continue;
-        if (el.dataset.atomKind) {
-          const len = Math.max(1, el.textContent?.length ?? 1);
-          if (acc + len >= targetOffset) {
-            const p = el.parentNode;
-            if (p) {
-              const i = Array.from(p.childNodes).indexOf(el);
-              result = { node: p, offset: targetOffset - acc <= len / 2 ? i : i + 1 };
-            }
-            return;
-          }
-          acc += len;
-        } else {
-          walk(el);
-        }
-      }
-    }
-  };
-  walk(root);
-  return result;
-}
-
-interface StyleFrame {
-  id: string;
-  style: "bold" | "italic" | "underline" | "strike" | "color" | "note" | "highlight";
-  cmd: string;
-  color?: string;
-}
-
-interface LineAtom {
-  kind: "word" | "chip" | "chip_part";
-  text?: string;
-  chipNode?: ChipNode;
-  splitChipId?: string;
-  partText?: string;
-  partHtml?: string;
-  styles: StyleFrame[];
-  norm: string;
-  visLen: number;
-  trailingSpace: boolean;
-}
-
-let splitGroupSeq = 0;
-let splitChipSeq = 0;
-
-function normWord(s: string): string {
-  return s.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, "");
-}
-
-function splitMathInnerTokens(inner: string, macros: Record<string, string>): { text: string; html: string }[] | null {
-  // Split multi-token inline math at spaced binary operators or comma boundaries (never inside {...})
-  const rawParts: string[] = [];
-  let buf = "";
-  let depth = 0;
-  for (let i = 0; i < inner.length; i++) {
-    const ch = inner[i];
-    if (ch === "\\") {
-      const m = inner.slice(i).match(/^\\[A-Za-z]+|^\\./);
-      const tok = m ? m[0] : ch;
-      if (depth === 0 && /^\\(?:approx|sim|simeq|equiv|propto|gtrsim|lesssim|le|leq|ge|geq|ne|neq|to|rightarrow|times|cdot|pm)$/.test(tok)) {
-        if (buf.trim()) { rawParts.push(buf.trim()); buf = ""; }
-        rawParts.push(tok);
-      } else {
-        buf += tok;
-      }
-      i += tok.length - 1;
-      continue;
-    }
-    if (ch === "{") depth++;
-    else if (ch === "}") depth = Math.max(0, depth - 1);
-    if (depth === 0 && (ch === "=" || ch === "<" || ch === ">" || ch === ",")) {
-      if (ch === ",") {
-        buf += ch;
-        if (buf.trim()) { rawParts.push(buf.trim()); buf = ""; }
-      } else {
-        if (buf.trim()) { rawParts.push(buf.trim()); buf = ""; }
-        rawParts.push(ch);
-      }
-      continue;
-    }
-    buf += ch;
-  }
-  if (buf.trim()) rawParts.push(buf.trim());
-  if (rawParts.length < 3) return null;
-  return rawParts.map(p => {
-    const html = renderMathPreviewHtml(p, macros, true);
-    return { text: html.replace(/<[^>]+>/g, ""), html };
-  });
-}
-
-function flattenProseToLineAtoms(
-  nodes: ProseNode[],
-  macros: Record<string, string>,
-  citeMap: Map<string, CiteOption>,
-  labelMap: Map<string, LabelOption>,
-  styles: StyleFrame[] = [],
-  out: LineAtom[] = []
-): LineAtom[] {
-  for (const node of nodes) {
-    if (node.kind === "text") {
-      const flowed = node.text.replace(/\r?\n/g, " ").replace(/ {2,}/g, " ");
-      const parts = flowed.match(/\S+\s*|\s+/g) ?? [];
-      for (const part of parts) {
-        if (/^\s+$/.test(part)) {
-          if (out.length > 0) out[out.length - 1].trailingSpace = true;
-          continue;
-        }
-        const trailingSpace = /\s$/.test(part);
-        const core = part.replace(/\s+$/, "");
-        out.push({
-          kind: "word",
-          text: core,
-          styles: [...styles],
-          norm: normWord(core),
-          visLen: Math.max(1, core.length),
-          trailingSpace,
-        });
-      }
-    } else if (node.kind === "raw") {
-      out.push({ kind: "chip", chipNode: node, styles: [...styles], norm: normWord(node.text), visLen: node.text.length, trailingSpace: false });
-    } else if (node.kind === "cite") {
-      const label = formatCiteChipLabel(node.keys, node.cmd, citeMap);
-      const words = label.match(/\S+\s*/g) ?? [label];
-      if (words.length >= 2) {
-        const splitChipId = `sc_${++splitChipSeq}`;
-        for (let wi = 0; wi < words.length; wi++) {
-          const w = words[wi];
-          const trailingSpace = /\s$/.test(w);
-          const core = w.replace(/\s+$/, "");
-          out.push({
-            kind: "chip_part",
-            chipNode: node,
-            splitChipId,
-            partText: core,
-            partHtml: escapeHtml(core).replace(/\b(?:et|al\.)$/g, m => `<em>${m}</em>`),
-            styles: [...styles],
-            norm: normWord(core),
-            visLen: Math.max(1, core.length),
-            trailingSpace,
-          });
-        }
-      } else {
-        out.push({
-          kind: "chip",
-          chipNode: node,
-          styles: [...styles],
-          norm: normWord(label),
-          visLen: Math.max(1, label.length),
-          trailingSpace: false,
-        });
-      }
-    } else if (node.kind === "math") {
-      const mathParts = splitMathInnerTokens(node.inner, macros);
-      if (mathParts && mathParts.length >= 3) {
-        const splitChipId = `sc_${++splitChipSeq}`;
-        for (let mi = 0; mi < mathParts.length; mi++) {
-          const mp = mathParts[mi];
-          out.push({
-            kind: "chip_part",
-            chipNode: node,
-            splitChipId,
-            partText: mp.text,
-            partHtml: mp.html,
-            styles: [...styles],
-            norm: normWord(mp.text),
-            visLen: Math.max(1, mp.text.length),
-            trailingSpace: mi < mathParts.length - 1,
-          });
-        }
-      } else {
-        const label = renderMathPreviewHtml(node.inner, macros, true).replace(/<[^>]+>/g, "");
-        out.push({
-          kind: "chip",
-          chipNode: node,
-          styles: [...styles],
-          norm: normWord(label),
-          visLen: Math.max(1, label.length),
-          trailingSpace: false,
-        });
-      }
-    } else if (node.kind === "ref") {
-      const label = formatRefChipLabel(node.cmd, node.key, labelMap, true);
-      out.push({
-        kind: "chip",
-        chipNode: node,
-        styles: [...styles],
-        norm: normWord(label),
-        visLen: Math.max(1, label.length),
-        trailingSpace: false,
-      });
-    } else if (node.kind === "style") {
-      const frame: StyleFrame = {
-        id: `sg_${++splitGroupSeq}`,
-        style: node.style,
-        cmd: node.cmd,
-        color: node.color,
-      };
-      flattenProseToLineAtoms(node.children, macros, citeMap, labelMap, [...styles, frame], out);
-    }
-  }
-  return out;
-}
-
-function splitAtomsAcrossPdfLines(atoms: LineAtom[], pdfLines: PdfLineMetric[]): { atoms: LineAtom[]; joinSpace: boolean }[] {
-  const nLines = pdfLines.length;
-  if (nLines <= 1 || atoms.length <= 1) {
-    return [{ atoms, joinSpace: false }];
-  }
-  const cumAtomLen: number[] = [0];
-  for (let i = 0; i < atoms.length; i++) {
-    cumAtomLen.push(cumAtomLen[i] + atoms[i].visLen + (atoms[i].trailingSpace ? 1 : 0));
-  }
-  const totalAtomLen = Math.max(1, cumAtomLen[atoms.length]);
-  const lineLens = pdfLines.map(l => Math.max(1, l.text.trim().length));
-  const totalPdfLen = lineLens.reduce((a, b) => a + b, 0);
-
-  const lineBounds = pdfLines.map(l => {
-    const words = l.text.trim().split(/\s+/).filter(Boolean);
-    const first = normWord(words[0] ?? "");
-    const rawLast = words[words.length - 1] ?? "";
-    const hyphenated = rawLast.endsWith("-") && rawLast.length > 2;
-    const last = normWord(hyphenated ? rawLast.slice(0, -1) : rawLast);
-    return { first, last, hyphenated };
-  });
-
-  const result: { atoms: LineAtom[]; joinSpace: boolean }[] = [];
-  let cursor = 0;
-  let pdfAcc = 0;
-
-  for (let i = 0; i < nLines - 1; i++) {
-    pdfAcc += lineLens[i];
-    const targetAtomPos = (pdfAcc / totalPdfLen) * totalAtomLen;
-    const minSplit = cursor + 1;
-    const maxSplit = Math.max(minSplit, atoms.length - (nLines - 1 - i));
-    let est = minSplit;
-    while (est < maxSplit && cumAtomLen[est] < targetAtomPos) est++;
-
-    const winStart = Math.max(minSplit, est - 10);
-    const winEnd = Math.min(maxSplit, est + 10);
-    const endHint = lineBounds[i].last;
-    const nextHint = lineBounds[i + 1].first;
-
-    let bestK = est;
-    let bestScore = -Infinity;
-    for (let k = winStart; k <= winEnd; k++) {
-      let score = -Math.abs(cumAtomLen[k] - targetAtomPos) * 0.3;
-      const prevAtom = atoms[k - 1];
-      const nextAtom = atoms[k];
-      if (endHint && prevAtom?.norm) {
-        if (prevAtom.norm === endHint) score += 8;
-        else if (prevAtom.norm.endsWith(endHint) || (lineBounds[i].hyphenated && prevAtom.norm.startsWith(endHint))) score += 5;
-      }
-      if (nextHint && nextAtom?.norm) {
-        if (nextAtom.norm === nextHint) score += 8;
-        else if (nextAtom.norm.startsWith(nextHint) || nextHint.startsWith(nextAtom.norm)) score += 5;
-      }
-      if (score > bestScore) {
-        bestScore = score;
-        bestK = k;
-      }
-    }
-
-    const slice = atoms.slice(cursor, bestK);
-    const lastAtom = slice[slice.length - 1];
-    result.push({ atoms: slice, joinSpace: Boolean(lastAtom?.trailingSpace) });
-    cursor = bestK;
-  }
-  result.push({ atoms: atoms.slice(cursor), joinSpace: false });
-  return result;
-}
-
-function createStyleEl(doc: Document, frame: StyleFrame, isFirstOfGroup: boolean, isLastOfGroup: boolean): HTMLElement {
-  let el: HTMLElement;
-  if (frame.style === "bold") {
-    el = doc.createElement("strong");
-    el.dataset.texCmd = "textbf";
-  } else if (frame.style === "italic") {
-    el = doc.createElement("em");
-    el.dataset.texCmd = frame.cmd || "emph";
-  } else if (frame.style === "underline") {
-    el = doc.createElement("u");
-    el.dataset.texCmd = "underline";
-  } else if (frame.style === "strike") {
-    el = doc.createElement("s");
-    el.dataset.texCmd = "sout";
-  } else if (frame.style === "note") {
-    el = doc.createElement("span");
-    el.dataset.texNote = "1";
-    el.style.color = "#dc2626";
-    el.className = cn(isFirstOfGroup && "before:content-['[']", isLastOfGroup && "after:content-[']']");
-  } else {
-    el = doc.createElement("span");
-    el.dataset.texCmd = frame.cmd;
-    if (frame.style === "highlight") el.style.backgroundColor = "#ff0";
-    else {
-      el.dataset.texColor = frame.color ?? "";
-      const css = colorCss(frame.color ?? "");
-      if (css) el.style.color = css;
-    }
-  }
-  if (frame.id) el.dataset.splitGroup = frame.id;
-  return el;
-}
-
-function appendLineAtomsToEl(
-  lineEl: HTMLElement,
-  atoms: LineAtom[],
-  groupSpanRange: Map<string, { firstAtom: LineAtom; lastAtom: LineAtom }>,
-  seenSplitChips: Set<string>,
-  macros: Record<string, string>,
-  citeMap: Map<string, CiteOption>,
-  labelMap: Map<string, LabelOption>
-) {
-  const doc = lineEl.ownerDocument;
-  let openStack: { frame: StyleFrame; el: HTMLElement }[] = [];
-
-  for (let i = 0; i < atoms.length; i++) {
-    const atom = atoms[i];
-    const isLastInLine = i === atoms.length - 1;
-    let common = 0;
-    while (common < openStack.length && common < atom.styles.length && openStack[common].frame.id === atom.styles[common].id) {
-      common++;
-    }
-    openStack = openStack.slice(0, common);
-    while (openStack.length < atom.styles.length) {
-      const frame = atom.styles[openStack.length];
-      const range = groupSpanRange.get(frame.id);
-      const parent = openStack.length ? openStack[openStack.length - 1].el : lineEl;
-      const isFirst = !range || range.firstAtom === atom;
-      let isLast = !range;
-      if (range) {
-        for (let j = i; j < atoms.length; j++) {
-          if (atoms[j] === range.lastAtom) { isLast = true; break; }
-          if (!atoms[j].styles.some(s => s.id === frame.id)) break;
-        }
-      }
-      const el = createStyleEl(doc, frame, isFirst, isLast);
-      parent.appendChild(el);
-      openStack.push({ frame, el });
-    }
-    const target = openStack.length ? openStack[openStack.length - 1].el : lineEl;
-    if (atom.kind === "word") {
-      target.appendChild(doc.createTextNode((atom.text ?? "") + (!isLastInLine && atom.trailingSpace ? " " : "")));
-    } else if (atom.kind === "chip_part" && atom.chipNode && atom.splitChipId) {
-      // Group consecutive parts of the same splitChipId on this line into ONE chip span
-      const sid = atom.splitChipId;
-      let endIdx = i;
-      while (endIdx + 1 < atoms.length && atoms[endIdx + 1].kind === "chip_part" && atoms[endIdx + 1].splitChipId === sid) {
-        endIdx++;
-      }
-      const isContinuation = seenSplitChips.has(sid);
-      seenSplitChips.add(sid);
-      const chipEl = createChipElement(doc, atom.chipNode, macros, citeMap, labelMap, true);
-      chipEl.dataset.splitChipId = sid;
-      if (isContinuation) chipEl.dataset.chipContinuation = "1";
-      const sliceParts = atoms.slice(i, endIdx + 1);
-      if (atom.chipNode.kind === "cite") {
-        const joined = sliceParts.map((p, idx) => (p.partText ?? "") + (idx < sliceParts.length - 1 && p.trailingSpace ? " " : "")).join("");
-        chipEl.innerHTML = escapeHtml(joined).replace(/\bet al\./g, "<em>et al.</em>");
-      } else {
-        chipEl.innerHTML = sliceParts.map(p => p.partHtml ?? escapeHtml(p.partText ?? "")).join("");
-      }
-      target.appendChild(chipEl);
-      const lastPart = atoms[endIdx];
-      if (endIdx < atoms.length - 1 && lastPart.trailingSpace) {
-        target.appendChild(doc.createTextNode(" "));
-      }
-      i = endIdx;
-    } else if (atom.chipNode) {
-      target.appendChild(createChipElement(doc, atom.chipNode, macros, citeMap, labelMap, true));
-      if (!isLastInLine && atom.trailingSpace) {
-        target.appendChild(doc.createTextNode(" "));
-      }
-    }
-  }
-}
-
-function measureInlineContentWidth(el: HTMLElement): number {
-  const doc = el.ownerDocument;
-  if (!el.firstChild) return 0;
-  const range = doc.createRange();
-  range.selectNodeContents(el);
-  return range.getBoundingClientRect().width;
-}
-
-function unwrapPdfLineContainers(root: HTMLElement) {
-  const doc = root.ownerDocument;
-  const lineDivs = Array.from(root.children).filter(
-    (c): c is HTMLDivElement => c instanceof HTMLElement && c.dataset.pdfLine !== undefined
-  );
-  if (!lineDivs.length) return;
-  const frag = doc.createDocumentFragment();
-  for (let i = 0; i < lineDivs.length; i++) {
-    const div = lineDivs[i];
-    while (div.firstChild) frag.appendChild(div.firstChild);
-    if (div.dataset.joinSpace === "1" && i < lineDivs.length - 1) {
-      frag.appendChild(doc.createTextNode(" "));
-    }
-  }
-  root.innerHTML = "";
-  root.appendChild(frag);
-
-  // Recursively merge adjacent split style elements & split cross-line chips
-  const mergeSplitSiblings = (container: HTMLElement) => {
-    let node: ChildNode | null = container.firstChild;
-    while (node) {
-      if (node instanceof HTMLElement && node.dataset.splitChipId) {
-        const scId = node.dataset.splitChipId;
-        let next = node.nextSibling;
-        let midSpace: Text | null = null;
-        if (next && next.nodeType === Node.TEXT_NODE && next.textContent === " ") {
-          midSpace = next as Text;
-          next = next.nextSibling;
-        }
-        if (next instanceof HTMLElement && next.dataset.splitChipId === scId) {
-          if (midSpace && node.dataset.atomKind === "cite") node.appendChild(midSpace);
-          else if (midSpace) midSpace.remove();
-          while (next.firstChild) node.appendChild(next.firstChild);
-          next.remove();
-          continue;
-        }
-        delete node.dataset.splitChipId;
-        delete node.dataset.chipContinuation;
-      } else if (node instanceof HTMLElement && node.dataset.splitGroup) {
-        const groupId = node.dataset.splitGroup;
-        let next = node.nextSibling;
-        let midSpace: Text | null = null;
-        if (next && next.nodeType === Node.TEXT_NODE && next.textContent === " ") {
-          midSpace = next as Text;
-          next = next.nextSibling;
-        }
-        if (next instanceof HTMLElement && next.dataset.splitGroup === groupId) {
-          if (midSpace) node.appendChild(midSpace);
-          while (next.firstChild) node.appendChild(next.firstChild);
-          if (node.dataset.texNote === "1") {
-            node.className = "before:content-['['] after:content-[']']";
-          }
-          next.remove();
-          continue;
-        }
-        delete node.dataset.splitGroup;
-        mergeSplitSiblings(node);
-      } else if (node instanceof HTMLElement) {
-        mergeSplitSiblings(node);
-      }
-      node = node.nextSibling;
-    }
-  };
-  mergeSplitSiblings(root);
-  root.normalize();
-}
-
 const STAGE_A_NAV_KEYS = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"]);
 const ECHO_SERIF = '"Times New Roman", Times, Georgia, serif';
 const ECHO_SANS = 'Arial, Helvetica, "Liberation Sans", sans-serif';
@@ -1989,103 +1135,42 @@ function layoutEcho(ops: EchoOp[], painted: number, line: PdfLineMetric | undefi
     visible: (ops.at(-1)?.n ?? 0) > painted };
 }
 
-export type ProseEditorCaret = { x_bp: number; y_bp: number } & (
-  { pdfCaret: PdfCaret } | { tex?: string; offset?: number }
-);
-
 export interface ProseEditorControls {
-  flush: () => void;
   move: (x: number, y: number) => boolean;
-  format: (action: ProseFormat) => void;
-  caret: () => ProseEditorCaret | undefined;
+  caret: () => { x_bp: number; y_bp: number; pdfCaret: PdfCaret } | undefined;
 }
 
-export function InPlaceParagraphEditor({
-  anchor,
-  pageSize,
-  pageWidthPx,
-  disabled,
-  syncStatus,
-  renderedAfterSyncSeq,
-  initialEditingActive,
-  initialUnwrapped,
-  initialCaretTexIndex,
-  initialDirtyFromTex,
-  autoCloseOnRender,
-  onCommit,
-  onClose,
-  onDissolveToStageA,
-  onContextMenu,
-  onJumpPage,
-  turboCaret,
-  turboPainted,
-  turboGeometry,
-  deactivated,
-  onStageAEdit,
-  onStageASettle,
-  onStageAMove,
-  controls,
+export function InstantProseEditor({
+  anchor, pageSize, pageWidthPx, onClose, onContextMenu, turboCaret, turboPainted,
+  turboGeometry, deactivated, onStageAEdit, onStageASettle, onStageAMove, controls,
 }: {
   anchor: ParagraphEditAnchor;
   pageSize: Size;
   pageWidthPx: number;
-  disabled?: boolean;
-  syncStatus: "idle" | "saving" | "synced" | "error";
-  renderedAfterSyncSeq?: number;
-  initialEditingActive?: boolean;
-  initialUnwrapped?: boolean;
-  initialCaretTexIndex?: number;
-  initialDirtyFromTex?: string;
-  autoCloseOnRender?: boolean;
-  onCommit: (nextTex: string) => void;
   onClose: () => void;
-  onDissolveToStageA?: (caretBp: { x_bp: number; y_bp: number }) => void;
-  onContextMenu?: (event: ReactMouseEvent<HTMLElement>, caretBp?: { x_bp: number; y_bp: number }) => void;
-  onJumpPage: (page: number) => void;
+  onContextMenu: (event: ReactMouseEvent<HTMLElement>, caretBp: { x_bp: number; y_bp: number }) => void;
   turboCaret?: PdfCaret;
-  /** Ordinal of the latest Stage A edit shown in a painted Turbo frame. */
+  /** Ordinal of the latest edit shown in a painted Turbo frame. */
   turboPainted?: number;
-  /** Ordinal of the latest Stage A edit included in anchor.pdf_lines and turboCaret. */
+  /** Ordinal of the latest edit included in anchor.pdf_lines and turboCaret. */
   turboGeometry?: number;
   deactivated?: boolean;
-  /** Returns an edit ordinal to echo, true when handled without an echo, or false for Stage B. */
-  onStageAEdit?: (action: StageAEdit, caret: PdfCaret) => number | boolean;
-  /** Ask for fresh line geometry now, so a caret move after typing lands on real glyphs. */
-  onStageASettle?: () => void;
-  onStageAMove?: (caret: PdfCaret) => void;
+  /** Returns an edit ordinal to echo, or true when handled without an echo. */
+  onStageAEdit: (action: StageAEdit, caret: PdfCaret) => number | true;
+  onStageASettle: () => void;
+  onStageAMove: (caret: PdfCaret) => void;
   controls: RefObject<ProseEditorControls | null>;
 }) {
-  const macros = anchor.math_macros ?? EMPTY_MACROS;
-  const availableCites = anchor.available_cites ?? EMPTY_CITES;
-  const availableLabels = anchor.available_labels ?? EMPTY_LABELS;
-  const citeMap = useMemo(() => new Map(availableCites.map(c => [c.key, c])), [availableCites]);
-  const labelMap = useMemo(() => new Map(availableLabels.map(l => [l.key, l])), [availableLabels]);
-
   const pdfLines = anchor.pdf_lines ?? [];
-  const hasStageALines = pdfLines.length > 0;
   const prefixLen = Array.from(anchor.prefix_text ?? "").length;
   const lineLength = (li: number) => Array.from(pdfLines[li]?.text ?? "").length;
   const minCharForLine = (li: number) => (li === 0 && prefixLen > 0 ? Math.min(prefixLen, lineLength(0)) : 0);
   const initLineIdx = Math.max(0, Math.min(pdfLines.length - 1, anchor.clicked_line_index ?? 0));
-  const initCharIdx = hasStageALines
-    ? Math.max(minCharForLine(initLineIdx), Math.min(lineLength(initLineIdx), anchor.clicked_char_in_line ?? 0))
-    : 0;
-
-  const wrapRef = useRef<HTMLDivElement>(null);
-  const editorRef = useRef<HTMLDivElement>(null);
+  const initCharIdx = Math.max(minCharForLine(initLineIdx), Math.min(lineLength(initLineIdx), anchor.clicked_char_in_line ?? 0));
   const stageAInputRef = useRef<HTMLInputElement>(null);
-  const lastCommittedRef = useRef<string>(initialDirtyFromTex ?? anchor.tex_snippet);
-  const userEditedRef = useRef<boolean>(initialDirtyFromTex !== undefined);
-  const debounceTimer = useRef<number | undefined>(undefined);
-  const isLineLockedRef = useRef(false);
   const goalXRef = useRef<number | null>(null);
-  const stageBInitOffsetRef = useRef<number>(anchor.caret_text_offset ?? 0);
-  const pendingFirstActionsRef = useRef<StageAEdit[]>([]);
   const composingRef = useRef(false);
   const committedImeRef = useRef("");
-  const lastInputAtRef = useRef<number>(initialDirtyFromTex !== undefined ? Date.now() : 0);
-
-  const [editingActive, setEditingActive] = useState(Boolean(initialEditingActive) || !hasStageALines);
   const [stageACaret, setStageACaret] = useState<PdfCaret>({
     lineIdx: initLineIdx,
     charIdx: initCharIdx,
@@ -2098,14 +1183,10 @@ export function InPlaceParagraphEditor({
   };
   const moveCaret = (caret: PdfCaret) => {
     placeCaret(caret);
-    onStageAMove?.(caret);
+    onStageAMove(caret);
   };
-  const [imeComposingText, setImeComposingText] = useState("");
-  useLayoutEffect(() => {
-    if (editingActive) return;
-    lastCommittedRef.current = anchor.tex_snippet;
-    if (turboCaret) placeCaret(turboCaret);
-  }, [anchor.tex_snippet, editingActive, turboCaret]);
+  useLayoutEffect(() => { if (turboCaret) placeCaret(turboCaret); }, [turboCaret]);
+  useLayoutEffect(() => { stageAInputRef.current?.focus({ preventScroll: true }); }, []);
 
   // Optimistic echo: Stage A edits that Turbo accepted but whose frame (painted) or line
   // geometry (geometry) has not reached the page yet. Ordinals come from onStageAEdit.
@@ -2129,43 +1210,12 @@ export function InPlaceParagraphEditor({
   const echoFace = useMemo(() => echoTypeface(anchor, echoLine),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [echoLine, anchor.font_size_bp, anchor.font_style, anchor.font_weight]);
-  const [miniBar, setMiniBar] = useState<{ left: number; top: number } | null>(null);
-  const [overflowing, setOverflowing] = useState(false);
-  const [letterSpacing, setLetterSpacing] = useState("0em");
-  const [isLineLocked, setIsLineLocked] = useState(false);
-  const [activeChip, setActiveChip] = useState<{
-    chipId: string;
-    kind: "math" | "cite" | "ref";
-    tex: string;
-    open?: string;
-    close?: string;
-    inner?: string;
-    citeCmd?: string;
-    citeKeys?: string[];
-    refCmd?: string;
-    refKey?: string;
-  } | null>(null);
-  const miniBarRef = useRef<HTMLDivElement>(null);
-  const chipCardRef = useRef<HTMLDivElement>(null);
-  useViewportSafe(miniBarRef, miniBar);
-  useViewportSafe(chipCardRef, activeChip?.chipId);
-
   const scale = pageWidthPx / Math.max(1, pageSize[0]);
   // The caret glides between positions but snaps on first placement and when the zoom changes.
   const glideRef = useRef({ scale, placed: false });
   const caretGlides = glideRef.current.placed && glideRef.current.scale === scale;
-  useEffect(() => { glideRef.current = { scale, placed: !editingActive }; });
+  useEffect(() => { glideRef.current = { scale, placed: !deactivated }; });
   const [x0, y0, x1, y1] = anchor.paragraph_box_bp;
-  const lineHeightPx = Math.max(10, anchor.line_height_bp * scale);
-  const alignedTopBp = anchor.first_baseline_y_bp !== undefined
-    ? anchor.first_baseline_y_bp - (0.5 * anchor.line_height_bp + 0.3375 * anchor.font_size_bp)
-    : y0 - Math.max(0, (anchor.line_height_bp - anchor.font_size_bp) * 0.45);
-  const alignedHeightBp = Math.max(y1 - alignedTopBp, anchor.line_count ? anchor.line_count * anchor.line_height_bp : y1 - y0);
-  const origHeightPx = Math.max(12, (y1 - y0) * scale);
-  const targetFitLinesPx = anchor.line_count && anchor.line_count > 0
-    ? anchor.line_count * lineHeightPx
-    : origHeightPx;
-
   function getLineCharX(li: number, ci: number): number {
     const line = pdfLines[li];
     if (!line) return x0;
@@ -2195,14 +1245,6 @@ export function InPlaceParagraphEditor({
     return Math.max(minC, Math.min(maxC, Math.round(ratio * maxC)));
   }
 
-  function flatPdfPos(li: number, ci: number): number {
-    let pos = 0;
-    for (let i = 0; i < li && i < pdfLines.length; i++) {
-      pos += lineLength(i) + 1;
-    }
-    return pos + ci;
-  }
-
   function nextCaret(prev: PdfCaret, key: string): PdfCaret {
     if (key === "ArrowUp" || key === "ArrowDown") {
       const nextLine = prev.lineIdx + (key === "ArrowUp" ? -1 : 1);
@@ -2226,7 +1268,7 @@ export function InPlaceParagraphEditor({
   function navigateStageA(key: string) {
     if (echoPending || pendingInputRef.current.length) {
       pendingInputRef.current.push({ key });
-      onStageASettle?.();
+      onStageASettle();
       return;
     }
     moveCaret(nextCaret(caretRef.current, key));
@@ -2242,27 +1284,24 @@ export function InPlaceParagraphEditor({
 
   /** Returns true when Turbo echoes the edit, so a later queued caret move must wait again. */
   function editStageA(action: StageAEdit) {
-    const handled = onStageAEdit?.(action, caretRef.current);
+    const handled = onStageAEdit(action, caretRef.current);
     if (typeof handled === "number") {
       const at = performance.now();
       setEchoOps(ops => [...ops, { n: handled, action, at }]);
     }
-    if (handled) return typeof handled === "number";
-    pendingInputRef.current = [];
-    switchToStageB(action);
-    return false;
+    return typeof handled === "number";
   }
 
   // Replay keys that arrived while the echo was still a guess, in their original order.
   useEffect(() => {
-    if (echoPending || editingActive) return;
+    if (echoPending) return;
     const queue = pendingInputRef.current;
     let echoed = false;
     while (queue.length) {
       const input = queue[0];
       if (!("action" in input)) {
         if (echoed) {
-          onStageASettle?.();
+          onStageASettle();
           break;
         }
         queue.shift();
@@ -2275,848 +1314,164 @@ export function InPlaceParagraphEditor({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
     if (deactivated && !echoed && !queue.length) onClose();
-  }, [echoPending, editingActive, deactivated]);
+  }, [echoPending, deactivated]);
 
-  function enterStageB(action: StageAEdit | null) {
-    if (action && pendingInputRef.current.length) {
-      pendingInputRef.current.push({ action });
-      return;
-    }
-    if (action) editStageA(action);
-    else switchToStageB(null);
-  }
-
-  function switchToStageB(action: StageAEdit | null) {
-    const stageACaret = caretRef.current;
-    const delta = flatPdfPos(stageACaret.lineIdx, stageACaret.charIdx) - flatPdfPos(initLineIdx, initCharIdx);
-    stageBInitOffsetRef.current = Math.max(0, (anchor.caret_text_offset ?? 0) + delta);
-    pendingFirstActionsRef.current = action ? [action] : [];
-    lastInputAtRef.current = Date.now();
-    setImeComposingText("");
-    setEditingActive(true);
-  }
-
-  function checkOverflow() {
-    const el = editorRef.current;
-    if (!el) return;
-    setOverflowing(el.scrollHeight > Math.ceil(Math.max(alignedHeightBp * scale, targetFitLinesPx)) + 3);
-  }
-
-  function findChipEl(chipId: string | undefined): HTMLSpanElement | null {
-    if (!chipId || !editorRef.current) return null;
-    return editorRef.current.querySelector<HTMLSpanElement>(`[data-chip-id="${chipId}"]`);
-  }
-
-  function flushCommit() {
-    window.clearTimeout(debounceTimer.current);
-    const el = editorRef.current;
-    if (!el) return;
-    const nextTex = serializeChildNodes(el, anchor.block_kind === "cell");
-    if (nextTex !== lastCommittedRef.current) {
-      lastCommittedRef.current = nextTex;
-      onCommit(nextTex);
-    }
-  }
-
-  function getCaret(): ProseEditorCaret | undefined {
-    lastInputAtRef.current = Date.now();
-    if (!editingActive) {
-      const line = pdfLines[stageACaret.lineIdx];
-      if (line) return {
-        pdfCaret: stageACaret,
-        x_bp: getLineCharX(stageACaret.lineIdx, stageACaret.charIdx),
-        y_bp: (line.y0_bp + line.y1_bp) / 2,
-      };
-    }
-    const root = editorRef.current;
-    const selection = window.getSelection();
-    if (!root || !selection?.focusNode || !root.contains(selection.focusNode)) return;
-    const range = document.createRange();
-    range.setStart(selection.focusNode, selection.focusOffset);
-    range.collapse(true);
-    const bounds = range.getBoundingClientRect();
-    const surface = root.closest("[data-page]")?.getBoundingClientRect();
-    if (!surface) return;
-    const point = bounds.height ? {
-      x_bp: (bounds.left - surface.left) / scale,
-      y_bp: (bounds.top + bounds.height / 2 - surface.top) / scale,
-    } : { x_bp: x0, y_bp: (y0 + y1) / 2 };
-
-    // Map the DOM boundary through the same TeX serializer used for saving.
-    const path: number[] = [];
-    for (let node = selection.focusNode; node !== root;) {
-      const parent = node.parentNode!;
-      path.unshift(Array.prototype.indexOf.call(parent.childNodes, node));
-      node = parent;
-    }
-    const clone = root.cloneNode(true) as HTMLElement;
-    const boundary = path.reduce<Node>((node, index) => node.childNodes[index], clone);
-    const marker = "\u0001";
-    const mapped = document.createRange();
-    mapped.setStart(boundary, selection.focusOffset);
-    mapped.collapse(true);
-    mapped.insertNode(document.createTextNode(marker));
-    const marked = serializeChildNodes(clone, anchor.block_kind === "cell");
-    const offset = marked.indexOf(marker);
-    const tex = serializeChildNodes(root, anchor.block_kind === "cell");
-    return offset >= 0 && marked.slice(0, offset) + marked.slice(offset + 1) === tex
-      ? { ...point, tex, offset }
-      : point;
+  function handleEdit(action: StageAEdit) {
+    if (pendingInputRef.current.length) pendingInputRef.current.push({ action });
+    else editStageA(action);
   }
 
   useLayoutEffect(() => {
-    controls.current = { flush: flushCommit, format: action => applySelectionFormat(action, true), caret: getCaret,
+    if (deactivated) {
+      controls.current = null;
+      return;
+    }
+    controls.current = {
+      caret: () => {
+        const pdfCaret = caretRef.current;
+        const line = pdfLines[pdfCaret.lineIdx];
+        return line && { pdfCaret, x_bp: getLineCharX(pdfCaret.lineIdx, pdfCaret.charIdx),
+          y_bp: (line.y0_bp + line.y1_bp) / 2 };
+      },
       move: (x, y) => {
-        if (editingActive || deactivated || x < x0 - 5 || x > x1 + 36 || y < y0 || y > y1) return false;
+        if (x < x0 - 5 || x > x1 + 36 || y < y0 || y > y1) return false;
         if (echoPending || pendingInputRef.current.length) {
           pendingInputRef.current.push({ point: [x, y] });
-          onStageASettle?.();
+          onStageASettle();
         } else placePoint(x, y);
         stageAInputRef.current?.focus({ preventScroll: true });
         return true;
-      } };
+      },
+    };
     return () => { controls.current = null; };
   });
 
-  function scheduleCommit() {
-    window.clearTimeout(debounceTimer.current);
-    debounceTimer.current = window.setTimeout(() => {
-      flushCommit();
-    }, 900);
-  }
-
-  function unwrapIfLineLocked(preserveSelection = false) {
-    const el = editorRef.current;
-    if (!el || !isLineLockedRef.current) return;
-    const sel = window.getSelection();
-    let startOff = 0;
-    let endOff = 0;
-    const hadSel = Boolean(sel && sel.rangeCount > 0 && el.contains(sel.anchorNode));
-    if (hadSel && sel) {
-      const r = sel.getRangeAt(0);
-      startOff = getCaretTextOffset(el, r.startContainer, r.startOffset);
-      endOff = r.collapsed ? startOff : getCaretTextOffset(el, r.endContainer, r.endOffset);
-    }
-    unwrapPdfLineContainers(el);
-    isLineLockedRef.current = false;
-    setIsLineLocked(false);
-    // Calibrate flowing letter-spacing cleanly right on unwrap
-    const targetH = targetFitLinesPx + lineHeightPx * 0.4;
-    let chosen = "0em";
-    for (const ls of ["0em", "-0.008em", "-0.015em", "-0.022em", "-0.03em", "-0.036em", "-0.04em"]) {
-      el.style.letterSpacing = ls;
-      chosen = ls;
-      if (el.scrollHeight <= targetH) break;
-    }
-    setLetterSpacing(chosen);
-    if (hadSel && sel) {
-      if (preserveSelection && endOff > startOff) {
-        const sp = resolveOffsetPosition(el, startOff);
-        const ep = resolveOffsetPosition(el, endOff);
-        if (sp && ep) {
-          const nr = el.ownerDocument.createRange();
-          nr.setStart(sp.node, sp.offset);
-          nr.setEnd(ep.node, ep.offset);
-          sel.removeAllRanges();
-          sel.addRange(nr);
-        }
-      } else {
-        placeCaretAtTextOffset(el, startOff);
-      }
-    }
-  }
-
-  useLayoutEffect(() => {
-    if (!editingActive) {
-      stageAInputRef.current?.focus({ preventScroll: true });
-      return;
-    }
-    const el = editorRef.current;
-    if (!el) return;
-    const parsed = parseProseNodes(anchor.tex_snippet);
-    el.innerHTML = "";
-    const makePrefixSpan = () => {
-      const pfx = el.ownerDocument.createElement("span");
-      pfx.contentEditable = "false";
-      pfx.dataset.prefix = "1";
-      pfx.className = "inline select-none opacity-80";
-      pfx.style.fontWeight = (anchor.prefix_weight ?? anchor.font_weight) === "bold" ? "700" : "400";
-      pfx.style.fontStyle = (anchor.prefix_style ?? "normal") === "italic" ? "italic" : "normal";
-      pfx.textContent = anchor.prefix_text ?? "";
-      return pfx;
-    };
-
-    if (pdfLines.length >= 1 && !initialUnwrapped) {
-      const atoms = flattenProseToLineAtoms(parsed.nodes, macros, citeMap, labelMap);
-      const groupSpanRange = new Map<string, { firstAtom: LineAtom; lastAtom: LineAtom }>();
-      for (const atom of atoms) {
-        for (const sf of atom.styles) {
-          const existing = groupSpanRange.get(sf.id);
-          if (!existing) groupSpanRange.set(sf.id, { firstAtom: atom, lastAtom: atom });
-          else existing.lastAtom = atom;
-        }
-      }
-      const lineBuckets = splitAtomsAcrossPdfLines(atoms, pdfLines);
-      const seenSplitChips = new Set<string>();
-      const fontSizePx = anchor.font_size_bp * scale;
-      for (let i = 0; i < pdfLines.length; i++) {
-        const metric = pdfLines[i];
-        const bucket = lineBuckets[i] ?? { atoms: [], joinSpace: false };
-        const lineDiv = el.ownerDocument.createElement("div");
-        lineDiv.dataset.pdfLine = String(i);
-        if (bucket.joinSpace) lineDiv.dataset.joinSpace = "1";
-        const lineLeftPx = (metric.x0_bp - x0) * scale;
-        const lineTopBp = metric.baseline_y_bp - (0.5 * anchor.line_height_bp + 0.3375 * anchor.font_size_bp);
-        const lineTopPx = (lineTopBp - alignedTopBp) * scale;
-        const lineWidthPx = Math.max(8, metric.width_bp * scale);
-        lineDiv.style.position = "absolute";
-        lineDiv.style.left = `${lineLeftPx}px`;
-        lineDiv.style.top = `${lineTopPx}px`;
-        lineDiv.style.width = `${lineWidthPx}px`;
-        lineDiv.style.height = `${lineHeightPx}px`;
-        lineDiv.style.lineHeight = `${lineHeightPx}px`;
-        lineDiv.style.whiteSpace = "nowrap";
-        lineDiv.style.textIndent = "0px";
-        lineDiv.style.textAlign = "left";
-        if (i === 0 && anchor.prefix_text) lineDiv.appendChild(makePrefixSpan());
-        appendLineAtomsToEl(lineDiv, bucket.atoms, groupSpanRange, seenSplitChips, macros, citeMap, labelMap);
-        el.appendChild(lineDiv);
-
-        // 1-shot per-line width calibration (word-spacing + letter-spacing)
-        const natW = measureInlineContentWidth(lineDiv);
-        const diff = lineWidthPx - natW;
-        if (natW > 12 && Math.abs(diff) > 0.5 && lineWidthPx > 20) {
-          const txt = lineDiv.textContent ?? "";
-          const spaces = (txt.match(/ /g) ?? []).length;
-          if (diff > 0 && spaces >= 2) {
-            const ws = Math.min(fontSizePx * 0.55, diff / spaces);
-            lineDiv.style.wordSpacing = `${ws.toFixed(3)}px`;
-          } else if (diff < 0) {
-            let remaining = diff;
-            if (spaces >= 1) {
-              const ws = Math.max(-fontSizePx * 0.12, remaining / spaces);
-              lineDiv.style.wordSpacing = `${ws.toFixed(3)}px`;
-              remaining = lineWidthPx - measureInlineContentWidth(lineDiv);
-            }
-            if (remaining < -0.5 && txt.length > 3) {
-              const lsPx = Math.max(-fontSizePx * 0.045, remaining / txt.length);
-              lineDiv.style.letterSpacing = `${lsPx.toFixed(3)}px`;
-            }
-          }
-        }
-      }
-      isLineLockedRef.current = true;
-      setIsLineLocked(true);
-      if (initialDirtyFromTex === undefined) lastCommittedRef.current = serializeChildNodes(el, anchor.block_kind === "cell");
-    } else {
-      if (anchor.prefix_text) el.appendChild(makePrefixSpan());
-      appendProseNodesToDom(el, parsed.nodes, macros, citeMap, labelMap, true);
-      isLineLockedRef.current = false;
-      setIsLineLocked(false);
-      if (initialDirtyFromTex === undefined) lastCommittedRef.current = serializeChildNodes(el, anchor.block_kind === "cell");
-      let chosenSpacing = "0em";
-      const targetH = targetFitLinesPx + lineHeightPx * 0.4;
-      for (const ls of ["0em", "-0.008em", "-0.015em", "-0.022em", "-0.03em", "-0.036em", "-0.04em"]) {
-        el.style.letterSpacing = ls;
-        chosenSpacing = ls;
-        if (el.scrollHeight <= targetH) break;
-      }
-      setLetterSpacing(chosenSpacing);
-    }
-    let resolvedOffset = stageBInitOffsetRef.current;
-    if (initialCaretTexIndex !== undefined) {
-      const tmp = el.ownerDocument.createElement("div");
-      const prefixParsed = parseProseNodes(anchor.tex_snippet.slice(0, Math.max(0, initialCaretTexIndex)));
-      appendProseNodesToDom(tmp, prefixParsed.nodes, macros, citeMap, labelMap, true);
-      resolvedOffset = (anchor.prefix_text?.length ?? 0) + (tmp.textContent?.length ?? 0);
-    }
-    if (!autoCloseOnRender) {
-      el.focus({ preventScroll: true });
-      placeCaretAtTextOffset(el, resolvedOffset);
-    }
-    if (initialDirtyFromTex !== undefined) {
-      scheduleCommit();
-    }
-
-    // Apply queued first keystroke/backspace/delete/paste seamlessly with ZERO dropped chars
-    const firstActions = pendingFirstActionsRef.current;
-    pendingFirstActionsRef.current = [];
-    for (const firstAct of firstActions) {
-      if (isLineLockedRef.current) unwrapIfLineLocked(false);
-      const sel = window.getSelection();
-      if (firstAct.type === "insert" && firstAct.text) {
-        if (sel && sel.rangeCount > 0 && el.contains(sel.anchorNode)) {
-          const range = sel.getRangeAt(0);
-          range.deleteContents();
-          const tn = el.ownerDocument.createTextNode(firstAct.text);
-          range.insertNode(tn);
-          range.setStart(tn, tn.length);
-          range.collapse(true);
-          sel.removeAllRanges();
-          sel.addRange(range);
-        } else {
-          el.appendChild(el.ownerDocument.createTextNode(firstAct.text));
-          placeCaretAtEnd(el);
-        }
-        scheduleCommit();
-      } else if (firstAct.type === "backspace") {
-        const curOff = sel && sel.rangeCount > 0 ? getCaretTextOffset(el, sel.anchorNode, sel.anchorOffset) : 0;
-        if (curOff > 0) {
-          const sp = resolveOffsetPosition(el, curOff - 1);
-          const ep = resolveOffsetPosition(el, curOff);
-          if (sp && ep) {
-            const delRange = el.ownerDocument.createRange();
-            delRange.setStart(sp.node, sp.offset);
-            delRange.setEnd(ep.node, ep.offset);
-            delRange.deleteContents();
-            el.normalize();
-            placeCaretAtTextOffset(el, curOff - 1);
-            scheduleCommit();
-          }
-        }
-      } else if (firstAct.type === "delete") {
-        const curOff = sel && sel.rangeCount > 0 ? getCaretTextOffset(el, sel.anchorNode, sel.anchorOffset) : 0;
-        const sp = resolveOffsetPosition(el, curOff);
-        const ep = resolveOffsetPosition(el, curOff + 1);
-        if (sp && ep && (sp.node !== ep.node || sp.offset !== ep.offset)) {
-          const delRange = el.ownerDocument.createRange();
-          delRange.setStart(sp.node, sp.offset);
-          delRange.setEnd(ep.node, ep.offset);
-          delRange.deleteContents();
-          el.normalize();
-          placeCaretAtTextOffset(el, curOff);
-          scheduleCommit();
-        }
-      }
-    }
-    checkOverflow();
-    // Run on Stage A -> Stage B transition
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editingActive]);
-
-  useEffect(() => {
-    if (!editingActive || !renderedAfterSyncSeq || syncStatus !== "synced" || activeChip || miniBar) return;
-    if (autoCloseOnRender && !userEditedRef.current) {
-      onClose();
-      return;
-    }
-    if (Date.now() - lastInputAtRef.current < 850) return;
-    const caretX = getLineCharX(stageACaret.lineIdx, stageACaret.charIdx);
-    const caretLine = pdfLines[stageACaret.lineIdx];
-    const caretY = caretLine ? caretLine.baseline_y_bp - anchor.font_size_bp * 0.35 : (y0 + y1) / 2;
-    onDissolveToStageA?.({ x_bp: caretX, y_bp: caretY });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [renderedAfterSyncSeq, syncStatus]);
-
-  useEffect(() => {
-    const onDown = (e: globalThis.PointerEvent) => {
-      if (e.button === 2) return;
-      const target = e.target as Element | null;
-      if (!target) return;
-      if (target.closest("[data-inplace-editor]") || target.closest("[data-pdf-ctxmenu]") || target.closest("[data-radix-popper-content-wrapper]")) {
-        return;
-      }
-      const page = stageAInputRef.current?.closest("[data-page]");
-      if (page?.contains(target)) return;
-      flushCommit();
-      onClose();
-    };
-    window.addEventListener("pointerdown", onDown, true);
-    return () => {
-      window.removeEventListener("pointerdown", onDown, true);
-      window.clearTimeout(debounceTimer.current);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  function updateMiniBar() {
-    const root = editorRef.current;
-    const wrap = wrapRef.current;
-    const sel = window.getSelection();
-    if (!root || !wrap || !sel || sel.isCollapsed || sel.rangeCount === 0 || !root.contains(sel.anchorNode) || !root.contains(sel.focusNode)) {
-      setMiniBar(null);
-      return;
-    }
-    if (!sel.toString().trim()) {
-      setMiniBar(null);
-      return;
-    }
-    const r = sel.getRangeAt(0).getBoundingClientRect();
-    const w = wrap.getBoundingClientRect();
-    if (r.width <= 0 && r.height <= 0) {
-      setMiniBar(null);
-      return;
-    }
-    setMiniBar({
-      left: Math.max(96, Math.min(w.width - 96, r.left - w.left + r.width / 2)),
-      top: r.top - w.top - 38,
-    });
-  }
-
-  function applySelectionFormat(action: FormatAction, keyboard = false) {
-    const root = editorRef.current;
-    const selection = window.getSelection();
-    if (disabled || !root || !selection || selection.isCollapsed ||
-        !root.contains(selection.anchorNode) || !root.contains(selection.focusNode)) return;
-    userEditedRef.current = true;
-    lastInputAtRef.current = Date.now();
-    if (isLineLockedRef.current) unwrapIfLineLocked(true);
-    const sel = window.getSelection();
-    if (!sel || sel.isCollapsed || sel.rangeCount === 0 || !root.contains(sel.anchorNode) || !root.contains(sel.focusNode)) return;
-    const range = sel.getRangeAt(0);
-    if (action === "clear") {
-      const ancestor = findStyleAncestor(root, range.commonAncestorContainer, el =>
-        ["STRONG", "B", "EM", "I", "U", "S", "STRIKE", "DEL"].includes(el.tagName) || !!el.dataset.texColor
-      );
-      if (ancestor) unwrapElement(ancestor);
-      else {
-        const frag = range.extractContents();
-        const walker = document.createTreeWalker(frag, NodeFilter.SHOW_ELEMENT);
-        const toUnwrap: HTMLElement[] = [];
-        while (walker.nextNode()) {
-          const el = walker.currentNode as HTMLElement;
-          if (["STRONG", "B", "EM", "I", "U", "S", "STRIKE", "DEL"].includes(el.tagName) || el.dataset.texColor) {
-            toUnwrap.push(el);
-          }
-        }
-        toUnwrap.forEach(unwrapElement);
-        range.insertNode(frag);
-      }
-      scheduleCommit();
-      requestAnimationFrame(updateMiniBar);
-      return;
-    }
-    if (typeof action === "object") {
-      const existingColor = findStyleAncestor(root, range.commonAncestorContainer, el => !!el.dataset.texColor);
-      if (!action.color) {
-        if (existingColor) unwrapElement(existingColor);
-      } else if (existingColor && existingColor.textContent === range.toString()) {
-        existingColor.dataset.texColor = action.color;
-        existingColor.style.color = colorCss(action.color) ?? "";
-      } else {
-        const span = root.ownerDocument.createElement("span");
-        span.dataset.texColor = action.color;
-        span.style.color = colorCss(action.color) ?? "";
-        span.appendChild(range.extractContents());
-        range.insertNode(span);
-        const nr = root.ownerDocument.createRange();
-        nr.selectNodeContents(span);
-        sel.removeAllRanges();
-        sel.addRange(nr);
-      }
-      scheduleCommit();
-      requestAnimationFrame(updateMiniBar);
-      return;
-    }
-    const tagInfo = action === "bold" ? { tag: "strong", match: ["STRONG", "B"], cmd: "textbf" }
-      : action === "italic" ? { tag: "em", match: ["EM", "I"], cmd: keyboard ? "textit" : "emph" }
-      : action === "underline" ? { tag: "u", match: ["U"], cmd: "underline" }
-      : { tag: "s", match: ["S", "STRIKE", "DEL"], cmd: "sout" };
-    const existing = findStyleAncestor(root, range.commonAncestorContainer, el => tagInfo.match.includes(el.tagName));
-    if (existing) unwrapElement(existing);
-    else {
-      const wrapper = root.ownerDocument.createElement(tagInfo.tag);
-      wrapper.dataset.texCmd = tagInfo.cmd;
-      wrapper.appendChild(range.extractContents());
-      range.insertNode(wrapper);
-      const nr = root.ownerDocument.createRange();
-      nr.selectNodeContents(wrapper);
-      sel.removeAllRanges();
-      sel.addRange(nr);
-    }
-    scheduleCommit();
-    requestAnimationFrame(updateMiniBar);
-  }
-
-  function handleChipClick(event: ReactMouseEvent<HTMLDivElement>) {
-    const target = event.target as HTMLElement | null;
-    const chip = target?.closest<HTMLSpanElement>("[data-atom-kind]");
-    if (!chip || chip.dataset.atomKind === "raw" || !editorRef.current?.contains(chip)) {
-      if (activeChip) setActiveChip(null);
-      return;
-    }
-    event.preventDefault();
-    event.stopPropagation();
-    setMiniBar(null);
-    const kind = chip.dataset.atomKind as "math" | "cite" | "ref";
-    const primaryChip = chip.dataset.splitChipId
-      ? editorRef.current.querySelector<HTMLSpanElement>(`[data-split-chip-id="${chip.dataset.splitChipId}"]:not([data-chip-continuation="1"])`) ?? chip
-      : chip;
-    const chipId = primaryChip.dataset.chipId ?? "";
-    setActiveChip({
-      chipId,
-      kind,
-      tex: primaryChip.dataset.tex ?? "",
-      open: primaryChip.dataset.delimOpen,
-      close: primaryChip.dataset.delimClose,
-      inner: primaryChip.dataset.mathInner,
-      citeCmd: primaryChip.dataset.citeCmd,
-      citeKeys: (primaryChip.dataset.citeKeys ?? "").split(",").filter(Boolean),
-      refCmd: primaryChip.dataset.refCmd,
-      refKey: primaryChip.dataset.refKey,
-    });
-  }
-
-  function updateChipTex(replacement: string) {
-    if (!activeChip) return;
-    userEditedRef.current = true;
-    if (isLineLockedRef.current) unwrapIfLineLocked(false);
-    const el = findChipEl(activeChip.chipId);
-    if (!el) return;
-    const parsed = parseProseNodes(replacement);
-    const first = parsed.nodes.find((n): n is Extract<ProseNode, { kind: "math" | "cite" | "ref" }> =>
-      n.kind === "math" || n.kind === "cite" || n.kind === "ref"
-    );
-    if (first) {
-      const fresh = createChipElement(el.ownerDocument, first, macros, citeMap, labelMap, true);
-      el.replaceWith(fresh);
-    } else {
-      el.dataset.tex = replacement;
-      el.textContent = replacement;
-    }
-    setActiveChip(null);
-    checkOverflow();
-    scheduleCommit();
-  }
-
-  const chipAnchor: Anchor | undefined = activeChip ? {
-    file: anchor.file,
-    file_uri: "",
-    line_start: anchor.line,
-    line_end: anchor.line,
-    tex_snippet: activeChip.tex,
-    phrase_tex: activeChip.tex,
-    selected_text: activeChip.tex,
-    source_sha256: anchor.source_sha256 ?? "",
-    confidence: 1,
-    build_id: "",
-    is_math: activeChip.kind === "math",
-    math_delim: activeChip.kind === "math" ? [activeChip.open || "$", activeChip.close || "$"] : undefined,
-    math_inner: activeChip.kind === "math" ? activeChip.inner : undefined,
-    math_macros: macros,
-    is_citation: activeChip.kind === "cite",
-    cite_cmd: activeChip.citeCmd,
-    cite_keys: activeChip.citeKeys,
-    available_cites: availableCites,
-    is_cross_ref: activeChip.kind === "ref",
-    available_labels: availableLabels,
-  } : undefined;
-
-  if (!editingActive && hasStageALines) {
-    if (deactivated) return null;
-    const line = pdfLines[stageACaret.lineIdx] ?? pdfLines[0];
-    const echo = layoutEcho(liveEchoOps, painted, echoLine, stageACaret,
-      getLineCharX(stageACaret.lineIdx, stageACaret.charIdx), minCharForLine(stageACaret.lineIdx), echoFace, echoNow);
-    const caretX = echo.caretX;
-    const echoTop = Math.min(line.y0_bp, line.baseline_y_bp - anchor.font_size_bp * 0.92);
-    const echoHeight = Math.max(line.y1_bp, line.baseline_y_bp + anchor.font_size_bp * 0.3) - echoTop;
-    const ascentBp = anchor.font_ascent_bp && anchor.font_ascent_bp > 0
-      ? anchor.font_ascent_bp
-      : anchor.font_size_bp * 0.85;
-    const topOffsetBp = Math.max(ascentBp, anchor.font_size_bp * 0.84) + anchor.font_size_bp * 0.06;
-    const caretTopBp = line.baseline_y_bp - topOffsetBp;
-    const caretHeightBp = anchor.font_size_bp * 1.08;
-    const caretCenterY = line.baseline_y_bp - anchor.font_size_bp * 0.35;
-    return (
-      <div
-        data-inplace-editor=""
-        className="pointer-events-none absolute inset-0 z-20"
-      >
-        {echo.visible && (
-          <svg
-            aria-hidden
-            data-turbo-echo={echo.runs.map(run => run.text).join("")}
-            viewBox={`0 0 ${pageSize[0]} ${pageSize[1]}`}
-            preserveAspectRatio="none"
-            className="pointer-events-none absolute inset-0 size-full"
-          >
-            <rect x={echo.from} y={echoTop} width={echo.to - echo.from} height={echoHeight} fill="white" />
-            {echo.runs.map((run, i) => (
-              <text key={i} x={run.x} y={line.baseline_y_bp} textLength={run.width} lengthAdjust="spacingAndGlyphs"
-                fill="#111" style={{ font: echoFace.font, whiteSpace: "pre",
-                  textDecoration: run.pending ? "underline dotted rgba(16,185,129,0.65)" : undefined }}>{run.text}</text>
-            ))}
-            {echo.suffixWidth > 0 && <text data-turbo-suffix="" x={caretX} y={line.baseline_y_bp} textLength={echo.suffixWidth}
-              lengthAdjust="spacingAndGlyphs" fill="#111" style={{ font: echoFace.font, whiteSpace: "pre" }}>{echo.suffix}</text>}
-          </svg>
-        )}
-        {/* Pure-PDF native blinking caret, moved by transform so it glides between glyphs. */}
-        <div
-          aria-hidden
-          data-stage-a-caret-visual=""
-          data-stage-a-char={echo.charIdx}
-          style={{
-            height: `${caretHeightBp * scale}px`,
-            transform: `translate3d(${caretX * scale - 1}px, ${caretTopBp * scale}px, 0)`,
-            transition: caretGlides ? CARET_GLIDE : "none",
-          }}
-          className="pdf-caret pointer-events-none absolute top-0 left-0 w-[2px] rounded-full bg-brand shadow-[0_0_4px_rgba(5,150,105,0.3)]"
-        >{echoPending && <span key={liveEchoOps.at(-1)?.n} className="pdf-caret-ripple" />}</div>
-        {imeComposingText && !onStageAEdit && (
-          <div
-            style={{
-              left: `${(caretX / pageSize[0]) * 100}%`,
-              top: `${(caretTopBp / pageSize[1]) * 100}%`,
-              fontSize: `${anchor.font_size_bp * scale}px`,
-              lineHeight: `${lineHeightPx}px`,
-              fontFamily: '"Times New Roman", Times, Georgia, serif',
-            }}
-            className="pointer-events-none absolute rounded-[2px] bg-white/95 px-0.5 text-[#111] underline decoration-brand/70"
-          >
-            {imeComposingText}
-          </div>
-        )}
-        <input
-          ref={stageAInputRef}
-          type="text"
-          aria-label="原位光标输入"
-          data-pdf-control=""
-          data-inplace-editor=""
-          data-stage-a-caret=""
-          value=""
-          readOnly={false}
-          onChange={e => {
-            const val = e.target.value;
-            const input = e.nativeEvent as InputEvent;
-            if (val && val === committedImeRef.current) {
-              committedImeRef.current = "";
-              return;
-            }
-            if (val && !composingRef.current && !input.isComposing && input.inputType !== "insertCompositionText") {
-              enterStageB({ type: "insert", text: val });
-            }
-          }}
-          onCompositionStart={() => {
-            committedImeRef.current = "";
-            composingRef.current = true;
-            setImeComposingText(" ");
-          }}
-          onCompositionUpdate={e => setImeComposingText(e.data || " ")}
-          onCompositionEnd={e => {
-            const committed = e.data;
-            composingRef.current = false;
-            committedImeRef.current = committed;
-            e.currentTarget.value = "";
-            setImeComposingText("");
-            if (committed) enterStageB({ type: "insert", text: committed });
-          }}
-          onPaste={e => {
-            e.preventDefault();
-            const text = e.clipboardData?.getData("text/plain") ?? "";
-            if (text) enterStageB({ type: "insert", text });
-          }}
-          onContextMenu={e => {
-            e.preventDefault();
-            e.stopPropagation();
-            onContextMenu?.(e, { x_bp: caretX, y_bp: caretCenterY });
-          }}
-          onKeyDown={e => {
-            if (composingRef.current || e.nativeEvent.isComposing) return;
-            committedImeRef.current = "";
-            if (e.key === "Escape") {
-              e.preventDefault();
-              e.stopPropagation();
-              onClose();
-              return;
-            }
-            if (STAGE_A_NAV_KEYS.has(e.key)) {
-              e.preventDefault();
-              navigateStageA(e.key);
-              return;
-            }
-            if (e.key === "Backspace") {
-              e.preventDefault();
-              enterStageB({ type: "backspace" });
-              return;
-            }
-            if (e.key === "Delete") {
-              e.preventDefault();
-              enterStageB({ type: "delete" });
-              return;
-            }
-            if (Array.from(e.key).length === 1 && !e.ctrlKey && !e.metaKey && (!e.altKey || e.getModifierState("AltGraph"))) {
-              e.preventDefault();
-              enterStageB({ type: "insert", text: e.key });
-            }
-          }}
-          style={{
-            left: `${(caretX / pageSize[0]) * 100}%`,
-            top: `${(caretTopBp / pageSize[1]) * 100}%`,
-            height: `${(caretHeightBp / pageSize[1]) * 100}%`,
-          }}
-          className="pointer-events-none absolute w-[2px] border-0 bg-transparent p-0 opacity-0 outline-none"
-        />
-      </div>
-    );
-  }
-
+  const line = pdfLines[stageACaret.lineIdx] ?? pdfLines[0];
+  if (!line || deactivated) return null;
+  const echo = layoutEcho(liveEchoOps, painted, echoLine, stageACaret,
+    getLineCharX(stageACaret.lineIdx, stageACaret.charIdx), minCharForLine(stageACaret.lineIdx), echoFace, echoNow);
+  const caretX = echo.caretX;
+  const echoTop = Math.min(line.y0_bp, line.baseline_y_bp - anchor.font_size_bp * 0.92);
+  const echoHeight = Math.max(line.y1_bp, line.baseline_y_bp + anchor.font_size_bp * 0.3) - echoTop;
+  const ascentBp = anchor.font_ascent_bp && anchor.font_ascent_bp > 0
+    ? anchor.font_ascent_bp
+    : anchor.font_size_bp * 0.85;
+  const topOffsetBp = Math.max(ascentBp, anchor.font_size_bp * 0.84) + anchor.font_size_bp * 0.06;
+  const caretTopBp = line.baseline_y_bp - topOffsetBp;
+  const caretHeightBp = anchor.font_size_bp * 1.08;
+  const caretCenterY = line.baseline_y_bp - anchor.font_size_bp * 0.35;
   return (
     <div
-      ref={wrapRef}
-      data-pdf-control=""
       data-inplace-editor=""
-      onPointerDown={e => e.stopPropagation()}
-      onContextMenu={e => onContextMenu?.(e)}
-      style={{
-        left: `${(x0 / pageSize[0]) * 100}%`,
-        top: `${(alignedTopBp / pageSize[1]) * 100}%`,
-        width: `${((x1 - x0) / pageSize[0]) * 100}%`,
-        minHeight: `${(alignedHeightBp / pageSize[1]) * 100}%`,
-      }}
-      className="absolute z-20"
+      className="pointer-events-none absolute inset-0 z-20"
     >
-      {/* Floating Word/Notion Mini Format Bar (ONLY when text is selected) */}
-      {miniBar && (
-        <div
-          ref={miniBarRef}
-          style={{ left: miniBar.left, top: miniBar.top }}
-          onMouseDown={e => e.preventDefault()}
-          className="ui-pop-in absolute z-30 flex max-w-[calc(100vw-48px)] -translate-x-1/2 items-center gap-0.5 rounded-lg border border-border bg-popover/98 px-1.5 py-1 text-xs text-foreground shadow-lg"
+      {echo.visible && (
+        <svg
+          aria-hidden
+          data-turbo-echo={echo.runs.map(run => run.text).join("")}
+          viewBox={`0 0 ${pageSize[0]} ${pageSize[1]}`}
+          preserveAspectRatio="none"
+          className="pointer-events-none absolute inset-0 size-full"
         >
-          {([
-            ["bold", "粗体", Bold],
-            ["italic", "斜体", Italic],
-            ["underline", "下划线", Underline],
-            ["strike", "删除线", Strikethrough],
-          ] as const).map(([act, title, Icon]) => (
-            <button
-              key={act}
-              type="button"
-              title={title}
-              aria-label={title}
-              onMouseDown={e => e.preventDefault()}
-              onClick={() => applySelectionFormat(act)}
-              className="inline-flex size-6 cursor-pointer items-center justify-center rounded hover:bg-accent"
-            >
-              <Icon className="size-3.5" />
-            </button>
+          <rect x={echo.from} y={echoTop} width={echo.to - echo.from} height={echoHeight} fill="white" />
+          {echo.runs.map((run, i) => (
+            <text key={i} x={run.x} y={line.baseline_y_bp} textLength={run.width} lengthAdjust="spacingAndGlyphs"
+              fill="#111" style={{ font: echoFace.font, whiteSpace: "pre",
+                textDecoration: run.pending ? "underline dotted rgba(16,185,129,0.65)" : undefined }}>{run.text}</text>
           ))}
-          <span className="mx-0.5 h-4 w-px bg-border" />
-          {TEXT_COLORS.map(c => (
-            <button
-              key={c.name || "default"}
-              type="button"
-              title={c.label}
-              aria-label={c.label}
-              onMouseDown={e => e.preventDefault()}
-              onClick={() => applySelectionFormat({ color: c.name })}
-              className="inline-flex size-5 cursor-pointer items-center justify-center rounded-full hover:bg-accent"
-            >
-              <span
-                className={cn("size-3 rounded-full border", !c.hex && "border-border bg-foreground")}
-                style={c.hex ? { backgroundColor: c.hex, borderColor: c.hex } : undefined}
-              />
-            </button>
-          ))}
-          <span className="mx-0.5 h-4 w-px bg-border" />
-          <button
-            type="button"
-            title="清除样式"
-            aria-label="清除样式"
-            onMouseDown={e => e.preventDefault()}
-            onClick={() => applySelectionFormat("clear")}
-            className="inline-flex size-6 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
-          >
-            <RemoveFormatting className="size-3.5" />
-          </button>
-        </div>
+          {echo.suffixWidth > 0 && <text data-turbo-suffix="" x={caretX} y={line.baseline_y_bp} textLength={echo.suffixWidth}
+            lengthAdjust="spacingAndGlyphs" fill="#111" style={{ font: echoFace.font, whiteSpace: "pre" }}>{echo.suffix}</text>}
+        </svg>
       )}
-
-      {/* Paper-matched invisible contentEditable paragraph surface */}
+      {/* Pure-PDF native blinking caret, moved by transform so it glides between glyphs. */}
       <div
-        ref={editorRef}
-        contentEditable={!disabled}
-        suppressContentEditableWarning
-        spellCheck={false}
-        data-stage-b-prose=""
-        aria-label="段落原位编辑"
-        onInput={() => {
-          userEditedRef.current = true;
-          lastInputAtRef.current = Date.now();
-          if (isLineLockedRef.current) unwrapIfLineLocked(false);
-          checkOverflow();
-          scheduleCommit();
+        aria-hidden
+        data-stage-a-caret-visual=""
+        data-stage-a-char={echo.charIdx}
+        style={{
+          height: `${caretHeightBp * scale}px`,
+          transform: `translate3d(${caretX * scale - 1}px, ${caretTopBp * scale}px, 0)`,
+          transition: caretGlides ? CARET_GLIDE : "none",
         }}
-        onClick={handleChipClick}
-        onMouseUp={() => requestAnimationFrame(updateMiniBar)}
-        onKeyUp={() => requestAnimationFrame(updateMiniBar)}
-        onKeyDown={e => {
-          if (e.key === "Backspace" && anchor.prefix_text) {
-            const sel = window.getSelection();
-            const root = editorRef.current;
-            if (sel && sel.isCollapsed && root) {
-              const pfx = root.querySelector('[data-prefix="1"]');
-              if (pfx && ((sel.anchorNode === pfx.nextSibling && sel.anchorOffset === 0) || (sel.anchorNode === root && sel.anchorOffset <= 1))) {
-                e.preventDefault();
-                return;
-              }
-            }
+        className="pdf-caret pointer-events-none absolute top-0 left-0 w-[2px] rounded-full bg-brand shadow-[0_0_4px_rgba(5,150,105,0.3)]"
+      >{echoPending && <span key={liveEchoOps.at(-1)?.n} className="pdf-caret-ripple" />}</div>
+      <input
+        ref={stageAInputRef}
+        type="text"
+        aria-label="原位光标输入"
+        data-pdf-control=""
+        data-inplace-editor=""
+        data-stage-a-caret=""
+        value=""
+        readOnly={false}
+        onChange={e => {
+          const val = e.target.value;
+          const input = e.nativeEvent as InputEvent;
+          if (val && val === committedImeRef.current) {
+            committedImeRef.current = "";
+            return;
           }
+          if (val && !composingRef.current && !input.isComposing && input.inputType !== "insertCompositionText") {
+            handleEdit({ type: "insert", text: val });
+          }
+        }}
+        onCompositionStart={() => {
+          committedImeRef.current = "";
+          composingRef.current = true;
+        }}
+        onCompositionEnd={e => {
+          const committed = e.data;
+          composingRef.current = false;
+          committedImeRef.current = committed;
+          e.currentTarget.value = "";
+          if (committed) handleEdit({ type: "insert", text: committed });
+        }}
+        onPaste={e => {
+          e.preventDefault();
+          const text = e.clipboardData?.getData("text/plain") ?? "";
+          if (text) handleEdit({ type: "insert", text });
+        }}
+        onContextMenu={e => {
+          e.preventDefault();
+          e.stopPropagation();
+          onContextMenu(e, { x_bp: caretX, y_bp: caretCenterY });
+        }}
+        onKeyDown={e => {
+          if (composingRef.current || e.nativeEvent.isComposing) return;
+          committedImeRef.current = "";
           if (e.key === "Escape") {
             e.preventDefault();
             e.stopPropagation();
-            if (activeChip) { setActiveChip(null); return; }
-            flushCommit();
             onClose();
             return;
           }
-          if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          if (STAGE_A_NAV_KEYS.has(e.key)) {
             e.preventDefault();
-            e.stopPropagation();
-            flushCommit();
+            navigateStageA(e.key);
+            return;
+          }
+          if (e.key === "Backspace") {
+            e.preventDefault();
+            handleEdit({ type: "backspace" });
+            return;
+          }
+          if (e.key === "Delete") {
+            e.preventDefault();
+            handleEdit({ type: "delete" });
+            return;
+          }
+          if (Array.from(e.key).length === 1 && !e.ctrlKey && !e.metaKey && (!e.altKey || e.getModifierState("AltGraph"))) {
+            e.preventDefault();
+            handleEdit({ type: "insert", text: e.key });
           }
         }}
         style={{
-          fontFamily: '"Times New Roman", Times, Georgia, serif',
-          fontSize: `${anchor.font_size_bp * scale}px`,
-          lineHeight: `${lineHeightPx}px`,
-          minHeight: `${alignedHeightBp * scale}px`,
-          letterSpacing: isLineLocked ? undefined : letterSpacing,
-          fontWeight: anchor.font_weight === "bold" ? 700 : 400,
-          fontStyle: anchor.font_style === "italic" ? "italic" : "normal",
-          textIndent: !isLineLocked && anchor.first_line_indent_bp > 0.5 ? `${anchor.first_line_indent_bp * scale}px` : undefined,
-          textAlign: isLineLocked ? "left" : (anchor.text_align ?? "justify"),
-          textAlignLast: isLineLocked ? "left" : ((anchor.text_align ?? "justify") === "center" ? "center" : "left"),
-          caretColor: "var(--brand)",
+          left: `${(caretX / pageSize[0]) * 100}%`,
+          top: `${(caretTopBp / pageSize[1]) * 100}%`,
+          height: `${(caretHeightBp / pageSize[1]) * 100}%`,
         }}
-        className={cn(
-          "relative m-0 size-full bg-white p-0 text-[#111] whitespace-pre-wrap break-words outline-none select-text [&_sup]:leading-none [&_sub]:leading-none",
-          !isLineLocked && overflowing && "shadow-[0_4px_14px_rgba(0,0,0,0.08)]"
-        )}
+        className="pointer-events-none absolute w-[2px] border-0 bg-transparent p-0 opacity-0 outline-none"
       />
-
-      {/* Inline Chip Editor Card (when clicking a math / cite / ref chip) */}
-      {activeChip && chipAnchor && (
-        <div
-          ref={chipCardRef}
-          data-chip-editor=""
-          onPointerDown={e => e.stopPropagation()}
-          className="ui-pop-in absolute top-full left-0 z-30 mt-1.5 w-[min(25rem,calc(100vw-48px))] max-h-[calc(100vh-48px)] overflow-y-auto rounded-lg border border-border bg-popover p-3 text-xs text-foreground shadow-lg"
-        >
-          <div className="mb-2 flex items-center justify-between gap-2">
-            <span className="font-medium">
-              {activeChip.kind === "math" ? "编辑行内公式" : activeChip.kind === "cite" ? "编辑文献引文" : "编辑交叉引用"}
-            </span>
-            <Button type="button" size="icon" variant="ghost" className="size-6" aria-label="关闭芯片编辑" onClick={() => setActiveChip(null)}>
-              <X className="size-3.5" />
-            </Button>
-          </div>
-          {activeChip.kind === "math" && (
-            <VisualMathEditor anchor={chipAnchor} disabled={!!disabled} onSave={updateChipTex} />
-          )}
-          {activeChip.kind === "cite" && (
-            <CitationEditor anchor={chipAnchor} disabled={!!disabled} onSave={updateChipTex} />
-          )}
-          {activeChip.kind === "ref" && (
-            <CrossRefEditor
-              anchor={chipAnchor}
-              disabled={!!disabled}
-              onSave={({ replacement }) => updateChipTex(replacement)}
-              onJumpPage={onJumpPage}
-            />
-          )}
-        </div>
-      )}
     </div>
   );
 }

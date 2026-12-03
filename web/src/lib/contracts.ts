@@ -275,6 +275,16 @@ export interface Annotation extends Partial<Anchor>, Partial<Projection> {
   instruction?: string;
   status?: string;
   resolved?: boolean;
+  author?: string;
+  pdf_subtype?: "Highlight" | "Text" | "FreeText" | "Square" | "StrikeOut" | "Underline" | "Squiggly";
+  pdf_page?: number;
+  rect_bp?: BBox;
+}
+export interface ImportPdfAnnotationsResponse {
+  imported_count: number;
+  skipped_count: number;
+  annotations: Annotation[];
+  cancelled?: boolean;
 }
 export interface CheckpointEntry {
   id: string;

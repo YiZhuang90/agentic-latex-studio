@@ -1,5 +1,6 @@
 """Academic LaTeX export helpers: PDF, Diff PDF, arXiv/Journal ZIP, and Source ZIP."""
 from datetime import datetime
+from difflib import SequenceMatcher
 import hashlib
 import os
 from pathlib import Path
@@ -12,7 +13,9 @@ import zipfile
 
 from .compiler import probe
 from .log_parser import recorder_files
-from .synctex_engine import _scan_balanced_group, _strip_tex_comment, decode_source
+from .remarks import extract_human_remarks
+from .renderer import MUPDF_LOCK
+from .synctex_engine import SyncIndex, _scan_balanced_group, _strip_tex_comment, decode_source, normalize
 from .win_proc import retry_file_op, run_tool
 
 
@@ -469,6 +472,7 @@ def _compile_sanitized_pdf(
     *,
     strip_notes: bool,
     strip_lineno: bool,
+    annotate=None,
 ) -> bytes:
     executable = shutil.which("pdflatex")
     if not executable:
@@ -480,6 +484,7 @@ def _compile_sanitized_pdf(
     with tempfile.TemporaryDirectory(prefix="latex-studio-exp-pdf-") as td:
         work_root = Path(td)
         uses_bib = False
+        line_maps = {}
         for entry in project_root.rglob("*"):
             if not entry.is_file():
                 continue
@@ -492,13 +497,17 @@ def _compile_sanitized_pdf(
             dest.parent.mkdir(parents=True, exist_ok=True)
             if entry.suffix.lower() in (".tex", ".ltx"):
                 raw = retry_file_op(entry.read_bytes)
-                text, enc = decode_source(raw)
+                original, enc = decode_source(raw)
+                text = original
                 if _BIB_CMD_RE.search(text):
                     uses_bib = True
                 if strip_notes:
                     text = strip_note_macros(text)
                 if strip_lineno:
                     text = strip_lineno_options(text)
+                if annotate and original != text:
+                    matcher = SequenceMatcher(None, original.splitlines(), text.splitlines(), autojunk=False)
+                    line_maps[entry.resolve()] = matcher.get_opcodes()
                 dest.write_bytes(text.encode(enc, errors="replace"))
             else:
                 shutil.copy2(entry, dest)
@@ -506,6 +515,8 @@ def _compile_sanitized_pdf(
         work_main = work_root / rel_main
         cwd = work_main.parent
         argv = [executable, "-interaction=nonstopmode", security]
+        if annotate:
+            argv.append("-synctex=1")
         for name in ("disable-installer", "halt-on-error"):
             if name in flags:
                 argv.append(flags[name])
@@ -541,7 +552,132 @@ def _compile_sanitized_pdf(
                 tail = (res_n.stdout + res_n.stderr).decode(errors="replace")[-600:]
                 raise ValueError(f"清理后二次编译 PDF 失败：{tail.strip() or 'pdflatex 返回非零退出码'}")
 
-        return pdf_out.read_bytes()
+        data = pdf_out.read_bytes()
+        if not annotate:
+            return data
+
+        index = SyncIndex(work_main, work_main.with_suffix(".synctex.gz"), work_root)
+
+        def project(file, line, search):
+            source = Path(file or main_tex_path).resolve()
+            if not source.is_relative_to(project_root):
+                return {}
+            for _, first, last, new_first, new_last in line_maps.get(source, ()):
+                if first < line <= last:
+                    line = min(new_first + line - first, max(new_first + 1, new_last))
+                    break
+            return _export_forward(index, work_root / source.relative_to(project_root), line, search)
+
+        return annotate(data, project=project)
+
+
+def collect_pdf_remarks(main_tex_path: Path, project_root: Path) -> list[dict]:
+    return [remark for file in _collect_tex_tree(main_tex_path, project_root)
+            for remark in extract_human_remarks(decode_source(retry_file_op(file.read_bytes))[0], str(file))]
+
+
+def _export_forward(index, file, line, search=None):
+    if not line:
+        return {}
+    match = index.forward(file, line, search)
+    if match["rects_bp"]:
+        return match
+    # Standalone % remarks may have no SyncTeX node of their own.
+    lines = index.by_source_line.get(normalize(file or index.tex_path, index.source_root), {})
+    if lines:
+        nearest = min(lines, key=lambda target: (abs(target - line), target < line))
+        return index.forward(file, nearest)
+    return match
+
+
+def _write_standard_annotations(pdf_bytes, annotations, remarks, *, snapshot=None, project=None):
+    import pymupdf as fitz
+
+    if not (annotations or remarks):
+        return pdf_bytes
+    use_snapshot_geometry = project is None and snapshot is not None
+    if use_snapshot_geometry:
+        project = lambda file, line, search: _export_forward(snapshot.index, file, line, search)
+
+    with MUPDF_LOCK, fitz.open(stream=pdf_bytes, filetype="pdf") as document:
+        def locate(entry, search=""):
+            page = entry.get("page")
+            boxes = entry.get("rects_bp") or []
+            pinned = use_snapshot_geometry and entry.get("build_id") == snapshot.build_id
+            if boxes and page and 1 <= page <= document.page_count and (pinned or not project):
+                matrix = document[page - 1].derotation_matrix
+                return page, [fitz.Rect(x, y, x + w, y + h) * matrix for x, y, w, h in boxes]
+            focus = project(entry.get("tex_file") or entry.get("file"),
+                            entry.get("line") or entry.get("line_start"), search) if project else {}
+            page = focus.get("page")
+            if page and 1 <= page <= document.page_count:
+                return page, [fitz.Rect(x, y, x + w, y + h) for x, y, w, h in focus["rects_bp"]]
+            if search and len(search) <= 500:
+                for pdf_page in document:
+                    if found := pdf_page.search_for(search):
+                        return pdf_page.number + 1, found
+            return None, []
+
+        changed = False
+        for entry in annotations:
+            if entry.get("resolved") or entry.get("status") == "resolved":
+                continue
+            selected = entry.get("selected_text") or entry.get("search_text") or ""
+            region = entry.get("crop_box_bp")
+            subtype = entry.get("pdf_subtype")
+            sticky = subtype == "Text"
+            box = region or subtype in {"Square", "FreeText"} or not selected
+            number, rects = locate(entry, "" if box or sticky else selected)
+            if not rects:
+                continue
+            page = document[number - 1]
+            bounds = page.rect * page.derotation_matrix
+            comment = entry.get("comment") or entry.get("instruction") or ""
+            if sticky:
+                annot = page.add_text_annot(rects[0].tl, comment, icon="Comment")
+            elif box:
+                rect = rects[0]
+                original = region or (entry.get("rects_bp") or [None])[0]
+                if original and (not use_snapshot_geometry or entry.get("build_id") != snapshot.build_id):
+                    rect = fitz.Rect(rect.x0, rect.y0, rect.x0 + original[2], rect.y0 + original[3])
+                rect &= bounds
+                if rect.is_empty:
+                    continue
+                annot = page.add_rect_annot(rect)
+                annot.set_colors(stroke=(0.14, 0.62, 0.43))
+            else:
+                if 0 < len(selected) <= 500:
+                    matches = page.search_for(selected)
+                    # Prefer selectable text geometry near the SyncTeX location.
+                    nearby = [rect for rect in matches if any(
+                        rect.intersects(anchor + (-4, -4, 4, 4)) for anchor in rects
+                    )]
+                    if nearby:
+                        rects = nearby
+                clipped = [rect & bounds for rect in rects]
+                if not (clipped := [rect for rect in clipped if not rect.is_empty]):
+                    continue
+                annot = page.add_highlight_annot(clipped)
+                annot.set_colors(stroke=(1, 0.92, 0.47))
+                annot.set_opacity(0.45)
+            annot.set_info(title="Agentic LaTeX Studio", content=comment)
+            annot.update()
+            changed = True
+
+        for remark in remarks:
+            number, rects = locate(remark)
+            if not rects:
+                continue
+            page = document[number - 1]
+            bounds = page.rect * page.derotation_matrix
+            rect = rects[0]
+            point = fitz.Point(max(bounds.x0, min(rect.x0, bounds.x1 - 22)),
+                               max(bounds.y0, min(rect.y0, bounds.y1 - 22)))
+            annot = page.add_text_annot(point, remark["text"], icon="Comment")
+            annot.set_info(title="Agentic LaTeX Studio", content=remark["text"])
+            annot.update()
+            changed = True
+        return document.tobytes(no_new_id=True) if changed else pdf_bytes
 
 
 def export_pdf(
@@ -553,16 +689,26 @@ def export_pdf(
     strip_notes: bool = False,
     strip_lineno: bool = False,
     normal_pdf_bytes: bytes | None = None,
+    include_annotations: bool = False,
+    annotations=(),
+    remarks=(),
+    snapshot=None,
 ) -> dict:
     out = _resolve_output_path(output_path, project_root, project_name, "pdf")
     if strip_notes or strip_lineno:
+        def annotate(data, *, project):
+            return _write_standard_annotations(data, annotations, remarks, project=project)
+
         pdf_bytes = _compile_sanitized_pdf(
-            main_tex_path, project_root, strip_notes=strip_notes, strip_lineno=strip_lineno
+            main_tex_path, project_root, strip_notes=strip_notes, strip_lineno=strip_lineno,
+            annotate=annotate if include_annotations and (annotations or remarks) else None,
         )
     else:
         if not normal_pdf_bytes:
             raise ValueError("尚未生成当前文档的 PDF，请先编译文档后再导出")
         pdf_bytes = normal_pdf_bytes
+        if include_annotations:
+            pdf_bytes = _write_standard_annotations(pdf_bytes, annotations, remarks, snapshot=snapshot)
     _atomic_write_bytes(out, pdf_bytes)
     return {
         "status": "ok",
@@ -583,10 +729,16 @@ def export_diff_pdf(
     *,
     output_path: str | None = None,
     diff_pdf_bytes: bytes | None = None,
+    include_annotations: bool = False,
+    annotations=(),
+    remarks=(),
+    snapshot=None,
 ) -> dict:
     if not diff_pdf_bytes:
         raise ValueError("尚未生成 Diff 对比 PDF，请先切换到「对比」视图生成对比版本")
     out = _resolve_output_path(output_path, project_root, project_name, "diff_pdf")
+    if include_annotations:
+        diff_pdf_bytes = _write_standard_annotations(diff_pdf_bytes, annotations, remarks, snapshot=snapshot)
     _atomic_write_bytes(out, diff_pdf_bytes)
     return {
         "status": "ok",
