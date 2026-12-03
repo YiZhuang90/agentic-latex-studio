@@ -88,8 +88,8 @@ class Snapshot:
     outline: list
     index: SyncIndex
 
-    def forward(self, file=None, line=None, search_text=None):
-        match = self.index.forward(file, line, search_text)
+    def forward(self, file=None, line=None, search_text=None, *, source_overrides=None):
+        match = self.index.forward(file, line, search_text, source_overrides=source_overrides)
         page = match["page"]
         if not page or not 1 <= page <= len(self.page_sizes):
             return match
@@ -109,14 +109,16 @@ class Snapshot:
         match["rects_bp"] = [transform_rect(rotation, box) for box in match["rects_bp"]]
         return match
 
-    def inverse(self, page, x, y, rect=None, selected_text="", context_before="", context_after=""):
+    def inverse(self, page, x, y, rect=None, selected_text="", context_before="", context_after="",
+                *, source_overrides=None, live_word=None):
         _, derotation = self.page_matrices[page - 1]
         x, y = transform_point(derotation, x, y)
         raw_rect = transform_rect(derotation, rect) if rect else None
-        hint = selected_text or self.word_at(page, x, y)
+        hint = selected_text or (self.word_at(page, x, y) if live_word is None else live_word)
         result = self.index.inverse(
             page, x, y, raw_rect, hint,
             context_before=context_before, context_after=context_after,
+            source_overrides=source_overrides, live_layout=live_word is not None,
         )
         result["selected_text"] = selected_text
         return result

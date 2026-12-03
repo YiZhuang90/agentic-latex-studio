@@ -2598,21 +2598,22 @@ class SyncIndex:
             self._label_cache = labels
         return self._label_cache
 
-    def _get_macros(self, path, full_text):
+    def _get_macros(self, path, full_text, source_overrides=None):
         key = os.path.normcase(str(path))
-        cached = self._macros_cache.get(key)
+        cached = self._macros_cache.get(key) if not source_overrides else None
         if cached is not None:
             return cached
         macros = dict(_DEFAULT_MATH_MACROS)
         try:
             main_resolved = self.tex_path.resolve()
             if main_resolved != path.resolve() and main_resolved.is_file():
-                main_text, _ = decode_source(main_resolved.read_bytes())
+                main_text, _ = decode_source(_source_bytes(main_resolved, source_overrides))
                 macros.update(extract_math_macros(main_text))
         except OSError:
             pass
         macros.update(extract_math_macros(full_text))
-        self._macros_cache[key] = macros
+        if not source_overrides:
+            self._macros_cache[key] = macros
         return macros
 
     def parse(self, lines):
@@ -2683,9 +2684,10 @@ class SyncIndex:
                 fields.setdefault(key, value.strip())
         return fields
 
-    def forward(self, file=None, line=None, search_text=None):
+    def forward(self, file=None, line=None, search_text=None, *, source_overrides=None):
         path = normalize(file or self.tex_path, self.source_root)
-        lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines() if search_text or line else []
+        lines = (_source_bytes(Path(path), source_overrides).decode("utf-8", errors="replace").splitlines()
+                 if search_text or line else [])
         match = locate_text(lines, search_text, line) if search_text else None
         if not match and not line:
             return {"page": None, "rects_bp": [], "resolved_line_range": None, "matched_snippet": ""}
@@ -2708,7 +2710,8 @@ class SyncIndex:
         return {"page": page, "rects_bp": [list(rect) for rect in rects], "resolved_line_range": [start, end],
                 "matched_snippet": "\n".join(lines[start - 1:end])[:1200]}
 
-    def inverse(self, page, x, y, rect=None, selected_text="", context_before="", context_after=""):
+    def inverse(self, page, x, y, rect=None, selected_text="", context_before="", context_after="",
+                *, source_overrides=None, live_layout=False):
         def distance(node):
             left, top, width, height = node[3]
             dx = max(left - x, 0, x - left - width)
@@ -2773,12 +2776,12 @@ class SyncIndex:
             start = end = int(fields["Line"])
             confidence = 0.75
         path = Path(file)
-        raw = path.read_bytes()
+        raw = _source_bytes(path, source_overrides)
         full_text, encoding_used = decode_source(raw)
         lines = [line.removesuffix("\r") for line in full_text.split("\n")]
         bib_map = self._get_bib_map()
         label_map = self._get_label_map()
-        macros = self._get_macros(path, full_text)
+        macros = self._get_macros(path, full_text, source_overrides)
         has_selection = bool(selected_text and selected_text.strip())
         is_tall_box = bool(rect and rect[3] > 22 and not has_selection)
         match = (
@@ -2790,20 +2793,20 @@ class SyncIndex:
             if (has_selection and not (rect_hit and is_tall_box))
             else None
         )
-        if has_selection and path.suffix.lower() == ".bbl" and (not match or match[2] < 1):
-            # Generated bibliography can overlap chapter text; disambiguate nearby source files.
+        if has_selection and (live_layout or path.suffix.lower() == ".bbl") and (not match or match[2] < 1):
+            # Reflow and generated bibliography can put the rendered text over another file's old nodes.
             candidates = sorted(sources.values(), key=distance)
             for _, candidate, nearby_line, _, _ in candidates:
                 other = Path(candidate)
                 if other == path or other.suffix.lower() not in (".tex", ".ltx", ".bib"):
                     continue
                 try:
-                    other_raw = other.read_bytes()
+                    other_raw = _source_bytes(other, source_overrides)
                 except OSError:
                     continue
                 other_text, other_encoding = decode_source(other_raw)
                 other_lines = [line.removesuffix("\r") for line in other_text.split("\n")]
-                other_macros = self._get_macros(other, other_text)
+                other_macros = self._get_macros(other, other_text, source_overrides)
                 refined = locate_text(
                     other_lines, selected_text, nearby_line,
                     bib_map=bib_map, macros=other_macros, label_map=label_map,
@@ -2828,7 +2831,7 @@ class SyncIndex:
             match_line_text = lines[match[0] - 1] if 1 <= match[0] <= len(lines) else ""
             is_preamble_hit = bool(_PREAMBLE_META_CMD_RE.search(match_line_text))
             far_boilerplate = near_boilerplate_env and is_env_label_query and abs(match[0] - start) > 5
-            if path.suffix.lower() != Path(file).suffix.lower():
+            if path != Path(file) or live_layout:
                 accept_match = True
             elif not rect_hit or abs(match[0] - start) <= 8:
                 accept_match = not far_boilerplate
@@ -2983,7 +2986,15 @@ def _build_char_xs_bp(line_info: dict) -> list[float]:
     return [round(lx0 + step * i, 2) for i in range(n + 1)]
 
 
+def _source_bytes(path, overrides):
+    if overrides and (resolved := path.resolve()) in overrides:
+        return overrides[resolved]
+    return path.read_bytes()
+
+
 def pdf_line_metric(line):
+    if "metric" in line:
+        return line["metric"]
     x0, y0, x1, y1 = line["bbox"]
     return {
         "text": line["text"], "x0_bp": round(x0, 2), "x1_bp": round(x1, 2),
@@ -2991,6 +3002,26 @@ def pdf_line_metric(line):
         "baseline_y_bp": round(line["baseline_y"], 2), "width_bp": round(max(0.0, x1 - x0), 2),
         "char_xs_bp": _build_char_xs_bp(line),
     }
+
+
+def _split_margin_lines(lines, pw, ph, body_x0, body_x1):
+    prose_lines, margin_lines = [], []
+    for ln in lines:
+        x0, y0, x1, y1 = ln["bbox"]
+        txt = ln["text"]
+        is_digits = bool(re.fullmatch(r"\d{1,4}", txt))
+        is_lineno = is_digits and (x1 <= body_x0 + 4.0 or x0 >= body_x1 - 4.0)
+        is_top_pagenum = is_digits and y1 < 56.0
+        is_bot_pagenum = is_digits and y0 > ph - 115.0 and abs((x0 + x1) * 0.5 - pw * 0.5) < 40.0
+        is_running_hdr = is_top_pagenum or is_bot_pagenum or (
+            (y1 < 50.0 or y0 > ph - 38.0)
+            and len(txt) < 60
+            and (x1 - x0) < pw * 0.65
+            and not re.match(r"^(?:fig|table)\b", txt, re.I)
+        )
+        (margin_lines if is_lineno or is_running_hdr else prose_lines).append(ln)
+    prose_lines.sort(key=lambda item: (round(item["baseline_y"], 1), item["bbox"][0]))
+    return prose_lines, margin_lines
 
 
 def _extract_pdf_lines_fast(pdf_bytes: bytes, page_num: int) -> tuple[list[dict], list[dict], float, float, float, float]:
@@ -3087,27 +3118,7 @@ def _extract_pdf_lines_fast(pdf_bytes: bytes, page_num: int) -> tuple[list[dict]
     body_x0 = min(wide_x0s) if wide_x0s else pw * 0.10
     body_x1 = max(wide_x1s) if wide_x1s else pw * 0.90
 
-    prose_lines: list[dict] = []
-    margin_lines: list[dict] = []
-    for ln in raw_lines:
-        x0, y0, x1, y1 = ln["bbox"]
-        txt = ln["text"]
-        is_digits = bool(re.fullmatch(r"\d{1,4}", txt))
-        is_lineno = is_digits and (x1 <= body_x0 + 4.0 or x0 >= body_x1 - 4.0)
-        is_top_pagenum = is_digits and y1 < 56.0
-        is_bot_pagenum = is_digits and y0 > ph - 115.0 and abs((x0 + x1) * 0.5 - pw * 0.5) < 40.0
-        is_running_hdr = is_top_pagenum or is_bot_pagenum or (
-            (y1 < 50.0 or y0 > ph - 38.0)
-            and len(txt) < 60
-            and (x1 - x0) < pw * 0.65
-            and not re.match(r"^(?:fig|table)\b", txt, re.I)
-        )
-        if is_lineno or is_running_hdr:
-            margin_lines.append(ln)
-        else:
-            prose_lines.append(ln)
-
-    prose_lines.sort(key=lambda item: (round(item["baseline_y"], 1), item["bbox"][0]))
+    prose_lines, margin_lines = _split_margin_lines(raw_lines, pw, ph, body_x0, body_x1)
 
     # Merge same-baseline horizontal segments split by \quad / \enspace (e.g. "1" + "Introduction" in article)
     merged: list[dict] = []
@@ -3530,6 +3541,8 @@ def _word_at_x(line_info: dict, x_bp: float) -> tuple[str, int]:
         cursor += len(stxt)
     if not found:
         best_offset = len(full_txt)
+    if line_info.get("metric") and (positions := line_info["metric"]["char_xs_bp"]):
+        best_offset = min(range(len(positions)), key=lambda i: abs(positions[i] - x_bp))
     best_offset = max(0, min(len(full_txt), best_offset))
 
     # Extract word around best_offset
@@ -3542,6 +3555,21 @@ def _word_at_x(line_info: dict, x_bp: float) -> tuple[str, int]:
     return full_txt[lo:hi].strip(".,;:()[]{}"), best_offset
 
 
+def _turbo_line(metric):
+    bbox = [metric["x0_bp"], metric["y0_bp"], metric["x1_bp"], metric["y1_bp"]]
+    return {"bbox": bbox, "text": metric["text"], "baseline_y": metric["baseline_y_bp"],
+            "font_size": max(8.0, bbox[3] - bbox[1]), "spans": [], "metric": metric}
+
+
+def turbo_word_at(lines, x, y):
+    hits = [line for line in lines if line["y0_bp"] - 2 <= y <= line["y1_bp"] + 2
+            and line["x0_bp"] - 3 <= x <= line["x1_bp"] + 3]
+    if not hits:
+        return ""
+    nearest = min(hits, key=lambda line: abs((line["y0_bp"] + line["y1_bp"]) / 2 - y))
+    return _word_at_x(_turbo_line(nearest), x)[0]
+
+
 def resolve_paragraph_edit_anchor(
     snapshot,
     page: int,
@@ -3550,9 +3578,23 @@ def resolve_paragraph_edit_anchor(
     clicked_word: str,
     project_root: Path,
     main_tex_path: Path,
+    *,
+    source_overrides=None,
+    live_lines=None,
 ) -> dict:
     """Resolve a single PDF click into a paragraph-level Word-like in-place editing anchor (< 50 ms)."""
-    prose_lines, margin_lines, pw, ph, body_x0, body_x1 = _extract_pdf_lines_fast(snapshot.pdf, page)
+    if live_lines is None:
+        prose_lines, margin_lines, _, _, body_x0, body_x1 = _extract_pdf_lines_fast(snapshot.pdf, page)
+    else:
+        pw, ph = snapshot.page_sizes[page - 1]
+        lines = [_turbo_line(line) for line in live_lines if line["text"].strip()]
+        wide = [ln["bbox"] for ln in lines if ln["bbox"][2] - ln["bbox"][0] >= pw * 0.35 and len(ln["text"]) >= 20]
+        body_x0 = min((box[0] for box in wide), default=pw * 0.10)
+        body_x1 = max((box[2] for box in wide), default=pw * 0.90)
+        prose_lines, margin_lines = _split_margin_lines(lines, pw, ph, body_x0, body_x1)
+        if not wide and prose_lines:
+            body_x0 = min(ln["bbox"][0] for ln in prose_lines)
+            body_x1 = max(ln["bbox"][2] for ln in prose_lines)
 
     def reject(reason: str, file_str: str = "", line_no: int = 1) -> dict:
         return {
@@ -3601,7 +3643,7 @@ def resolve_paragraph_edit_anchor(
     best_dist = 1e9
     for idx, ln in enumerate(prose_lines):
         lx0, ly0, lx1, ly1 = ln["bbox"]
-        if (lx0 - 6.0) <= x_bp <= (lx1 + 6.0) and (ly0 - 4.0) <= y_bp <= (ly1 + 4.0):
+        if live_lines is None and (lx0 - 6.0) <= x_bp <= (lx1 + 6.0) and (ly0 - 4.0) <= y_bp <= (ly1 + 4.0):
             clicked_idx = idx
             break
         dy = 0.0 if ly0 <= y_bp <= ly1 else min(abs(y_bp - ly0), abs(y_bp - ly1))
@@ -3625,10 +3667,11 @@ def resolve_paragraph_edit_anchor(
     char_in_line = 0
     if clicked_line is not None:
         inferred_word, char_in_line = _word_at_x(clicked_line, x_bp)
-    query_word = (clicked_word or "").strip() or inferred_word
+    query_word = (inferred_word if live_lines is not None else "") or (clicked_word or "").strip() or inferred_word
 
     # 3. SyncTeX inverse lookup
-    inv = snapshot.index.inverse(page, x_bp, y_bp, None, query_word)
+    inv = snapshot.index.inverse(page, x_bp, y_bp, None, query_word,
+                                 source_overrides=source_overrides, live_layout=live_lines is not None)
     root = Path(project_root).resolve()
     main_path = Path(main_tex_path).resolve()
     raw_file = Path(inv["file"]).resolve()
@@ -3642,7 +3685,7 @@ def resolve_paragraph_edit_anchor(
     ):
         return reject("此处位于只读模板或外部文件，无法原地编辑", str(target_file), int(inv.get("line_start") or 1))
 
-    raw_bytes = target_file.read_bytes()
+    raw_bytes = _source_bytes(target_file, source_overrides)
     source_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     full_text, encoding = decode_source(raw_bytes)
     lines = [ln.removesuffix("\r") for ln in full_text.split("\n")]
@@ -3958,7 +4001,7 @@ def resolve_paragraph_edit_anchor(
 
     prefix_len_lines = sum(len(para_lines[k]["text"]) + 1 for k in range(clicked_line_index))
     caret_text_offset = max(0, prefix_len_lines + clicked_char_in_line)
-    if clicked_word and clicked_word.strip():
+    if live_lines is None and clicked_word and clicked_word.strip():
         cw = clicked_word.strip()
         best_pos = None
         pos = 0

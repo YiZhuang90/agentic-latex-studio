@@ -22,6 +22,10 @@ const EN_MAP: Record<string, string> = {
   // Header & navigation
   "选择项目 .tex 文件": "Select project .tex file",
   "Turbo 实时引擎已启用": "Turbo live engine active",
+  "已撤销": "Undone",
+  "已重做": "Redone",
+  "没有可撤销的记录": "Nothing to undo",
+  "没有可重做的记录": "Nothing to redo",
   "打开其他项目…": "Open another project…",
   "新建论文项目…": "New paper project…",
   "手动输入 .tex 路径…": "Enter .tex path manually…",

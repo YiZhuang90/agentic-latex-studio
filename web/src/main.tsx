@@ -114,7 +114,7 @@ const emptyWords: Word[] = [];
 const utf8 = new TextEncoder();
 const turboPageKey = (path: string, page: number) => `${path}:${page}`;
 
-type TurboPageFrame = { image: HTMLImageElement; seq: number; build: string; revision: number; words: Word[] };
+type TurboPageFrame = { image: HTMLImageElement; words: Word[] };
 type TurboDraft = {
   id: number;
   document: string;
@@ -131,6 +131,7 @@ type TurboDraft = {
   visualTex: string;
   seq: number;
   queued: boolean;
+  discrete?: boolean;
   failed?: boolean;
   fallback?: { caret: PdfCaret; actions: StageAEdit[] };
   preview?: { tex: string; frame: TurboEditFrameResponse };
@@ -344,7 +345,7 @@ function Studio() {
   const latest = useRef<StudioState | undefined>(undefined);
   const [ready, setReady] = useState(false);
   const [capabilities, setCapabilities] = useState({ message: false, context: false, links: false });
-  const [feedback, setFeedback] = useState<{ text: string; error?: boolean; warning?: boolean }>();
+  const [feedback, setFeedback] = useState<{ text: string; error?: boolean; warning?: boolean; history?: boolean }>();
   const [bubbleOpen, setBubbleOpen] = useState(false);
   const [working, setWorking] = useState(false);
   const [browsing, setBrowsing] = useState(false);
@@ -420,6 +421,7 @@ function Studio() {
   const turboPageSeq = useRef(new Map<string, number>());
   const turboDraft = useRef<TurboDraft | null>(null);
   const turboSelection = useRef<{ id: number; text: string } | null>(null);
+  const historyPending = useRef(0);
   const [turboFrames, setTurboFrames] = useState<Record<string, TurboPageFrame>>({});
   const prefetchedParaRef = useRef<{
     reqId: number;
@@ -585,6 +587,12 @@ function Studio() {
     if (prev && next.state_seq < prev.state_seq) return;
     const prevBuildId = prev?.active_doc?.build_id;
     const nextBuildId = next.active_doc?.build_id;
+    if (prev?.active_doc?.tex_path !== next.active_doc?.tex_path ||
+        prev?.active_doc?.doc_mode !== next.active_doc?.doc_mode ||
+        prev?.active_doc?.show_remarks !== next.active_doc?.show_remarks ||
+        (nextBuildId && nextBuildId !== prevBuildId && !next.active_doc?.turbo_preserve_preview)) {
+      clearTurboPreview();
+    }
     if (prevBuildId !== nextBuildId) {
       scheduler.setView(nextBuildId ?? null, motion.current);
     }
@@ -951,7 +959,7 @@ function Studio() {
 
   useEffect(() => {
     if (!feedback || feedback.error || feedback.warning || bubbleOpen) return;
-    const timer = window.setTimeout(() => setFeedback(undefined), 4800);
+    const timer = window.setTimeout(() => setFeedback(undefined), feedback.history ? 2200 : 4800);
     return () => window.clearTimeout(timer);
   }, [feedback, bubbleOpen]);
 
@@ -1218,8 +1226,9 @@ function Studio() {
 
   function compileCurrent(clean = false) {
     if (!doc) return;
-    compile(doc.doc_mode === "diff" ? { tex_path: doc.tex_path, doc_mode: "diff", full_clean: clean }
-      : { tex_path: doc.tex_path, full_clean: clean });
+    clearTurboPreview();
+    compile(doc.doc_mode === "diff" ? { tex_path: doc.tex_path, doc_mode: "diff", full_clean: clean, recompile: true }
+      : { tex_path: doc.tex_path, full_clean: clean, recompile: true });
   }
 
   async function jumpSource(anchor: Anchor) {
@@ -1422,50 +1431,148 @@ function Studio() {
     turboChain.current = turboChain.current.then(task).catch(error => report(error, t("直接修改失败")));
   }
 
+  function clearTurboPreview() {
+    turboPageSeq.current.clear();
+    setTurboFrames(prev => Object.keys(prev).length ? {} : prev);
+    const draft = turboDraft.current;
+    turboDraft.current = null;
+    if (draft) setInPlacePara(prev => prev?.id === draft.id ? undefined : prev);
+  }
+
   function markTurboEdit(document: string, page: number) {
     const seq = ++turboSeq.current;
     turboPageSeq.current.set(turboPageKey(document, page), seq);
     return seq;
   }
 
-  async function requestTurbo(document: string, page: number, file: string, sha: string,
-                              edit: Record<string, unknown>): Promise<TurboEditFrameResponse> {
-    try {
-      return await scheduler.call<TurboEditFrameResponse>(tool.action, {
-        action: "turbo_edit_frame", tex_path: document, file, page, source_sha256: sha, include_text: true, ...edit,
-      });
-    } catch (error) {
-      return { ok: false, error: error instanceof Error ? error.message : String(error) };
-    }
+  function traceTurbo(mode: string, reason: string, server_ms: number | undefined, started: number, page: number) {
+    console.debug("[turbo-trace]", { mode, reason, server_ms: server_ms ?? null,
+      e2e_ms: Math.round(performance.now() - started), page });
   }
 
-  function presentTurbo(document: string, page: number, seq: number, frame: TurboEditFrameResponse,
-                        onPaint?: () => void) {
+  async function requestTurbo(document: string, page: number, file: string, sha: string,
+                              edit: Record<string, unknown>, typing = false): Promise<TurboEditFrameResponse> {
+    const started = performance.now();
+    let frame: TurboEditFrameResponse;
+    try {
+      frame = await scheduler.call<TurboEditFrameResponse>(tool.action, {
+        action: "turbo_edit_frame", tex_path: document, file, page, source_sha256: sha, include_text: true, typing, ...edit,
+      });
+    } catch (error) {
+      frame = { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+    traceTurbo(frame.ok ? "turbo" : "fallback", frame.ok ? (typing ? "typing" : "format or replace")
+      : frame.error ?? "engine unavailable", frame.elapsed_ms, started, page);
+    return frame;
+  }
+
+  async function presentTurbo(document: string, page: number, seq: number, frame: TurboEditFrameResponse,
+                              onPaint?: () => void) {
     const key = turboPageKey(document, page);
-    const build = latest.current?.active_doc?.build_id;
-    if (!build || !frame.png_b64 || frame.turbo_revision === undefined || turboPageSeq.current.get(key) !== seq) return;
-    const revision = frame.turbo_revision;
+    if (!frame.png_b64 || turboPageSeq.current.get(key) !== seq) return;
     const image = new Image();
     image.src = `data:image/png;base64,${frame.png_b64}`;
-    void image.decode().then(() => {
+    try {
+      await image.decode();
       const active = latest.current?.active_doc;
       if (active?.tex_path !== document || active.doc_mode !== "normal" || active.show_remarks || turboPageSeq.current.get(key) !== seq) return;
       const words = turboWords(frame.text_lines ?? []);
       setTurboFrames(prev => turboPageSeq.current.get(key) === seq
-        ? { ...prev, [key]: { image, build, seq, revision, words } } : prev);
+        ? { ...prev, [key]: { image, words } } : prev);
       onPaint?.();
-    }).catch(error => report(error, t("读取预览失败", "Could not decode preview")));
+    } catch (error) {
+      report(error, t("读取预览失败", "Could not decode preview"));
+    }
   }
 
-  async function persistTurboFallback(document: string, file: string, span: [number, number], sha: string,
+  function applyHistory(action: "undo" | "redo", stageA: boolean) {
+    const active = latest.current?.active_doc;
+    if (!active || operation.current) return;
+    const target = page;
+    const size = active.page_sizes_bp?.[target - 1];
+    const dpi = size ? Math.max(1, Math.min(1200, Math.round(72 * base * zoom * window.devicePixelRatio / size[0]))) : 144;
+    historyPending.current++;
+    queueTurbo(async () => {
+      try {
+        await inPlaceChain.current;
+        if (latest.current?.active_doc?.tex_path !== active.tex_path) return;
+        const previous = turboDraft.current;
+        const line = previous?.anchor.pdf_lines?.[previous.caret.lineIdx];
+        const result = await scheduler.call<StudioState | TurboEditFrameResponse>(tool.action, {
+          action, tex_path: active.tex_path, doc_mode: active.doc_mode, page: target, dpi,
+        });
+        if (latest.current?.active_doc?.tex_path !== active.tex_path) return;
+        if ("reason" in result && result.reason === "empty_history") {
+          setFeedback({ text: t(action === "undo" ? "没有可撤销的记录" : "没有可重做的记录"), history: true });
+          return;
+        }
+        const next = extractStudioState(result);
+        turboDraft.current = null;
+        inPlaceLiveRef.current = null;
+        inPlaceSeq.current++;
+        setInPlacePara(undefined);
+        setGrounded(undefined);
+        if (next) publish(next);
+        else if ("png_b64" in result && result.png_b64) {
+          const renderedPage = result.page ?? target;
+          await presentTurbo(active.tex_path, renderedPage, markTurboEdit(active.tex_path, renderedPage), result);
+          if (stageA && interactionMode === "edit" && inPlacePara?.page === renderedPage) {
+            const x = line?.char_xs_bp?.[previous?.caret.charIdx ?? 0] ?? inPlacePara.x_bp;
+            const y = line ? (line.y0_bp + line.y1_bp) / 2 : inPlacePara.y_bp;
+            const distance = (metric: PdfLineMetric) =>
+              Math.abs((metric.y0_bp + metric.y1_bp) / 2 - y) + Math.max(metric.x0_bp - x, x - metric.x1_bp, 0);
+            const nearest = result.text_lines?.reduce<PdfLineMetric | undefined>((best, metric) =>
+              !best || distance(metric) < distance(best) ? metric : best, undefined);
+            handleClickProse({ page: renderedPage, clicked_word: "",
+              x_bp: nearest ? Math.max(nearest.x0_bp, Math.min(x, nearest.x1_bp)) : x,
+              y_bp: nearest ? (nearest.y0_bp + nearest.y1_bp) / 2 : y });
+          }
+        }
+        setBubbleOpen(false);
+        setFeedback({ text: t(action === "undo" ? "已撤销" : "已重做"), history: true });
+      } finally {
+        historyPending.current--;
+      }
+    });
+  }
+
+  useEffect(() => {
+    function shortcut(event: KeyboardEvent) {
+      const key = event.key.toLowerCase();
+      if (event.defaultPrevented || event.isComposing || event.altKey ||
+          !(event.ctrlKey || event.metaKey) || (key !== "z" && key !== "y")) return;
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      const stageA = !!target?.matches("[data-stage-a-caret]");
+      if (!stageA && target?.closest("input, textarea, [role=dialog] [contenteditable]")) return;
+      if (!latest.current?.active_doc) return;
+      event.preventDefault();
+      applyHistory(key === "y" || event.shiftKey ? "redo" : "undo", stageA);
+    }
+    window.addEventListener("keydown", shortcut);
+    return () => window.removeEventListener("keydown", shortcut);
+  }, [page, base, zoom, inPlacePara, interactionMode, lang]);
+
+  async function persistTurboFallback(document: string, page: number, file: string, span: [number, number], sha: string,
                                       original: string, replacement: string) {
     if (original === replacement) return;
-    const result = await scheduler.call<Record<string, unknown>>(tool.directEdit, {
+    const result = await tracedDirectEdit(page, "Turbo frame failed", {
       tex_path: document, target_file: file, source_sha256: sha, edit_span: span,
       original_snippet: original, replacement, show_remarks: false,
     });
     const next = extractStudioState(result);
     if (next && latest.current?.active_doc?.tex_path === document) publish(next);
+  }
+
+  async function tracedDirectEdit(page: number, reason: string, args: Record<string, unknown>) {
+    const started = performance.now();
+    try {
+      const result = await scheduler.call<Record<string, unknown>>(tool.directEdit, { page, ...args });
+      traceTurbo("pdflatex", reason, typeof result.elapsed_ms === "number" ? result.elapsed_ms : undefined, started, page);
+      return result;
+    } catch (error) {
+      traceTurbo("pdflatex", error instanceof Error ? error.message : String(error), undefined, started, page);
+      throw error;
+    }
   }
 
   function newTurboDraft(id: number, document: string, page: number, anchor: ParagraphEditAnchor) {
@@ -1523,7 +1630,8 @@ function Studio() {
         while (draft.sent !== draft.desired) {
           const tex = draft.desired;
           const edit = turboByteDelta(draft.sent, tex, draft.byteStart);
-          const frame = await requestTurbo(draft.document, draft.page, file, draft.sha, edit);
+          const frame = await requestTurbo(draft.document, draft.page, file, draft.sha, edit, !draft.discrete);
+          draft.discrete = false;
           if (frame.ok || frame.edit_applied) {
             draft.sent = tex;
             draft.sha = frame.source_sha256 ?? draft.sha;
@@ -1538,7 +1646,7 @@ function Studio() {
             }
             const key = turboPageKey(draft.document, draft.page);
             if (turboPageSeq.current.get(key) === draft.seq) turboPageSeq.current.delete(key);
-            await persistTurboFallback(draft.document, file, draft.span, draft.sha, draft.sent, remaining);
+            await persistTurboFallback(draft.document, draft.page, file, draft.span, draft.sha, draft.sent, remaining);
             if (frame.error) throw new Error(frame.error);
             break;
           }
@@ -1570,6 +1678,7 @@ function Studio() {
   }
 
   function editStageA(id: number, action: StageAEdit, caret: PdfCaret) {
+    if (historyPending.current) return true;
     const draft = turboDraft.current;
     if (!draft || draft.id !== id || draft.failed) return false;
     if (draft.fallback) {
@@ -1625,7 +1734,7 @@ function Studio() {
         else {
           const key = turboPageKey(current.document, current.page);
           if (turboPageSeq.current.get(key) === seq) turboPageSeq.current.delete(key);
-          if (!frame.edit_applied) await persistTurboFallback(current.document, anchor.file, targetSpan, anchor.source_sha256, originSnippet, replacement);
+          if (!frame.edit_applied) await persistTurboFallback(current.document, current.page, anchor.file, targetSpan, anchor.source_sha256, originSnippet, replacement);
           else if (frame.error) throw new Error(frame.error);
         }
       });
@@ -1678,7 +1787,8 @@ function Studio() {
 
     void run("直接修改失败", async () => {
       try {
-        const res = await scheduler.call<Record<string, unknown>>(tool.directEdit, {
+        const res = await tracedDirectEdit(current.page,
+          showRemarks ? "remarks mode" : !turboAvailable ? "engine unavailable" : "edit requires a full build", {
           tex_path: current.document,
           target_file: anchor.file,
           source_sha256: anchor.source_sha256,
@@ -1761,6 +1871,7 @@ function Studio() {
         setInPlacePara({ id, page: current.page, x_bp: x + w / 2, y_bp: y + h / 2, anchor: pa });
         turboDraft.current = draft;
         draft.cursor = cursor;
+        draft.discrete = true;
         draft.desired = spliced.nextTex;
         draft.seq = markTurboEdit(current.document, current.page);
         pumpTurboDraft(draft);
@@ -1893,12 +2004,12 @@ function Studio() {
   useEffect(() => {
     if (!hasNotice || noticePhase === "hidden" || noticeHover || bubbleOpen || loadingSelection) return;
     if (noticePhase === "visible") {
-      const timer = window.setTimeout(() => setNoticePhase("fading"), 10_000);
+      const timer = window.setTimeout(() => setNoticePhase("fading"), feedback?.history ? 1800 : 10_000);
       return () => window.clearTimeout(timer);
     }
     const hideTimer = window.setTimeout(() => setNoticePhase("hidden"), 300);
     return () => window.clearTimeout(hideTimer);
-  }, [hasNotice, noticePhase, noticeHover, bubbleOpen, loadingSelection, noticeEpoch]);
+  }, [hasNotice, noticePhase, noticeHover, bubbleOpen, loadingSelection, noticeEpoch, feedback?.history]);
   const showNoticePill = hasNotice && noticePhase !== "hidden";
   const canInitEmptyOpenDir = Boolean(
     feedback?.error
@@ -1978,6 +2089,7 @@ function Studio() {
     setExportError("");
     setExportResult(undefined);
     try {
+      await turboChain.current;
       const stripNotes = exportMode === "pdf" ? exportPdfStripNotes : exportMode === "arxiv_zip" ? exportArxivClean : false;
       const stripComments = exportMode === "arxiv_zip" ? exportArxivClean : false;
       const stripLineno = (exportMode === "pdf" || exportMode === "arxiv_zip") ? exportStripLineno : false;
@@ -2142,7 +2254,7 @@ function Studio() {
   function runActionState(errMsg: string, args: Record<string, unknown>, okMsg?: string) {
     if (!doc) return;
     void run(errMsg, async () => {
-      const res = await scheduler.call<unknown>(tool.action, { tex_path: doc.tex_path, ...args });
+      const res = await scheduler.call<unknown>(tool.action, { tex_path: doc.tex_path, page, ...args });
       const nextState = extractStudioState(res);
       if (nextState) publish(nextState);
       if (okMsg) setFeedback({ text: okMsg });
@@ -2229,26 +2341,6 @@ function Studio() {
     setActiveRemark(undefined);
     setGrounded(undefined);
     setSelectedFigureId(undefined);
-    const live = turboDraft.current;
-    const visibleFrame = turboFrames[turboPageKey(doc.tex_path, info.page)];
-    if (turboEnabled && visibleFrame && (doc.turbo_revision ?? 0) < visibleFrame.revision &&
-        live?.document === doc.tex_path && live.page === info.page && !live.queued) {
-      const lines = live.anchor.pdf_lines ?? [];
-      const lineIdx = lines.findIndex(line => info.y_bp >= line.y0_bp && info.y_bp <= line.y1_bp &&
-        info.x_bp >= line.x0_bp - 3 && info.x_bp <= line.x1_bp + 3);
-      const xs = lines[lineIdx]?.char_xs_bp;
-      if (xs?.length && live.visualTex === live.desired && live.sha === inPlaceLiveRef.current?.sha) {
-        const charIdx = xs.reduce((nearest, x, i) => Math.abs(x - info.x_bp) < Math.abs(xs[nearest] - info.x_bp) ? i : nearest, 0);
-        live.caret = { lineIdx, charIdx };
-        live.cursor = live.matches.find(match => sameCaret(match.caret, live.caret))?.cursor;
-        const caretOffset = lines.slice(0, lineIdx).reduce((n, line) => n + Array.from(line.text).length + 1, 0);
-        live.anchor = { ...live.anchor, clicked_line_index: lineIdx, clicked_char_in_line: charIdx, caret_text_offset: caretOffset + charIdx };
-        live.id = ++inPlaceSeq.current;
-        setInPlaceSync("idle");
-        setInPlacePara({ id: live.id, ...info, anchor: live.anchor, turboCaret: live.caret });
-        return;
-      }
-    }
     const reqId = ++inPlaceSeq.current;
     turboDraft.current = null;
     if (turboEnabled) setInPlacePara(undefined);
@@ -2296,7 +2388,8 @@ function Studio() {
       const live = inPlaceLiveRef.current;
       if (!live || nextTex === live.tex) return;
       try {
-        const res = await scheduler.call<Record<string, unknown>>(tool.directEdit, {
+        const res = await tracedDirectEdit(activePage ?? page,
+          curShowRemarks ? "remarks mode" : !turboAvailable ? "engine unavailable" : "caret or edit requires a full build", {
           tex_path: texPath,
           target_file: live.file,
           source_sha256: live.sha,
@@ -2984,11 +3077,9 @@ function Studio() {
               const pageInPlace = inPlacePara?.page === target ? inPlacePara : undefined;
               const frameKey = turboPageKey(doc.tex_path, target);
               const turboFrame = turboEnabled ? turboFrames[frameKey] : undefined;
-              const turboCaughtUp = !!turboFrame && (doc.turbo_revision ?? 0) >= turboFrame.revision &&
-                (turboPageSeq.current.get(frameKey) ?? 0) <= turboFrame.seq;
               return <PdfPageSurface key={`${doc.tex_path}:${target}`} build={doc.build_id!} page={target} fingerprint={doc.page_fps?.[index] ?? ""}
                 size={size} baseWidth={base} zoom={zoom} epoch={epoch} viewport={viewport} scheduler={scheduler}
-                turboFrame={turboFrame} turboCaughtUp={turboCaughtUp}
+                turboFrame={turboFrame}
                 words={state?.text_layer?.[index] ?? emptyWords} boxMode={boxMode} directEditMode={interactionMode === "edit"} interactive={!working}
                 inWindow={pageDistance <= 2} isCurrent={pageDistance === 0} pageDistance={pageDistance}
                 matches={searchOverlays.get(target) ?? []}
@@ -3007,34 +3098,6 @@ function Studio() {
                   }
                   : undefined}
                 onRenderedBuild={(renderedPage, renderedBuildId, renderedFp) => {
-                  if (turboFrame && turboCaughtUp) {
-                    setTurboFrames(prev => {
-                      if (prev[frameKey] !== turboFrame) return prev;
-                      const next = { ...prev };
-                      delete next[frameKey];
-                      return next;
-                    });
-                    const live = turboDraft.current;
-                    if (live?.id === pageInPlace?.id && live?.document === doc.tex_path && live.page === target && !live.queued && live.cursor) {
-                      const line = live.anchor.pdf_lines?.[live.caret.lineIdx];
-                      if (line) {
-                        const tex = live.sent;
-                        void scheduler.call<ParagraphEditAnchor>(tool.action, {
-                          action: "resolve_paragraph_edit", tex_path: doc.tex_path, build_id: renderedBuildId,
-                          page: target, x_bp: line.char_xs_bp?.[live.caret.charIdx] ?? line.x0_bp,
-                          y_bp: (line.y0_bp + line.y1_bp) / 2, clicked_word: line.text.trim().split(/\s+/)[0],
-                        }).then(anchor => {
-                          if (turboDraft.current !== live || live.queued || live.desired !== tex) return;
-                          if (anchor.source_sha256 === live.sha && anchor.pdf_lines?.length) {
-                            refreshTurboCaret(live, anchor.pdf_lines, tex);
-                          } else {
-                            turboDraft.current = null;
-                            setInPlacePara(prev => prev?.id === live.id ? undefined : prev);
-                          }
-                        }).catch(() => {});
-                      }
-                    }
-                  }
                   setPendingFigureResize(prev => {
                     if (!prev || prev.page !== renderedPage) return prev;
                     if (renderedBuildId !== prev.fromBuildId || renderedFp !== prev.fromPageFp) return undefined;

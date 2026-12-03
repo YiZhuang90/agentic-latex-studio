@@ -91,6 +91,7 @@ export interface DocumentState {
   build_id: string | null;
   normal_build_id: string | null;
   turbo_revision?: number;
+  turbo_preserve_preview?: boolean;
   diff_build_id: string | null;
   page_count: number;
   target_journal?: string;
@@ -332,6 +333,10 @@ export interface ProjectListResponse {
 export interface StudioState extends StateStamp {
   turbo_available?: boolean;
   turbo_active?: boolean;
+  can_undo?: boolean;
+  can_redo?: boolean;
+  undo_count?: number;
+  redo_count?: number;
   available_tex_files: string[];
   recent_tex_files?: string[];
   workspace_dir?: string | null;
@@ -351,6 +356,10 @@ export interface StudioState extends StateStamp {
 }
 export interface TurboEditFrameResponse {
   ok: boolean;
+  turbo?: boolean;
+  reason?: string;
+  undo_count?: number;
+  redo_count?: number;
   page?: number;
   png_b64?: string;
   elapsed_ms?: number;

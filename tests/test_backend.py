@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 from threading import Event
+import time
 from types import SimpleNamespace
 import unicodedata
 import unittest
@@ -47,6 +48,210 @@ class TemporaryCase(unittest.TestCase):
 
 
 class TurboTests(TemporaryCase):
+    def mock_turbo(self, studio, source):
+        available = patch("server.mcp_server.is_turbo_available", return_value=True)
+        session = patch("server.mcp_server.TurboSession")
+        self.addCleanup(available.stop)
+        self.addCleanup(session.stop)
+        available.start()
+        bridge = session.start().return_value
+        bridge.project_dir = source.parent
+        bridge.active = True
+        buffers = {}
+
+        def apply_change(file, offset, delete_len, text):
+            raw = buffers.get(file)
+            if raw is None:
+                raw = (source.parent / file).read_bytes()
+            updated = raw[:offset] + text.encode() + raw[offset + delete_len:]
+            buffers[file] = updated
+            return updated
+
+        bridge.apply_change.side_effect = apply_change
+        bridge.sync_full_tex.side_effect = buffers.__setitem__
+        image = BytesIO()
+        Image.new("RGB", (2, 2), "white").save(image, format="PNG")
+        bridge.render_page_png.return_value = image.getvalue(), 1.0
+        bridge.frame_page_count.return_value = 1
+        bridge.extract_page_text.return_value = {"lines": []}
+        self.addCleanup(studio.close)
+        return bridge
+
+    def test_turbo_writeback_skips_poll_but_external_bytes_rebuild(self):
+        source = self.directory / "main.tex"
+        original = b"\\documentclass{article}\n\\begin{document}\nOld prose.\n\\end{document}\n"
+        source.write_bytes(original)
+        studio = Studio(self.directory / "studio")
+        self.addCleanup(studio.close)
+        self.assertEqual(studio.build(source)["status"], "ok")
+        initial_build = studio.snapshot_for(source, "normal").build_id
+        bridge = self.mock_turbo(studio, source)
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with studio.build_submission:
+                request = executor.submit(studio.app_action, "turbo_edit_frame", tex_path=source,
+                                          page=1, byte_offset=original.index(b"Old"), delete_len=3, insert_text="New")
+                self.assertTrue(request.result(timeout=2)[1]["ok"])
+        studio._flush_turbo_writes(source)
+        self.assertEqual(source.read_bytes(), original.replace(b"Old", b"New"))
+        self.assertFalse(studio.stale(source, "normal"))
+        with patch.object(studio, "build", wraps=studio.build) as build:
+            studio.state(tex_path=source, auto_compile=True)
+            build.assert_not_called()
+            # Editors can preserve both mtime and size. Compare the Turbo-written bytes as well.
+            stamp = source.stat()
+            external = original.replace(b"Old", b"Own")
+            source.write_bytes(external)
+            os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            self.assertTrue(studio.stale(source, "normal"))
+            time.sleep(0.36)
+            studio.state(tex_path=source, auto_compile=True)
+            build.assert_called_once()
+            self.assertTrue(build.call_args.kwargs["background"])
+            studio.compiler.wait_idle()
+        self.assertFalse(studio.stale(source, "normal"))
+        self.assertNotEqual(studio.snapshot_for(source, "normal").build_id, initial_build)
+        bridge.sync_full_tex.assert_called_with("main.tex", external)
+
+    def test_consecutive_clicks_resolve_live_turbo_source_and_geometry(self):
+        source = self.directory / "main.tex"
+        original = b"\\documentclass{article}\n\\begin{document}\nOld ordinary prose.\n\\end{document}\n"
+        source.write_bytes(original)
+        studio = Studio(self.directory / "studio")
+        self.addCleanup(studio.close)
+        build = studio.build(source)
+        self.assertEqual(build["status"], "ok", build)
+        bridge = self.mock_turbo(studio, source)
+        offset = original.index(b"Old")
+        old_phrase = b"Old ordinary prose."
+
+        def edit(phrase, previous, sha):
+            words = phrase.split(" ", 2)
+            lines = []
+            for row, text in enumerate((" ".join(words[:2]), words[2])):
+                top = 210 + row * 12
+                lines.append({"text": text, "x0": 120, "x1": 120 + len(text) * 6, "y0": top, "y1": top + 10,
+                              "baseline_y": top + 8, "chars": [
+                                  {"c": ord(char), "x0": 120 + i * 6, "x1": 126 + i * 6}
+                                  for i, char in enumerate(text)
+                              ]})
+            bridge.extract_page_text.return_value = {"lines": lines}
+            frame = studio.app_action("turbo_edit_frame", tex_path=source, page=1, byte_offset=offset,
+                                      delete_len=len(previous), insert_text=phrase, source_sha256=sha,
+                                      include_text=True)[1]
+            studio._turbo_writes[source].timer.cancel()
+            new_raw = original.replace(old_phrase, phrase.encode())
+            self.assertTrue(frame["ok"], frame)
+            self.assertEqual(source.read_bytes(), original)
+            self.assertEqual(frame["source_sha256"], hashlib.sha256(new_raw).hexdigest())
+            return frame
+
+        def click(frame, phrase):
+            with patch("server.synctex_engine._extract_pdf_lines_fast", side_effect=AssertionError("stale PDF lines")):
+                _, anchor = studio.app_action("resolve_paragraph_edit", tex_path=source, build_id=build["build_id"],
+                                              page=1, x_bp=132, y_bp=227, clicked_word="ordinary")
+            self.assertTrue(anchor["direct_editable"], anchor)
+            self.assertEqual(anchor["tex_snippet"], phrase)
+            self.assertEqual(anchor["source_sha256"], frame["source_sha256"])
+            self.assertEqual(anchor["pdf_lines"], frame["text_lines"])
+            self.assertEqual(anchor["clicked_line_index"], 1)
+            self.assertEqual(anchor["clicked_char_in_line"], 2)
+            self.assertEqual(anchor["paragraph_box_bp"][1::2], [210, 232])
+            _, inverse = studio.synctex(build["build_id"], "inverse", page=1, x_bp=132, y_bp=227)
+            self.assertEqual(inverse["source_sha256"], frame["source_sha256"])
+            self.assertEqual(inverse["phrase_tex"], phrase.split()[2].rstrip("."))
+            self.assertEqual(source.read_bytes(), original)
+
+        first_text = "Live updated words."
+        first = edit(first_text, old_phrase, hashlib.sha256(original).hexdigest())
+        click(first, first_text)
+        second_text = "Live updated language."
+        second = edit(second_text, first_text.encode(), first["source_sha256"])
+        click(second, second_text)
+
+    def test_live_undo_redo_limit_exact_bytes_and_new_branch(self):
+        source = self.directory / "main.tex"
+        versions = [f"Café {index:02d}\r\n".encode() for index in range(13)]
+        source.write_bytes(versions[0])
+        studio = Studio(self.directory / "studio")
+        bridge = self.mock_turbo(studio, source)
+
+        def change(before, after, *, typing=False):
+            return studio.app_action("turbo_edit_frame", tex_path=source, page=1, byte_offset=0,
+                                     delete_len=len(before), insert_text=after.decode(), typing=typing,
+                                     source_sha256=hashlib.sha256(before).hexdigest())[1]
+
+        def history(action, expected, undo_count, redo_count):
+            response = dispatch(studio, "tools/call", {"name": "latex_studio_app_action", "arguments": {
+                "action": action, "tex_path": str(source), "page": 1, "dpi": 100,
+            }})
+            self.assertFalse(response.get("isError"), response)
+            frame = response["structuredContent"]
+            self.assertTrue(frame["ok"] and frame["turbo"], frame)
+            self.assertEqual((frame["undo_count"], frame["redo_count"]), (undo_count, redo_count))
+            self.assertEqual(frame["source_sha256"], hashlib.sha256(expected).hexdigest())
+            self.assertEqual(studio._turbo_writes[source].content, expected)
+            self.assertEqual(frame["text_lines"], [])
+            with Image.open(BytesIO(base64.b64decode(frame["png_b64"]))) as png:
+                png.verify()
+            bridge.render_page_png.assert_called_with(1, 100)
+
+        with patch.object(studio, "build") as build:
+            for before, after in zip(versions, versions[1:]):
+                change(before, after)
+            state = studio.state(tex_path=source)
+            self.assertEqual((state["can_undo"], state["can_redo"], state["undo_count"]), (True, False, 10))
+            for index in range(11, 1, -1):
+                history("undo", versions[index], index - 2, 12 - index)
+            self.assertEqual(studio.app_action("undo", tex_path=source)[1]["reason"], "empty_history")
+            for index in range(3, 13):
+                history("redo", versions[index], index - 2, 12 - index)
+            self.assertEqual(studio.app_action("redo", tex_path=source)[1]["reason"], "empty_history")
+            history("undo", versions[11], 9, 1)
+            change(versions[11], b"branch", typing=True)
+            change(b"branch", b"branched", typing=True)
+            self.assertFalse(studio.state(tex_path=source)["can_redo"])
+            history("undo", versions[11], 9, 1)
+            history("redo", b"branched", 10, 0)
+            self.assertEqual(studio.app_action("redo", tex_path=source)[1]["reason"], "empty_history")
+            build.assert_not_called()
+        studio._flush_turbo_writes(source)
+        self.assertEqual(source.read_bytes(), b"branched")
+
+    def test_history_restores_multi_file_insert_and_remarks_via_pass_one(self):
+        main = self.directory / "main.tex"
+        section = self.directory / "section.tex"
+        original_main = b"\\documentclass{article}\r\n\\begin{document}\r\n\\input{section}\r\n\\end{document}\r\n"
+        original_section = b"Body.\r\n% Draft remark\r\n"
+        main.write_bytes(original_main)
+        section.write_bytes(original_section)
+        studio = Studio(self.directory / "studio")
+        bridge = self.mock_turbo(studio, main)
+        with patch.object(studio, "build") as build:
+            studio.app_action("insert_at_anchor", tex_path=main, file=section, line=1, insert_kind="figure",
+                              payload={"path": "chart.pdf"})
+            inserted = (main.read_bytes(), section.read_bytes())
+            self.assertIn(b"\\usepackage{graphicx}", inserted[0])
+            self.assertIn(b"\\includegraphics", inserted[1])
+            studio.app_action("update_remark", tex_path=main, file=section, line=len(inserted[1].splitlines()),
+                              new_text="Revised remark", show_remarks=True)
+            revised = section.read_bytes()
+            self.assertIn(b"% Revised remark", revised)
+
+            _, state = studio.app_action("undo", tex_path=main)
+            self.assertEqual(section.read_bytes(), inserted[1])
+            self.assertEqual((state["undo_count"], state["redo_count"]), (1, 1))
+            _, state = studio.app_action("undo", tex_path=main)
+            self.assertEqual((main.read_bytes(), section.read_bytes()), (original_main, original_section))
+            self.assertEqual((state["undo_count"], state["redo_count"]), (0, 2))
+            studio.app_action("redo", tex_path=main)
+            self.assertEqual((main.read_bytes(), section.read_bytes()), inserted)
+            _, state = studio.app_action("redo", tex_path=main)
+            self.assertEqual(section.read_bytes(), revised)
+            self.assertEqual((state["undo_count"], state["redo_count"]), (2, 0))
+            build.assert_called_with(main, wait=False, show_remarks=True, activate=False, origin="app")
+            bridge.render_page_png.assert_not_called()
+
     def test_turbo_detection_is_cached_and_requires_wsl2(self):
         is_turbo_available.cache_clear()
         self.addCleanup(is_turbo_available.cache_clear)
@@ -278,6 +483,15 @@ class TurboTests(TemporaryCase):
         write = studio._turbo_writes[source]
         write.timer.join(timeout=2)
         self.assertEqual(source.read_bytes(), raw[:offset] + b"new" + raw[offset + 3:])
+        _, undone = studio.app_action("undo", tex_path=source, page=1)
+        self.assertTrue(undone["turbo"], undone)
+        self.assertEqual(undone["png_b64"], first["png_b64"])
+        self.assertEqual(undone["source_sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(undone["text_lines"], first["text_lines"])
+        _, redone = studio.app_action("redo", tex_path=source, page=1)
+        self.assertTrue(redone["turbo"], redone)
+        self.assertEqual(redone["png_b64"], changed["png_b64"])
+        self.assertEqual(redone["source_sha256"], changed["source_sha256"])
         session._process.kill()
         session._process.wait(timeout=5)
         self.assertEqual(edit(1)["png_b64"], changed["png_b64"])
@@ -286,7 +500,8 @@ class TurboTests(TemporaryCase):
         self.assertEqual(source.read_bytes(), raw)
         if len(timings) == 2:
             print(f"Turbo Puff: {clean}/{len(chars)} clean characters ({clean / len(chars):.2%}), "
-                  f"warm Page 1 with text {timings[1]:.3f} ms, warm Page 3 {timings[3]:.3f} ms")
+                  f"warm Page 1 with text {timings[1]:.3f} ms, warm Page 3 {timings[3]:.3f} ms, "
+                  f"undo {undone['elapsed_ms']:.3f} ms, redo {redone['elapsed_ms']:.3f} ms")
 
 
 def make_pdf(path, second="Second page", rotation=0):

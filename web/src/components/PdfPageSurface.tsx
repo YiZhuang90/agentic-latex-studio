@@ -27,8 +27,7 @@ interface Props {
   viewport: RefObject<HTMLDivElement | null>;
   scheduler: Scheduler;
   words: Word[];
-  turboFrame?: { image: HTMLImageElement; seq: number; build: string; words?: Word[] };
-  turboCaughtUp?: boolean;
+  turboFrame?: { image: HTMLImageElement; words: Word[] };
   boxMode: boolean;
   directEditMode?: boolean;
   interactive: boolean;
@@ -227,8 +226,7 @@ export function PdfPageSurface({
   viewport,
   scheduler,
   words,
-  turboFrame,
-  turboCaughtUp,
+  turboFrame: liveTurbo,
   boxMode,
   directEditMode,
   interactive,
@@ -285,7 +283,6 @@ export function PdfPageSurface({
   const [overText, setOverText] = useState(false);
   const [visible, setVisible] = useState(false);
   const [bitmap, setBitmap] = useState<{ image: HTMLImageElement; key: string; fingerprint: string }>();
-  const liveTurbo = turboFrame && (!turboCaughtUp || bitmap?.fingerprint !== fingerprint) ? turboFrame : undefined;
   const image = liveTurbo?.image ?? bitmap?.image;
   const lastRenderedBuild = useRef<string | undefined>(undefined);
   const [tile, setTile] = useState<{ image: HTMLImageElement; clip: Rect; build: string; zoom: number }>();
@@ -319,6 +316,7 @@ export function PdfPageSurface({
       setFailed(false);
       return;
     }
+    if (liveTurbo) return;
     const requested = Math.max(1, Math.min(6000, Math.round(baseWidth * dpr * zoom)));
     const key = `${fingerprint}:${rasterBucket(requested)}`;
     if (bitmap?.key === key) return;
@@ -339,7 +337,7 @@ export function PdfPageSurface({
     }
     const timer = window.setTimeout(fetchRaster, delayMs);
     return () => { live = false; window.clearTimeout(timer); };
-  }, [build, epoch, page, fingerprint, shouldRender, isCurrent, pageDistance, baseWidth, dpr, zoom, scheduler, bitmap?.key]);
+  }, [build, epoch, page, fingerprint, shouldRender, isCurrent, pageDistance, baseWidth, dpr, zoom, scheduler, bitmap?.key, liveTurbo]);
 
   useEffect(() => {
     if (!shouldRender || !visible || liveTurbo || zoom < 2.2) { setTile(undefined); return; }
@@ -375,11 +373,11 @@ export function PdfPageSurface({
   }, [shouldRender, image]);
   useLayoutEffect(() => {
     if (!shouldRender || liveTurbo || bitmap?.fingerprint !== fingerprint) return;
-    const key = `${build}:${fingerprint}:${turboFrame?.seq ?? 0}`;
+    const key = `${build}:${fingerprint}`;
     if (lastRenderedBuild.current === key) return;
     lastRenderedBuild.current = key;
     onRenderedBuild?.(page, build, fingerprint);
-  }, [shouldRender, liveTurbo, bitmap, build, fingerprint, page, onRenderedBuild, turboFrame?.seq]);
+  }, [shouldRender, liveTurbo, bitmap, build, fingerprint, page, onRenderedBuild]);
   useLayoutEffect(() => { paint(tileCanvas.current, activeTile?.image); }, [activeTile]);
 
   const visibleWords = liveTurbo?.words ?? words;

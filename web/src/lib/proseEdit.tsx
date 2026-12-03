@@ -2546,6 +2546,7 @@ export function InPlaceParagraphEditor({
           aria-label="原位光标输入"
           data-pdf-control=""
           data-inplace-editor=""
+          data-stage-a-caret=""
           value=""
           readOnly={false}
           onChange={e => {
@@ -2753,6 +2754,7 @@ export function InPlaceParagraphEditor({
         onMouseUp={() => requestAnimationFrame(updateMiniBar)}
         onKeyUp={() => requestAnimationFrame(updateMiniBar)}
         onKeyDown={e => {
+          if ((e.ctrlKey || e.metaKey) && !e.altKey && /^[zy]$/i.test(e.key)) flushCommit();
           if (e.key === "Backspace" && anchor.prefix_text) {
             const sel = window.getSelection();
             const root = editorRef.current;
