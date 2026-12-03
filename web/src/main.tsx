@@ -343,6 +343,11 @@ function Studio() {
     x_bp: number;
     y_bp: number;
     anchor: ParagraphEditAnchor;
+    initialEditingActive?: boolean;
+    initialUnwrapped?: boolean;
+    initialCaretTexIndex?: number;
+    initialDirtyFromTex?: string;
+    autoCloseOnRender?: boolean;
   }>();
   const [inPlaceSync, setInPlaceSync] = useState<"idle" | "saving" | "synced" | "error">("idle");
   const [inPlaceRenderedSeq, setInPlaceRenderedSeq] = useState(0);
@@ -350,6 +355,11 @@ function Studio() {
   const inPlaceLiveRef = useRef<{ file: string; span: [number, number]; sha: string; tex: string } | null>(null);
   const inPlacePendingRenderRef = useRef<{ page: number; fromBuildId: string | null } | null>(null);
   const inPlaceChain = useRef<Promise<void>>(Promise.resolve());
+  const prefetchedParaRef = useRef<{
+    reqId: number;
+    promise: Promise<ParagraphEditAnchor | null>;
+    value: ParagraphEditAnchor | null;
+  } | null>(null);
   const [selectedFigureId, setSelectedFigureId] = useState<string>();
   const [draggingFigure, setDraggingFigure] = useState(false);
   const [pendingFigureResize, setPendingFigureResize] = useState<{
@@ -1158,6 +1168,8 @@ function Studio() {
       x_bp: x + width / 2, y_bp: y + height / 2,
       ...(width > 0 && height > 0 && { rect_bp: selection.rect }),
       ...(selection.text && { selected_text: selection.text.slice(0, 6000) }),
+      ...(selection.contextBefore && { context_before: selection.contextBefore.slice(0, 300) }),
+      ...(selection.contextAfter && { context_after: selection.contextAfter.slice(0, 300) }),
       crop_preview: selection.box && !forEdit,
     }).then(anchor => {
       if (lookupSeq.current !== reqId || latest.current?.active_doc?.tex_path !== texPath) return undefined;
@@ -1213,6 +1225,34 @@ function Studio() {
     setComposing(false);
     setGrounded({ id: reqId, status: "resolving", page: target, selection, document: doc.tex_path });
     window.getSelection()?.removeAllRanges();
+    prefetchedParaRef.current = null;
+    if (interactionMode === "edit" && !selection.box && selection.text) {
+      inPlacePendingRenderRef.current = null;
+      setInPlacePara(undefined);
+      const [rx, ry, rw, rh] = selection.rects?.[0] ?? selection.rect;
+      const firstWord = selection.text.trim().split(/\s+/)[0] ?? "";
+      const entry: {
+        reqId: number;
+        promise: Promise<ParagraphEditAnchor | null>;
+        value: ParagraphEditAnchor | null;
+      } = { reqId, promise: Promise.resolve(null), value: null };
+      entry.promise = scheduler.call<ParagraphEditAnchor>(tool.action, {
+        action: "resolve_paragraph_edit",
+        tex_path: doc.tex_path,
+        build_id: build,
+        page: target,
+        x_bp: rx + rw / 2,
+        y_bp: ry + rh / 2,
+        clicked_word: firstWord,
+      }).then(pa => {
+        if (prefetchedParaRef.current === entry && pa?.direct_editable) {
+          entry.value = pa;
+          return pa;
+        }
+        return pa?.direct_editable ? pa : null;
+      }).catch(() => null);
+      prefetchedParaRef.current = entry;
+    }
     void lookupAnchor(reqId, build, doc.tex_path, target, selection, interactionMode === "edit");
   }
 
@@ -1274,6 +1314,25 @@ function Studio() {
     });
   }
 
+  function spliceParagraphEdit(
+    paraAnchor: ParagraphEditAnchor,
+    anchor: Anchor,
+    targetSpan: [number, number],
+    originSnippet: string,
+    replacement: string,
+  ): { nextTex: string; paraSpan: [number, number]; relStart: number; relEnd: number } | null {
+    if (!paraAnchor.direct_editable || !samePath(paraAnchor.file, anchor.file)) return null;
+    const paraSpan: [number, number] = Array.isArray(paraAnchor.edit_span)
+      ? paraAnchor.edit_span
+      : [paraAnchor.edit_span.start, paraAnchor.edit_span.end];
+    const relStart = targetSpan[0] - paraSpan[0];
+    const relEnd = targetSpan[1] - paraSpan[0];
+    if (relStart < 0 || relEnd > paraAnchor.tex_snippet.length || relEnd < relStart) return null;
+    if (paraAnchor.tex_snippet.slice(relStart, relEnd) !== originSnippet) return null;
+    const nextTex = paraAnchor.tex_snippet.slice(0, relStart) + replacement + paraAnchor.tex_snippet.slice(relEnd);
+    return { nextTex, paraSpan, relStart, relEnd };
+  }
+
   function saveDirectEdit(
     current: NonNullable<typeof grounded>,
     replacement: string,
@@ -1289,28 +1348,150 @@ function Studio() {
       setGrounded(undefined);
       return;
     }
-    // Dismiss the popup immediately (0 ms) while saving and recompiling in the background.
+    const prefetch = prefetchedParaRef.current?.reqId === current.id ? prefetchedParaRef.current : null;
+    prefetchedParaRef.current = null;
+    const fromBuildId = doc?.build_id ?? null;
+    const [rx, ry, rw, rh] = current.selection.rects?.[0] ?? current.selection.rect;
+    const previewId = ++inPlaceSeq.current;
+    let editFinished = false;
+    let mountedPreview = false;
+
+    const mountInstantPreview = (pa: ParagraphEditAnchor) => {
+      const spliced = spliceParagraphEdit(pa, anchor, targetSpan, originSnippet, replacement);
+      if (!spliced) return;
+      mountedPreview = true;
+      inPlaceLiveRef.current = {
+        file: pa.file,
+        span: [spliced.paraSpan[0], spliced.paraSpan[0] + spliced.nextTex.length],
+        sha: pa.source_sha256 ?? "",
+        tex: spliced.nextTex,
+      };
+      inPlacePendingRenderRef.current = { page: current.page, fromBuildId };
+      setInPlaceSync("saving");
+      setInPlacePara({
+        id: previewId,
+        page: current.page,
+        x_bp: rx + rw / 2,
+        y_bp: ry + rh / 2,
+        anchor: { ...pa, tex_snippet: spliced.nextTex },
+        initialEditingActive: true,
+        initialUnwrapped: replacement === "",
+        autoCloseOnRender: true,
+      });
+    };
+
+    // Dismiss the popup immediately (0 ms) and show instant Stage-B paper preview while compiling in background.
     lookupSeq.current++;
     setGrounded(undefined);
+    if (prefetch) {
+      if (prefetch.value) {
+        mountInstantPreview(prefetch.value);
+      } else {
+        void prefetch.promise.then(pa => {
+          if (pa && !editFinished && inPlaceSeq.current === previewId) mountInstantPreview(pa);
+        });
+      }
+    }
+
     void run("直接修改失败", async () => {
-      const res = await scheduler.call<unknown>(tool.directEdit, {
-        tex_path: current.document,
-        target_file: anchor.file,
-        source_sha256: anchor.source_sha256,
-        edit_span: targetSpan,
-        original_snippet: originSnippet,
-        replacement,
-      });
-      selectedDoc.current = { ...selectedDoc.current, path: current.document, mode: "normal" };
-      const returnedState = extractStudioState(res);
-      if (returnedState) publish(returnedState);
-      else await refresh();
-      setBubbleOpen(false);
-      const error = latest.current?.diagnostics?.first_error?.message;
-      if (error) {
-        setFeedback({ text: "重编报错：" + error, error: true });
+      try {
+        const res = await scheduler.call<Record<string, unknown>>(tool.directEdit, {
+          tex_path: current.document,
+          target_file: anchor.file,
+          source_sha256: anchor.source_sha256,
+          edit_span: targetSpan,
+          original_snippet: originSnippet,
+          replacement,
+          show_remarks: showRemarks,
+        });
+        editFinished = true;
+        selectedDoc.current = { ...selectedDoc.current, path: current.document, mode: "normal" };
+        if (mountedPreview && inPlaceSeq.current === previewId && typeof res?.source_sha256 === "string" && inPlaceLiveRef.current) {
+          inPlaceLiveRef.current = { ...inPlaceLiveRef.current, sha: res.source_sha256 };
+        }
+        const returnedState = extractStudioState(res);
+        if (returnedState) publish(returnedState);
+        else await refresh();
+        if (mountedPreview && inPlaceSeq.current === previewId) {
+          const nextBuildId = returnedState?.active_doc?.build_id ?? latest.current?.active_doc?.build_id ?? null;
+          if (nextBuildId && nextBuildId !== fromBuildId) {
+            setInPlaceSync("synced");
+          } else {
+            inPlacePendingRenderRef.current = null;
+            setInPlacePara(undefined);
+            setInPlaceSync("idle");
+          }
+        }
+        setBubbleOpen(false);
+        const error = latest.current?.diagnostics?.first_error?.message;
+        if (error) {
+          setFeedback({ text: "重编报错：" + error, error: true });
+        }
+      } catch (err) {
+        editFinished = true;
+        if (mountedPreview && inPlaceSeq.current === previewId) {
+          inPlacePendingRenderRef.current = null;
+          setInPlacePara(undefined);
+          setInPlaceSync("error");
+        }
+        throw err;
       }
     });
+  }
+
+  function typeReplaceFromSelection(current: NonNullable<typeof grounded>, char: string) {
+    const anchor = current.anchor;
+    const targetSpan = anchor?.phrase_span ?? anchor?.edit_span;
+    const originSnippet = anchor?.phrase_tex ?? anchor?.tex_snippet;
+    const directEditable = anchor?.direct_editable ?? anchor?.editable;
+    if (!anchor || !directEditable || !targetSpan || originSnippet === undefined) {
+      lookupSeq.current++;
+      setGrounded(undefined);
+      return;
+    }
+    const prefetch = prefetchedParaRef.current?.reqId === current.id ? prefetchedParaRef.current : null;
+    prefetchedParaRef.current = null;
+    const [rx, ry, rw, rh] = current.selection.rects?.[0] ?? current.selection.rect;
+
+    const mountContinuousEditor = (pa: ParagraphEditAnchor): boolean => {
+      const spliced = spliceParagraphEdit(pa, anchor, targetSpan, originSnippet, char);
+      if (!spliced) return false;
+      const editId = ++inPlaceSeq.current;
+      inPlaceLiveRef.current = {
+        file: pa.file,
+        span: spliced.paraSpan,
+        sha: pa.source_sha256 ?? "",
+        tex: pa.tex_snippet,
+      };
+      inPlacePendingRenderRef.current = null;
+      setInPlaceSync("idle");
+      setInPlacePara({
+        id: editId,
+        page: current.page,
+        x_bp: rx + rw / 2,
+        y_bp: ry + rh / 2,
+        anchor: { ...pa, tex_snippet: spliced.nextTex },
+        initialEditingActive: true,
+        initialUnwrapped: true,
+        initialCaretTexIndex: spliced.relStart + char.length,
+        initialDirtyFromTex: pa.tex_snippet,
+        autoCloseOnRender: false,
+      });
+      return true;
+    };
+
+    lookupSeq.current++;
+    setGrounded(undefined);
+    if (prefetch?.value && mountContinuousEditor(prefetch.value)) return;
+    if (prefetch) {
+      void prefetch.promise.then(pa => {
+        if (!pa || !mountContinuousEditor(pa)) {
+          saveDirectEdit(current, char);
+        }
+      });
+      return;
+    }
+    saveDirectEdit(current, char);
   }
 
   function prepareSuperpower(mode: SuperpowerMode, args: Record<string, unknown> = {},
@@ -2615,11 +2796,13 @@ function Studio() {
                               lang={lang}
                               onSave={({ replacement, overrideSpan, overrideOriginal }) =>
                                 saveDirectEdit(currentAnchor, replacement, overrideSpan, overrideOriginal)}
+                              onTypeReplace={char => typeReplaceFromSelection(currentAnchor, char)}
                               onCopy={text => {
                                 void copyText(text).then(() => setFeedback({ text: t("已复制选中文本。", "Copied selection.") }));
                               }}
                               onDismiss={() => {
                                 lookupSeq.current++;
+                                prefetchedParaRef.current = null;
                                 setGrounded(undefined);
                               }}
                             />
@@ -2999,6 +3182,11 @@ function Studio() {
                     disabled={working}
                     syncStatus={inPlaceSync}
                     renderedAfterSyncSeq={inPlaceRenderedSeq}
+                    initialEditingActive={pageInPlace.initialEditingActive}
+                    initialUnwrapped={pageInPlace.initialUnwrapped}
+                    initialCaretTexIndex={pageInPlace.initialCaretTexIndex}
+                    initialDirtyFromTex={pageInPlace.initialDirtyFromTex}
+                    autoCloseOnRender={pageInPlace.autoCloseOnRender}
                     onCommit={commitInPlacePara}
                     onClose={() => {
                       inPlacePendingRenderRef.current = null;

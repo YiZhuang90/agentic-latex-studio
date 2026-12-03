@@ -109,12 +109,15 @@ class Snapshot:
         match["rects_bp"] = [transform_rect(rotation, box) for box in match["rects_bp"]]
         return match
 
-    def inverse(self, page, x, y, rect=None, selected_text=""):
+    def inverse(self, page, x, y, rect=None, selected_text="", context_before="", context_after=""):
         _, derotation = self.page_matrices[page - 1]
         x, y = transform_point(derotation, x, y)
         raw_rect = transform_rect(derotation, rect) if rect else None
         hint = selected_text or self.word_at(page, x, y)
-        result = self.index.inverse(page, x, y, raw_rect, hint)
+        result = self.index.inverse(
+            page, x, y, raw_rect, hint,
+            context_before=context_before, context_after=context_after,
+        )
         result["selected_text"] = selected_text
         return result
 

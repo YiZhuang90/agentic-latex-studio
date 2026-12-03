@@ -596,6 +596,7 @@ export function ProseFormatPill({
   disabled,
   lang = "zh",
   onSave,
+  onTypeReplace,
   onCopy,
   onDismiss,
 }: {
@@ -604,6 +605,7 @@ export function ProseFormatPill({
   disabled: boolean;
   lang?: Lang;
   onSave: (payload: DirectEditSavePayload) => void;
+  onTypeReplace?: (char: string) => void;
   onCopy?: (text: string) => void;
   onDismiss: () => void;
 }) {
@@ -658,11 +660,17 @@ export function ProseFormatPill({
         } else {
           onSave({ replacement: "" });
         }
+        return;
+      }
+      if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey && !disabled && onTypeReplace) {
+        e.preventDefault();
+        e.stopPropagation();
+        onTypeReplace(e.key);
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [anchor.selected_text, disabled, hasOuterStyle, onCopy, onDismiss, onSave, originSnippet, selectionText, styleCtx]);
+  }, [anchor.selected_text, disabled, hasOuterStyle, onCopy, onDismiss, onSave, onTypeReplace, originSnippet, selectionText, styleCtx]);
 
   function applyAndSave(action: "bold" | "italic" | "underline" | "strike" | "clear" | { color: string }) {
     if (disabled) return;
@@ -1772,6 +1780,11 @@ export function InPlaceParagraphEditor({
   disabled,
   syncStatus,
   renderedAfterSyncSeq,
+  initialEditingActive,
+  initialUnwrapped,
+  initialCaretTexIndex,
+  initialDirtyFromTex,
+  autoCloseOnRender,
   onCommit,
   onClose,
   onDissolveToStageA,
@@ -1784,6 +1797,11 @@ export function InPlaceParagraphEditor({
   disabled?: boolean;
   syncStatus: "idle" | "saving" | "synced" | "error";
   renderedAfterSyncSeq?: number;
+  initialEditingActive?: boolean;
+  initialUnwrapped?: boolean;
+  initialCaretTexIndex?: number;
+  initialDirtyFromTex?: string;
+  autoCloseOnRender?: boolean;
   onCommit: (nextTex: string) => void;
   onClose: () => void;
   onDissolveToStageA?: (caretBp: { x_bp: number; y_bp: number }) => void;
@@ -1808,7 +1826,8 @@ export function InPlaceParagraphEditor({
   const wrapRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<HTMLDivElement>(null);
   const stageAInputRef = useRef<HTMLInputElement>(null);
-  const lastCommittedRef = useRef<string>(anchor.tex_snippet);
+  const lastCommittedRef = useRef<string>(initialDirtyFromTex ?? anchor.tex_snippet);
+  const userEditedRef = useRef<boolean>(initialDirtyFromTex !== undefined);
   const debounceTimer = useRef<number | undefined>(undefined);
   const isLineLockedRef = useRef(false);
   const goalXRef = useRef<number | null>(null);
@@ -1816,9 +1835,9 @@ export function InPlaceParagraphEditor({
   const pendingFirstActionRef = useRef<
     { type: "insert"; text: string } | { type: "backspace" } | { type: "delete" } | null
   >(null);
-  const lastInputAtRef = useRef<number>(0);
+  const lastInputAtRef = useRef<number>(initialDirtyFromTex !== undefined ? Date.now() : 0);
 
-  const [editingActive, setEditingActive] = useState(!hasStageALines);
+  const [editingActive, setEditingActive] = useState(Boolean(initialEditingActive) || !hasStageALines);
   const [stageACaret, setStageACaret] = useState<{ lineIdx: number; charIdx: number }>({
     lineIdx: initLineIdx,
     charIdx: initCharIdx,
@@ -1988,7 +2007,7 @@ export function InPlaceParagraphEditor({
       return pfx;
     };
 
-    if (pdfLines.length >= 1) {
+    if (pdfLines.length >= 1 && !initialUnwrapped) {
       const atoms = flattenProseToLineAtoms(parsed.nodes, macros, citeMap, labelMap);
       const groupSpanRange = new Map<string, { firstAtom: LineAtom; lastAtom: LineAtom }>();
       for (const atom of atoms) {
@@ -2049,13 +2068,13 @@ export function InPlaceParagraphEditor({
       }
       isLineLockedRef.current = true;
       setIsLineLocked(true);
-      lastCommittedRef.current = serializeChildNodes(el);
+      if (initialDirtyFromTex === undefined) lastCommittedRef.current = serializeChildNodes(el);
     } else {
       if (anchor.prefix_text) el.appendChild(makePrefixSpan());
       appendProseNodesToDom(el, parsed.nodes, macros, citeMap, labelMap, true);
       isLineLockedRef.current = false;
       setIsLineLocked(false);
-      lastCommittedRef.current = serializeChildNodes(el);
+      if (initialDirtyFromTex === undefined) lastCommittedRef.current = serializeChildNodes(el);
       let chosenSpacing = "0em";
       const targetH = targetFitLinesPx + lineHeightPx * 0.4;
       for (const ls of ["0em", "-0.008em", "-0.015em", "-0.022em", "-0.03em", "-0.036em", "-0.04em"]) {
@@ -2065,8 +2084,20 @@ export function InPlaceParagraphEditor({
       }
       setLetterSpacing(chosenSpacing);
     }
-    el.focus({ preventScroll: true });
-    placeCaretAtTextOffset(el, stageBInitOffsetRef.current);
+    let resolvedOffset = stageBInitOffsetRef.current;
+    if (initialCaretTexIndex !== undefined) {
+      const tmp = el.ownerDocument.createElement("div");
+      const prefixParsed = parseProseNodes(anchor.tex_snippet.slice(0, Math.max(0, initialCaretTexIndex)));
+      appendProseNodesToDom(tmp, prefixParsed.nodes, macros, citeMap, labelMap, true);
+      resolvedOffset = (anchor.prefix_text?.length ?? 0) + (tmp.textContent?.length ?? 0);
+    }
+    if (!autoCloseOnRender) {
+      el.focus({ preventScroll: true });
+      placeCaretAtTextOffset(el, resolvedOffset);
+    }
+    if (initialDirtyFromTex !== undefined) {
+      scheduleCommit();
+    }
 
     // Apply queued first keystroke/backspace/delete/paste seamlessly with ZERO dropped chars
     const firstAct = pendingFirstActionRef.current;
@@ -2126,6 +2157,10 @@ export function InPlaceParagraphEditor({
 
   useEffect(() => {
     if (!editingActive || !renderedAfterSyncSeq || syncStatus !== "synced" || activeChip || miniBar) return;
+    if (autoCloseOnRender && !userEditedRef.current) {
+      onClose();
+      return;
+    }
     if (Date.now() - lastInputAtRef.current < 850) return;
     const caretX = getLineCharX(stageACaret.lineIdx, stageACaret.charIdx);
     const caretLine = pdfLines[stageACaret.lineIdx];
@@ -2180,6 +2215,7 @@ export function InPlaceParagraphEditor({
   function applySelectionFormat(action: "bold" | "italic" | "underline" | "strike" | "clear" | { color: string }) {
     const root = editorRef.current;
     if (!root) return;
+    userEditedRef.current = true;
     if (isLineLockedRef.current) unwrapIfLineLocked(true);
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || sel.rangeCount === 0 || !root.contains(sel.anchorNode) || !root.contains(sel.focusNode)) return;
@@ -2279,6 +2315,7 @@ export function InPlaceParagraphEditor({
 
   function updateChipTex(replacement: string) {
     if (!activeChip) return;
+    userEditedRef.current = true;
     if (isLineLockedRef.current) unwrapIfLineLocked(false);
     const el = findChipEl(activeChip.chipId);
     if (!el) return;
@@ -2484,22 +2521,6 @@ export function InPlaceParagraphEditor({
       }}
       className="absolute z-20"
     >
-      {/* Top-right quiet sync status pill */}
-      {syncStatus !== "idle" && (
-        <div
-          className={cn(
-            "pointer-events-none absolute -top-5 right-0 flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium shadow-xs",
-            syncStatus === "error"
-              ? "border-destructive/50 bg-popover text-destructive"
-              : "border-brand/40 bg-popover/95 text-brand"
-          )}
-        >
-          {syncStatus === "saving" ? <><span className="size-1.5 animate-pulse rounded-full bg-brand" /><span>排版中…</span></>
-            : syncStatus === "synced" ? <><Check className="size-3" strokeWidth={2.25} /></>
-            : <span>同步失败</span>}
-        </div>
-      )}
-
       {/* Floating Word/Notion Mini Format Bar (ONLY when text is selected) */}
       {miniBar && (
         <div
@@ -2564,6 +2585,7 @@ export function InPlaceParagraphEditor({
         spellCheck={false}
         aria-label="段落原位编辑"
         onInput={() => {
+          userEditedRef.current = true;
           lastInputAtRef.current = Date.now();
           if (isLineLockedRef.current) unwrapIfLineLocked(false);
           checkOverflow();

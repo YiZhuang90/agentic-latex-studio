@@ -377,6 +377,8 @@ export interface Selection {
   rects?: Rect[];
   anchorRect?: Rect;
   text: string;
+  contextBefore?: string;
+  contextAfter?: string;
   box: boolean;
   jump: boolean;
 }

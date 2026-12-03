@@ -7,9 +7,11 @@ import { rasterBucket, Scheduler, StaleView } from "../lib/scheduler";
 import {
   buildPageLines,
   buildSelectionRibbons,
+  compareTextHits,
   extractTextBetweenHits,
   hitTestPageLines,
   rectBetween,
+  type PdfLine,
   type SelectionRibbon,
   type TextHit,
 } from "../lib/selection";
@@ -131,6 +133,64 @@ function unionRects(rects: Rect[]): Rect {
     if (y + h > maxY) maxY = y + h;
   }
   return [minX, minY, maxX - minX, maxY - minY];
+}
+
+function extractSurroundingContext(
+  lines: PdfLine[],
+  a: TextHit,
+  b: TextHit,
+  maxWords = 5,
+): { contextBefore: string; contextAfter: string } {
+  const [start, end] = compareTextHits(a, b) <= 0 ? [a, b] : [b, a];
+  const before: string[] = [];
+  const startLine = lines[start.lineIdx];
+  if (startLine) {
+    const startWord = startLine.words[start.wordIdx];
+    if (startWord && start.charOffset > 0) {
+      const part = startWord.chars.slice(0, start.charOffset).join("").trim();
+      if (part) before.push(part);
+    }
+    let li = start.lineIdx;
+    let wi = start.wordIdx - 1;
+    const minLine = Math.max(0, start.lineIdx - 2);
+    while (before.length < maxWords && li >= minLine) {
+      const curLine = lines[li];
+      if (!curLine) break;
+      while (wi >= 0 && before.length < maxWords) {
+        const w = curLine.words[wi]?.text.trim();
+        if (w) before.push(w);
+        wi--;
+      }
+      li--;
+      wi = li >= minLine && lines[li] ? lines[li].words.length - 1 : -1;
+    }
+  }
+  before.reverse();
+
+  const after: string[] = [];
+  const endLine = lines[end.lineIdx];
+  if (endLine) {
+    const endWord = endLine.words[end.wordIdx];
+    if (endWord && end.charOffset < endWord.chars.length) {
+      const part = endWord.chars.slice(end.charOffset).join("").trim();
+      if (part) after.push(part);
+    }
+    let li = end.lineIdx;
+    let wi = end.wordIdx + 1;
+    const maxLine = Math.min(lines.length - 1, end.lineIdx + 2);
+    while (after.length < maxWords && li <= maxLine) {
+      const curLine = lines[li];
+      if (!curLine) break;
+      while (wi < curLine.words.length && after.length < maxWords) {
+        const w = curLine.words[wi]?.text.trim();
+        if (w) after.push(w);
+        wi++;
+      }
+      li++;
+      wi = 0;
+    }
+  }
+  return { contextBefore: before.join(" "), contextAfter: after.join(" ") };
 }
 
 function paint(canvas: HTMLCanvasElement | null, image: HTMLImageElement | undefined) {
@@ -552,7 +612,17 @@ export function PdfPageSurface({
         if (selectedText && committed.length) {
           const rects = committed.map(r => r.rect);
           const anchorRect = committed[committed.length - 1].rect;
-          onSelect(page, { rect: unionRects(rects), rects, anchorRect, text: selectedText, box: false, jump: false });
+          const { contextBefore, contextAfter } = extractSurroundingContext(lines, anchor, finalHead);
+          onSelect(page, {
+            rect: unionRects(rects),
+            rects,
+            anchorRect,
+            text: selectedText,
+            contextBefore,
+            contextAfter,
+            box: false,
+            jump: false,
+          });
         }
         return;
       }
@@ -604,7 +674,17 @@ export function PdfPageSurface({
     const committed = buildSelectionRibbons(lines, startHit, endHit.lineIdx, endHit.snapX, false);
     if (committed.length) {
       const rects = committed.map(r => r.rect);
-      onSelect(page, { rect: rects[0], rects, anchorRect: rects[0], text: word.text, box: false, jump: false });
+      const { contextBefore, contextAfter } = extractSurroundingContext(lines, startHit, endHit);
+      onSelect(page, {
+        rect: rects[0],
+        rects,
+        anchorRect: rects[0],
+        text: word.text,
+        contextBefore,
+        contextAfter,
+        box: false,
+        jump: false,
+      });
     }
   }
 

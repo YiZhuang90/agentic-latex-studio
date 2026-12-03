@@ -1345,10 +1345,12 @@ class Studio:
     @tool("latex_studio_app_synctex_lookup", "Look up SyncTeX", "Map source to PDF or PDF coordinates back to source.", {
         "build_id": STRING, "direction": choice("inverse", "forward"), "page": INDEX,
         "x_bp": NUMBER, "y_bp": NUMBER, "rect_bp": RECT, "selected_text": STRING,
+        "context_before": STRING, "context_after": STRING,
         "crop_preview": prop("boolean", default=False), "tex_file": STRING, "tex_path": STRING,
         "line": INDEX, "search_text": STRING,
     }, ("build_id", "direction"), app=True)
     def synctex(self, build_id, direction, page=None, x_bp=None, y_bp=None, rect_bp=None, selected_text="",
+                context_before="", context_after="",
                 crop_preview=False, tex_file=None, tex_path=None, line=None, search_text=None):
         snapshot = self.resolve_snapshot(build_id, tex_path or tex_file)
         if direction == "forward":
@@ -1364,7 +1366,10 @@ class Studio:
                 y_bp = y + h / 2
         if x_bp is None or y_bp is None:
             raise ValueError("PDF coordinates or a selection rectangle are required")
-        result = snapshot.inverse(page, x_bp, y_bp, rect_bp, selected_text)
+        result = snapshot.inverse(
+            page, x_bp, y_bp, rect_bp, selected_text,
+            context_before=context_before or "", context_after=context_after or "",
+        )
         result["build_id"] = snapshot.build_id
         if crop_preview:
             try:

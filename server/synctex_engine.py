@@ -1175,7 +1175,109 @@ def slice_focused_tex(lines, start, end, selected_text):
     return snippet, before, after
 
 
-def slice_focused_tex_span(full_text, line_offsets, start, end, selected_text, *, bib_map=None, macros=None, label_map=None):
+def _context_match_score(
+    before_tex: str,
+    after_tex: str,
+    context_before: str = "",
+    context_after: str = "",
+    *,
+    bib_map=None,
+    label_map=None,
+) -> float:
+    """Score how closely a candidate's surrounding .tex matches PDF context_before / context_after."""
+    cb_words = plain_text(context_before, strip_numbers=False).split() if context_before else []
+    ca_words = plain_text(context_after, strip_numbers=False).split() if context_after else []
+    if not cb_words and not ca_words:
+        return 0.0
+
+    def _norm_side(tex_side: str) -> list[str]:
+        if not tex_side:
+            return []
+        s = tex_side
+        if label_map or "ref{" in s:
+            s = _expand_refs_for_scoring(s, label_map)
+        if bib_map and _ANY_CITE_RE.search(s):
+            s = _expand_cites_for_scoring(s, bib_map)
+        return plain_text(s, strip_numbers=False).split()
+
+    score = 0.0
+    if cb_words:
+        left_words = _norm_side(before_tex[-240:])[-max(8, len(cb_words) + 4):]
+        if left_words:
+            max_k = min(len(cb_words), len(left_words))
+            k = 0
+            while k < max_k and cb_words[-1 - k] == left_words[-1 - k]:
+                score += 3.0 if k == 0 else (2.2 if k == 1 else 1.5)
+                k += 1
+            l_set = set(left_words[-max(6, len(cb_words) + 2):])
+            for idx_from_end, w in enumerate(reversed(cb_words)):
+                if w in l_set:
+                    score += 1.2 if idx_from_end == 0 else (0.8 if idx_from_end == 1 else 0.45)
+
+    if ca_words:
+        right_words = _norm_side(after_tex[:240])[:max(8, len(ca_words) + 4)]
+        if right_words:
+            max_k = min(len(ca_words), len(right_words))
+            k = 0
+            while k < max_k and ca_words[k] == right_words[k]:
+                score += 3.0 if k == 0 else (2.2 if k == 1 else 1.5)
+                k += 1
+            r_set = set(right_words[:max(6, len(ca_words) + 2)])
+            for idx_from_start, w in enumerate(ca_words):
+                if w in r_set:
+                    score += 1.2 if idx_from_start == 0 else (0.8 if idx_from_start == 1 else 0.45)
+
+    return round(score, 4)
+
+
+def _disambiguate_spans_by_context(
+    spans: list[tuple[int, int]],
+    snippet: str,
+    context_before: str = "",
+    context_after: str = "",
+    *,
+    full_text: str | None = None,
+    snippet_offset: int = 0,
+    bib_map=None,
+    label_map=None,
+) -> tuple[int, int] | None:
+    if len(spans) <= 1 or (not context_before and not context_after):
+        return None
+    scored: list[tuple[float, int, tuple[int, int]]] = []
+    for idx, (s, e) in enumerate(spans):
+        if full_text is not None:
+            abs_s = snippet_offset + s
+            abs_e = snippet_offset + e
+            b_tex = full_text[max(0, abs_s - 240):abs_s]
+            a_tex = full_text[abs_e:abs_e + 240]
+        else:
+            b_tex = snippet[max(0, s - 240):s]
+            a_tex = snippet[e:e + 240]
+        sc = _context_match_score(
+            b_tex, a_tex, context_before, context_after, bib_map=bib_map, label_map=label_map
+        )
+        scored.append((sc, -idx, (s, e)))
+    scored.sort(reverse=True)
+    best_sc, _, best_span = scored[0]
+    second_sc = scored[1][0]
+    if best_sc > 0.0 and best_sc > second_sc + 0.1:
+        return best_span
+    return None
+
+
+def slice_focused_tex_span(
+    full_text,
+    line_offsets,
+    start,
+    end,
+    selected_text,
+    *,
+    bib_map=None,
+    macros=None,
+    label_map=None,
+    context_before="",
+    context_after="",
+):
     def line_end(line):
         if line >= len(line_offsets):
             return len(full_text)
@@ -1223,9 +1325,19 @@ def slice_focused_tex_span(full_text, line_offsets, start, end, selected_text, *
     if not q_word_lists and not q_cite_words and not q_math_tokens:
         return whole
 
+    has_ctx = bool((context_before and context_before.strip()) or (context_after and context_after.strip()))
+    ctx_re_list = []
+    if has_ctx:
+        for v in variants:
+            vp = v.split()
+            if vp:
+                ctx_re_list.append(re.compile(r"(?:\s+|~)+".join(re.escape(p) for p in vp), re.I))
+    cb_words_set = set(plain_text(context_before, strip_numbers=False).split()) if has_ctx and context_before else set()
+    ca_words_set = set(plain_text(context_after, strip_numbers=False).split()) if has_ctx and context_after else set()
+
     scored = []
     covered = []
-    for _, _, sent in sentences:
+    for sent_s, sent_e, sent in sentences:
         sent_score = 0.0
         best_word_cov = 0.0
         best_raw_bigrams = 0
@@ -1309,6 +1421,31 @@ def slice_focused_tex_span(full_text, line_offsets, start, end, selected_text, *
                         if ratio >= 0.82:
                             best_math = max(best_math, 5.0 * ratio)
             sent_score = max(sent_score, best_math)
+        if has_ctx and sent_score >= 1.1:
+            ctx_bonus = 0.0
+            for pat in ctx_re_list:
+                for m in pat.finditer(sent):
+                    abs_s = work_offset + sent_s + m.start()
+                    abs_e = work_offset + sent_s + m.end()
+                    c_sc = _context_match_score(
+                        full_text[max(0, abs_s - 240):abs_s],
+                        full_text[abs_e:abs_e + 240],
+                        context_before,
+                        context_after,
+                        bib_map=bib_map,
+                        label_map=label_map,
+                    )
+                    if c_sc > ctx_bonus:
+                        ctx_bonus = c_sc
+            if ctx_bonus == 0.0 and (cb_words_set or ca_words_set):
+                win_plain = set(
+                    plain_text(
+                        full_text[max(0, work_offset + sent_s - 120):work_offset + sent_e + 120],
+                        strip_numbers=False,
+                    ).split()
+                )
+                ctx_bonus = (len(cb_words_set & win_plain) + len(ca_words_set & win_plain)) * 1.2
+            sent_score += ctx_bonus
         scored.append(sent_score)
         is_covered = (
             len(s_words) >= 3
@@ -1610,7 +1747,19 @@ def _balance_span_with_inline(snippet, b_start, b_end, start_inline, end_inline)
     return None
 
 
-def _match_single_math(snippet, atoms, selected_text, macros=None):
+def _match_single_math(
+    snippet,
+    atoms,
+    selected_text,
+    macros=None,
+    *,
+    context_before="",
+    context_after="",
+    full_text=None,
+    snippet_offset=0,
+    bib_map=None,
+    label_map=None,
+):
     math_atoms = [(a[0], a[1]) for a in atoms if a[2] == "math"]
     if not math_atoms:
         return None
@@ -1636,11 +1785,26 @@ def _match_single_math(snippet, atoms, selected_text, macros=None):
     scored.sort(reverse=True)
     best_r, bs, be = scored[0]
     if len(scored) > 1 and scored[1][0] >= best_r - 0.015:
-        return None
+        tied = [(s, e) for r, s, e in scored if r >= best_r - 0.015]
+        return _disambiguate_spans_by_context(
+            tied, snippet, context_before, context_after,
+            full_text=full_text, snippet_offset=snippet_offset, bib_map=bib_map, label_map=label_map,
+        )
     return bs, be
 
 
-def _match_single_citation(snippet, atoms, selected_text, bib_map=None):
+def _match_single_citation(
+    snippet,
+    atoms,
+    selected_text,
+    bib_map=None,
+    *,
+    context_before="",
+    context_after="",
+    full_text=None,
+    snippet_offset=0,
+    label_map=None,
+):
     cite_atoms = []
     for a in atoms:
         s, e, k = a[0], a[1], a[2]
@@ -1670,11 +1834,27 @@ def _match_single_citation(snippet, atoms, selected_text, bib_map=None):
     scored.sort(reverse=True)
     best_r, best_nk, bs, be = scored[0]
     if len(scored) > 1 and scored[1][0] >= best_r - 0.015 and scored[1][1] == best_nk:
-        return None
+        tied = [(s, e) for r, nk, s, e in scored if r >= best_r - 0.015 and nk == best_nk]
+        return _disambiguate_spans_by_context(
+            tied, snippet, context_before, context_after,
+            full_text=full_text, snippet_offset=snippet_offset, bib_map=bib_map, label_map=label_map,
+        )
     return bs, be
 
 
-def narrow_phrase_span(snippet, selected_text, *, bib_map=None, macros=None, label_map=None, _depth=0):
+def narrow_phrase_span(
+    snippet,
+    selected_text,
+    *,
+    bib_map=None,
+    macros=None,
+    label_map=None,
+    context_before="",
+    context_after="",
+    full_text=None,
+    snippet_offset=0,
+    _depth=0,
+):
     if not snippet or not selected_text or not selected_text.strip() or _has_math_only_env(snippet) or _depth > 6:
         return 0, len(snippet)
 
@@ -1683,7 +1863,11 @@ def narrow_phrase_span(snippet, selected_text, *, bib_map=None, macros=None, lab
     if env_m and env_m.group(1) in _PROSE_ENVS:
         inner_s, inner_e = env_m.start(2), env_m.end(2)
         sub_s, sub_e = narrow_phrase_span(
-            snippet[inner_s:inner_e], selected_text, bib_map=bib_map, macros=macros, label_map=label_map, _depth=_depth + 1
+            snippet[inner_s:inner_e], selected_text,
+            bib_map=bib_map, macros=macros, label_map=label_map,
+            context_before=context_before, context_after=context_after,
+            full_text=full_text, snippet_offset=snippet_offset + inner_s,
+            _depth=_depth + 1,
         )
         return inner_s + sub_s, inner_s + sub_e
 
@@ -1713,7 +1897,11 @@ def narrow_phrase_span(snippet, selected_text, *, bib_map=None, macros=None, lab
                 if stripped_sec:
                     adj_query = stripped_sec
             sub_s, sub_e = narrow_phrase_span(
-                inner_text, adj_query, bib_map=bib_map, macros=macros, label_map=label_map, _depth=_depth + 1
+                inner_text, adj_query,
+                bib_map=bib_map, macros=macros, label_map=label_map,
+                context_before=context_before, context_after=context_after,
+                full_text=full_text, snippet_offset=snippet_offset + inner_s,
+                _depth=_depth + 1,
             )
             return inner_s + sub_s, inner_s + sub_e
 
@@ -1724,11 +1912,19 @@ def narrow_phrase_span(snippet, selected_text, *, bib_map=None, macros=None, lab
 
     # 3. Direct single-math or single-citation atom match before general prose matching
     if _looks_like_math_query(selected_text):
-        math_hit = _match_single_math(snippet, flat_atoms, selected_text, macros=macros)
+        math_hit = _match_single_math(
+            snippet, flat_atoms, selected_text, macros=macros,
+            context_before=context_before, context_after=context_after,
+            full_text=full_text, snippet_offset=snippet_offset, bib_map=bib_map, label_map=label_map,
+        )
         if math_hit is not None:
             return math_hit
 
-    cite_hit = _match_single_citation(snippet, flat_atoms, selected_text, bib_map=bib_map)
+    cite_hit = _match_single_citation(
+        snippet, flat_atoms, selected_text, bib_map=bib_map,
+        context_before=context_before, context_after=context_after,
+        full_text=full_text, snippet_offset=snippet_offset, label_map=label_map,
+    )
     if cite_hit is not None:
         return cite_hit
 
@@ -1754,6 +1950,13 @@ def narrow_phrase_span(snippet, selected_text, *, bib_map=None, macros=None, lab
                     exact.append(bal)
         if len(exact) == 1:
             return exact[0]
+        if len(exact) > 1:
+            disamb = _disambiguate_spans_by_context(
+                exact, snippet, context_before, context_after,
+                full_text=full_text, snippet_offset=snippet_offset, bib_map=bib_map, label_map=label_map,
+            )
+            if disamb is not None:
+                return disamb
 
     # 4b. Partial edge-word exact match (e.g. "gth between the" -> "length between the" inside \note{...})
     for variant in variants:
@@ -1791,9 +1994,20 @@ def narrow_phrase_span(snippet, selected_text, *, bib_map=None, macros=None, lab
                     snapped.append(bal)
         if len(snapped) == 1:
             return snapped[0]
+        if len(snapped) > 1:
+            disamb = _disambiguate_spans_by_context(
+                snapped, snippet, context_before, context_after,
+                full_text=full_text, snippet_offset=snippet_offset, bib_map=bib_map, label_map=label_map,
+            )
+            if disamb is not None:
+                return disamb
 
     # 5. Also try single math atom even when query lacked obvious Unicode symbols (e.g. "20d" or "Re = 2040")
-    math_hit = _match_single_math(snippet, flat_atoms, selected_text, macros=macros)
+    math_hit = _match_single_math(
+        snippet, flat_atoms, selected_text, macros=macros,
+        context_before=context_before, context_after=context_after,
+        full_text=full_text, snippet_offset=snippet_offset, bib_map=bib_map, label_map=label_map,
+    )
     if math_hit is not None:
         return math_hit
 
@@ -1887,13 +2101,21 @@ def narrow_phrase_span(snippet, selected_text, *, bib_map=None, macros=None, lab
         return 0, len(snippet)
     candidates.sort(reverse=True)
     best_score, best_neg_len, b_start, b_end = candidates[0]
-    # Reject if another disjoint phrase has essentially the same top score
-    ambiguous = any(
-        sc >= best_score - 0.015 and nl == best_neg_len and (cs >= b_end or ce <= b_start)
-        for sc, nl, cs, ce in candidates[1:]
-    )
-    if ambiguous:
-        return 0, len(snippet)
+    # Disambiguate disjoint tied/near-tied candidates using PDF surrounding context before rejecting
+    tied_disjoint = [(b_start, b_end)]
+    for sc, nl, cs, ce in candidates[1:]:
+        if sc >= best_score - 0.015 and nl == best_neg_len:
+            if all(cs >= pe or ce <= ps for ps, pe in tied_disjoint):
+                tied_disjoint.append((cs, ce))
+    if len(tied_disjoint) > 1:
+        disamb = _disambiguate_spans_by_context(
+            tied_disjoint, snippet, context_before, context_after,
+            full_text=full_text, snippet_offset=snippet_offset, bib_map=bib_map, label_map=label_map,
+        )
+        if disamb is not None:
+            b_start, b_end = disamb
+        else:
+            return 0, len(snippet)
 
     # Balance trailing ')' for constructs like equation~(\ref{eq:dean}), trailing punctuation
     # matched by selected_text (e.g. "." at end of \note{... trigger.}), and leading \S for §3.1
@@ -1915,7 +2137,11 @@ def narrow_phrase_span(snippet, selected_text, *, bib_map=None, macros=None, lab
     if parsed_chosen:
         _, rel_in_s, rel_in_e = parsed_chosen
         sub_s, sub_e = narrow_phrase_span(
-            chosen[rel_in_s:rel_in_e], selected_text, bib_map=bib_map, macros=macros, label_map=label_map, _depth=_depth + 1
+            chosen[rel_in_s:rel_in_e], selected_text,
+            bib_map=bib_map, macros=macros, label_map=label_map,
+            context_before=context_before, context_after=context_after,
+            full_text=full_text, snippet_offset=snippet_offset + b_start + rel_in_s,
+            _depth=_depth + 1,
         )
         return b_start + rel_in_s + sub_s, b_start + rel_in_s + sub_e
     return b_start, b_end
@@ -2225,11 +2451,21 @@ def _looks_like_citation_query(query):
     return 2 <= len(words) <= 6 and any(w.isalpha() for w in words)
 
 
-def locate_text(lines, query, hint=None, *, bib_map=None, macros=None, label_map=None):
+def locate_text(lines, query, hint=None, *, bib_map=None, macros=None, label_map=None, context_before="", context_after=""):
     variants = _query_variants(query)
     if not variants:
         return None
     best = None
+
+    # Context-assisted line disambiguation when surrounding PDF words are supplied
+    if (context_before and context_before.strip()) or (context_after and context_after.strip()):
+        ctx_parts = [p.strip() for p in (context_before, variants[0], context_after) if p and p.strip()]
+        ctx_wanted = plain_text(" ".join(ctx_parts), strip_numbers=False)
+        if ctx_wanted and len(ctx_wanted.split()) >= 3:
+            ctx_norm = [plain_text(line, strip_numbers=False) for line in lines]
+            ctx_res = _locate_text_single(lines, ctx_wanted, False, hint, normalized=ctx_norm)
+            if ctx_res and ctx_res[2] >= 0.85 and (hint is None or abs(ctx_res[0] - hint) <= 30):
+                return ctx_res
 
     # Cross-reference priority path: when query looks like "(figure 1, table 2)" or "eq. (2.1)"
     if label_map and re.search(r"\b(?:figures?|figs?\.?|tables?|tabs?\.?|equations?|eqs?\.?|sections?|secs?\.?)\s*\(?\d+|§\s*\d+", query, re.I):
@@ -2467,7 +2703,7 @@ class SyncIndex:
         return {"page": page, "rects_bp": [list(rect) for rect in rects], "resolved_line_range": [start, end],
                 "matched_snippet": "\n".join(lines[start - 1:end])[:1200]}
 
-    def inverse(self, page, x, y, rect=None, selected_text=""):
+    def inverse(self, page, x, y, rect=None, selected_text="", context_before="", context_after=""):
         def distance(node):
             left, top, width, height = node[3]
             dx = max(left - x, 0, x - left - width)
@@ -2541,7 +2777,11 @@ class SyncIndex:
         has_selection = bool(selected_text and selected_text.strip())
         is_tall_box = bool(rect and rect[3] > 22 and not has_selection)
         match = (
-            locate_text(lines, selected_text, start, bib_map=bib_map, macros=macros, label_map=label_map)
+            locate_text(
+                lines, selected_text, start,
+                bib_map=bib_map, macros=macros, label_map=label_map,
+                context_before=context_before, context_after=context_after,
+            )
             if (has_selection and not (rect_hit and is_tall_box))
             else None
         )
@@ -2604,9 +2844,13 @@ class SyncIndex:
         snippet, ctx_before, ctx_after, span_start, span_end = slice_focused_tex_span(
             full_text, line_offsets, start, end, eff_selected,
             bib_map=bib_map, macros=macros, label_map=label_map,
+            context_before=context_before, context_after=context_after,
         )
         rel_p_start, rel_p_end = narrow_phrase_span(
-            snippet, eff_selected, bib_map=bib_map, macros=macros, label_map=label_map,
+            snippet, eff_selected,
+            bib_map=bib_map, macros=macros, label_map=label_map,
+            context_before=context_before, context_after=context_after,
+            full_text=full_text, snippet_offset=span_start,
         )
         phrase_start = span_start + rel_p_start
         phrase_end = span_start + rel_p_end

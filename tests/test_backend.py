@@ -2701,6 +2701,87 @@ class PDFTests(TemporaryCase):
         self.assertEqual(b2["status"], "ok")
         self.assertEqual(b2.get("error_count", 0), 0)
 
+    def test_synctex_lookup_disambiguates_duplicate_phrase_by_context(self):
+        from server.mcp_server import dispatch
+        from server.synctex_engine import narrow_phrase_span
+
+        ws = self.directory / "dup_phrase_ws"
+        ws.mkdir()
+        tex = ws / "paper.tex"
+        tex_src = (
+            "\\documentclass{article}\n"
+            "\\begin{document}\n"
+            "\\begin{abstract}\n"
+            "Curvature is known to delay the transition to turbulence in pipe flow and, if strong enough, "
+            "to render the laminar flow linearly unstable. "
+            "Here we measure puff decay and splitting lifetimes for six weak curvatures. "
+            "Weak curvature thus tunes the time scales of the transition without altering its nature.\n"
+            "\\end{abstract}\n"
+            "\\end{document}\n"
+        )
+        tex.write_text(tex_src, encoding="utf-8")
+        tex_disk = tex.read_bytes().decode("utf-8")
+        studio = Studio(self.directory / "dup_phrase_data")
+        self.addCleanup(studio.close)
+        studio.select(tex, "normal")
+        b = studio.build(tex, wait=True, origin="app")
+        self.assertEqual(b["status"], "ok")
+        snap = studio.snapshot_for(tex, "normal")
+
+        with fitz.open(stream=snap.pdf, filetype="pdf") as doc:
+            hits = doc[0].search_for("the transition")
+            self.assertGreaterEqual(len(hits), 2)
+            r_first, r_second = hits[0], hits[-1]
+
+        first_idx = tex_disk.index("delay the transition to turbulence") + len("delay ")
+        second_idx = tex_disk.index("scales of the transition without altering") + len("scales of ")
+
+        res1 = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_synctex_lookup",
+            "arguments": {
+                "build_id": snap.build_id, "direction": "inverse", "tex_path": str(tex),
+                "page": 1,
+                "x_bp": (r_first.x0 + r_first.x1) * 0.5,
+                "y_bp": (r_first.y0 + r_first.y1) * 0.5,
+                "rect_bp": [r_first.x0, r_first.y0, r_first.width, r_first.height],
+                "selected_text": "the transition",
+                "context_before": "known to delay",
+                "context_after": "to turbulence",
+            },
+        })
+        self.assertFalse(res1.get("isError"), res1)
+        sc1 = res1["structuredContent"]
+        self.assertEqual(sc1["phrase_tex"], "the transition")
+        self.assertEqual(sc1["phrase_span"], [first_idx, first_idx + len("the transition")])
+
+        res2 = dispatch(studio, "tools/call", {
+            "name": "latex_studio_app_synctex_lookup",
+            "arguments": {
+                "build_id": snap.build_id, "direction": "inverse", "tex_path": str(tex),
+                "page": 1,
+                "x_bp": (r_second.x0 + r_second.x1) * 0.5,
+                "y_bp": (r_second.y0 + r_second.y1) * 0.5,
+                "rect_bp": [r_second.x0, r_second.y0, r_second.width, r_second.height],
+                "selected_text": "the transition",
+                "context_before": "time scales of",
+                "context_after": "without altering",
+            },
+        })
+        self.assertFalse(res2.get("isError"), res2)
+        sc2 = res2["structuredContent"]
+        self.assertEqual(sc2["phrase_tex"], "the transition")
+        self.assertEqual(sc2["phrase_span"], [second_idx, second_idx + len("the transition")])
+
+        # Same-sentence duplicate phrase with inline macro neighbors
+        same_sent = "Curvature delays the transition to turbulence, whereas \\emph{weak} tuning shifts the transition without altering."
+        s1, e1 = narrow_phrase_span(same_sent, "the transition", context_before="Curvature delays", context_after="to turbulence")
+        s2, e2 = narrow_phrase_span(same_sent, "the transition", context_before="weak tuning shifts", context_after="without altering")
+        self.assertEqual(same_sent[s1:e1], "the transition")
+        self.assertEqual(same_sent[s2:e2], "the transition")
+        self.assertLess(s1, s2)
+        self.assertTrue(same_sent[e1:].startswith(" to turbulence"))
+        self.assertTrue(same_sent[e2:].startswith(" without altering"))
+
     def test_fix_diagnostics_batch_descending_spans_preamble_and_agent_prompt(self):
         from server.mcp_server import dispatch
 
