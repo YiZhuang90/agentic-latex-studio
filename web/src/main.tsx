@@ -22,7 +22,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./comp
 import type { AgentFixItem, AgyProjectItem, Anchor, Annotation, BBox, CheckpointEntry, CheckpointListResponse, ExportMode, ExportResponse, FixDiagnosticsResponse, Focus, InsertAnchor, InsertKind, LocalReplacementItem, ParagraphEditAnchor, ProjectListResponse, Projection, ProofreadCategory, ProofreadResponse, Rect, RenderedFigure, RenderedRemark, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, WarningItem, Word } from "./lib/contracts";
 import { createTranslator, loadLang, saveLang, SUPERPOWER_DESC_EN, type Lang } from "./lib/i18n";
 import { CitationEditor, VisualMathEditor } from "./lib/mathEdit";
-import { CrossRefEditor, InPlaceParagraphEditor, MixedProseEditor } from "./lib/proseEdit";
+import { CrossRefEditor, InPlaceParagraphEditor, ProseFormatPill } from "./lib/proseEdit";
 import { Scheduler } from "./lib/scheduler";
 import { anchorMarkdown, filename, formatOutline, projectLabel, searchPage } from "./lib/selection";
 import { cn } from "./lib/utils";
@@ -2510,14 +2510,12 @@ function Studio() {
                 {currentAnchor && (() => {
                   const { anchor, status, error, selection } = currentAnchor;
                   const editing = interactionMode === "edit";
-                  const originSnippet = anchor?.phrase_tex ?? anchor?.tex_snippet ?? "";
                   const targetSpan = anchor?.phrase_span ?? anchor?.edit_span;
                   const canEdit = !!((anchor?.direct_editable ?? anchor?.editable) && targetSpan);
                   const isMathEdit = status === "ready" && canEdit && !!anchor?.is_math;
                   const isCitationEdit = status === "ready" && canEdit && !!anchor?.is_citation;
                   const isCrossRefEdit = status === "ready" && canEdit && !!anchor?.is_cross_ref;
-                  const isLargeProse = originSnippet.length > 140 || originSnippet.includes("\n");
-                  const isMediumProse = !isLargeProse && originSnippet.length > 55;
+                  const isProseFormatPill = editing && status === "ready" && canEdit && !isMathEdit && !isCitationEdit && !isCrossRefEdit && !!anchor;
                   const jumpToRefPage = (targetPage: number) => {
                     if (targetPage >= 1 && targetPage <= count) goTo(targetPage);
                   };
@@ -2539,9 +2537,14 @@ function Studio() {
                     <Popover open onOpenChange={open => { if (!open && !operation.current) { lookupSeq.current++; setGrounded(undefined); } }}>
                       <PopoverAnchor data-pdf-control className="pointer-events-none absolute"
                         style={{ left: `${ax / size[0] * 100}%`, top: `${ay / size[1] * 100}%`, width: `${aw / size[0] * 100}%`, height: `${ah / size[1] * 100}%` }} />
-                      <PopoverContent align="start" collisionPadding={8} aria-label="PDF 选区"
+                      <PopoverContent
+                        side={isProseFormatPill ? "top" : undefined}
+                        align={isProseFormatPill ? "center" : "start"}
+                        collisionPadding={8}
+                        aria-label={isProseFormatPill ? t("文本样式", "Text formatting") : "PDF 选区"}
                         onOpenAutoFocus={event => {
                           event.preventDefault();
+                          if (isProseFormatPill) return;
                           const el = document.getElementById(editing ? "direct-edit-input" : "annotation");
                           if (!el) return;
                           el.focus();
@@ -2551,22 +2554,22 @@ function Studio() {
                           }
                         }}
                         className={cn(
-                          "max-h-[var(--radix-popover-content-available-height)] overflow-auto",
-                          editing
-                            ? status === "resolving"
-                              ? "w-auto min-w-36 p-1.5"
-                              : isMathEdit
-                                ? "w-[min(28rem,calc(100vw-1.5rem))] p-2"
-                                : isCitationEdit
-                                  ? "w-[min(23rem,calc(100vw-1.5rem))] p-2.5"
-                                  : isCrossRefEdit
-                                    ? "w-[min(25rem,calc(100vw-1.5rem))] p-2.5"
-                                    : isLargeProse
-                                      ? "w-[min(40rem,calc(100vw-1.5rem))] p-2.5"
-                                      : isMediumProse
-                                        ? "w-[min(32rem,calc(100vw-1.5rem))] p-2.5"
-                                        : "w-[min(26rem,calc(100vw-1.5rem))] p-2.5"
-                            : "w-[min(21rem,calc(100vw-1.5rem))] space-y-2.5"
+                          isProseFormatPill
+                            ? "w-auto rounded-lg p-1.5 shadow-lg"
+                            : "max-h-[var(--radix-popover-content-available-height)] overflow-auto",
+                          !isProseFormatPill && (
+                            editing
+                              ? status === "resolving"
+                                ? "w-auto min-w-36 p-1.5"
+                                : isMathEdit
+                                  ? "w-[min(28rem,calc(100vw-1.5rem))] p-2"
+                                  : isCitationEdit
+                                    ? "w-[min(23rem,calc(100vw-1.5rem))] p-2.5"
+                                    : isCrossRefEdit
+                                      ? "w-[min(25rem,calc(100vw-1.5rem))] p-2.5"
+                                      : "w-auto max-w-64 p-2"
+                              : "w-[min(21rem,calc(100vw-1.5rem))] space-y-2.5"
+                          )
                         )}>
                         {editing ? (
                           status === "resolving" ? (
@@ -2604,13 +2607,21 @@ function Studio() {
                               onJumpPage={jumpToRefPage}
                             />
                           ) : anchor ? (
-                            <MixedProseEditor
+                            <ProseFormatPill
                               key={currentAnchor.id}
                               anchor={anchor}
+                              selectionText={selection.text}
                               disabled={working}
+                              lang={lang}
                               onSave={({ replacement, overrideSpan, overrideOriginal }) =>
                                 saveDirectEdit(currentAnchor, replacement, overrideSpan, overrideOriginal)}
-                              onJumpPage={jumpToRefPage}
+                              onCopy={text => {
+                                void copyText(text).then(() => setFeedback({ text: t("已复制选中文本。", "Copied selection.") }));
+                              }}
+                              onDismiss={() => {
+                                lookupSeq.current++;
+                                setGrounded(undefined);
+                              }}
                             />
                           ) : null
                         ) : <>

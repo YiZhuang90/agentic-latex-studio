@@ -3,10 +3,8 @@ import {
   Bold,
   Check,
   Italic,
-  Plus,
   RemoveFormatting,
   Strikethrough,
-  Trash2,
   Underline,
   X,
 } from "lucide-react";
@@ -14,8 +12,9 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent 
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
-import { Textarea } from "../components/ui/textarea";
+import { Tooltip, TooltipContent, TooltipTrigger } from "../components/ui/tooltip";
 import type { Anchor, CiteOption, LabelCategory, LabelOption, ParagraphEditAnchor, PdfLineMetric, RefItem, Size } from "./contracts";
+import type { Lang } from "./i18n";
 import { CitationEditor, renderMathPreviewHtml, VisualMathEditor } from "./mathEdit";
 import { cn } from "./utils";
 
@@ -30,12 +29,12 @@ export interface DirectEditSavePayload {
 /* -------------------------------------------------------------------------- */
 
 const TEXT_COLORS = [
-  { name: "", label: "默认颜色", hex: "" },
-  { name: "red", label: "红色", hex: "#ef4444" },
-  { name: "blue", label: "蓝色", hex: "#3b82f6" },
-  { name: "teal", label: "青绿", hex: "#10b981" },
-  { name: "orange", label: "橙色", hex: "#f97316" },
-  { name: "purple", label: "紫色", hex: "#a855f7" },
+  { name: "", label: "默认颜色", labelEn: "Default color", hex: "" },
+  { name: "red", label: "红色", labelEn: "Red", hex: "#ef4444" },
+  { name: "blue", label: "蓝色", labelEn: "Blue", hex: "#3b82f6" },
+  { name: "teal", label: "绿色", labelEn: "Green", hex: "#10b981" },
+  { name: "orange", label: "橙色", labelEn: "Orange", hex: "#f97316" },
+  { name: "purple", label: "紫色", labelEn: "Purple", hex: "#a855f7" },
 ] as const;
 
 const COLOR_HEX_MAP: Record<string, string> = {
@@ -574,30 +573,6 @@ function placeCaretAtEnd(el: HTMLElement) {
   sel.addRange(range);
 }
 
-function wrapTexRange(text: string, start: number, end: number, open: string, close: string): { next: string; newStart: number; newEnd: number } {
-  const selected = text.slice(start, end);
-  if (selected.startsWith(open) && selected.endsWith(close) && selected.length >= open.length + close.length) {
-    const inner = selected.slice(open.length, selected.length - close.length);
-    return {
-      next: text.slice(0, start) + inner + text.slice(end),
-      newStart: start,
-      newEnd: start + inner.length,
-    };
-  }
-  if (text.slice(Math.max(0, start - open.length), start) === open && text.slice(end, end + close.length) === close) {
-    return {
-      next: text.slice(0, start - open.length) + selected + text.slice(end + close.length),
-      newStart: start - open.length,
-      newEnd: end - open.length,
-    };
-  }
-  return {
-    next: text.slice(0, start) + open + selected + close + text.slice(end),
-    newStart: start + open.length,
-    newEnd: end + open.length,
-  };
-}
-
 function stripInlineTexStyles(tex: string): string {
   let out = tex;
   let prev = "";
@@ -612,34 +587,28 @@ function stripInlineTexStyles(tex: string): string {
 }
 
 /* -------------------------------------------------------------------------- */
-/*  MixedProseEditor Component                                                */
+/*  ProseFormatPill Component (1-Row Word/Notion Floating Format Pill)        */
 /* -------------------------------------------------------------------------- */
 
-interface ActiveChipState {
-  kind: "math" | "cite" | "ref";
-  chipId: string;
-  tex: string;
-}
-
-export function MixedProseEditor({
+export function ProseFormatPill({
   anchor,
+  selectionText,
   disabled,
+  lang = "zh",
   onSave,
-  onJumpPage,
+  onCopy,
+  onDismiss,
 }: {
   anchor: Anchor;
+  selectionText: string;
   disabled: boolean;
+  lang?: Lang;
   onSave: (payload: DirectEditSavePayload) => void;
-  onJumpPage: (page: number) => void;
+  onCopy?: (text: string) => void;
+  onDismiss: () => void;
 }) {
   const originSnippet = anchor.phrase_tex ?? anchor.tex_snippet ?? "";
   const styleCtx = anchor.style_context;
-  const macros = anchor.math_macros ?? EMPTY_MACROS;
-  const availableCites = anchor.available_cites ?? EMPTY_CITES;
-  const availableLabels = anchor.available_labels ?? EMPTY_LABELS;
-  const citeMap = useMemo(() => new Map(availableCites.map(c => [c.key, c])), [availableCites]);
-  const labelMap = useMemo(() => new Map(availableLabels.map(l => [l.key, l])), [availableLabels]);
-
   const initialStyle: PhraseStyle = useMemo(() => ({
     bold: !!styleCtx?.bold,
     italic: !!styleCtx?.italic,
@@ -652,108 +621,98 @@ export function MixedProseEditor({
     styleCtx && (styleCtx.bold || styleCtx.italic || styleCtx.underline || styleCtx.strike || styleCtx.color)
   );
 
-  const initialParsed = useMemo(() => parseProseNodes(originSnippet), [originSnippet]);
-
-  const [mode, setMode] = useState<"visual" | "tex">(initialParsed.supported ? "visual" : "tex");
-  const [texDraft, setTexDraft] = useState(originSnippet);
-  const [phraseStyle, setPhraseStyle] = useState<PhraseStyle>(initialStyle);
-  const [activeChip, setActiveChip] = useState<ActiveChipState | null>(null);
-  const [refChipSearch, setRefChipSearch] = useState("");
-  const [refChipCat, setRefChipCat] = useState<"all" | LabelCategory>("all");
-  const [insertRefOpen, setInsertRefOpen] = useState(false);
-  const [insertRefTab, setInsertRefTab] = useState<"cite" | "ref">(() => (availableCites.length > 0 ? "cite" : "ref"));
-  const [insertCiteCmd, setInsertCiteCmd] = useState<"citep" | "citet">("citep");
-  const [insertCiteKeys, setInsertCiteKeys] = useState<string[]>([]);
-  const [insertRefSearch, setInsertRefSearch] = useState("");
-  const [insertRefCat, setInsertRefCat] = useState<"all" | LabelCategory>("all");
-  const [insertAutoPrefix, setInsertAutoPrefix] = useState(true);
-  const [domVersion, setDomVersion] = useState(0);
-
-  const editorRef = useRef<HTMLDivElement>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const domSeedRef = useRef<string>(originSnippet);
-  const savedRangeRef = useRef<Range | null>(null);
-  const savedTexSelRef = useRef<{ start: number; end: number } | null>(null);
-
-  function captureCaret() {
-    if (mode === "visual") {
-      const root = editorRef.current;
-      const sel = window.getSelection();
-      if (root && sel && sel.rangeCount > 0 && root.contains(sel.anchorNode)) {
-        savedRangeRef.current = sel.getRangeAt(0).cloneRange();
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (
+        activeEl
+        && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA" || activeEl.isContentEditable)
+      ) {
+        return;
       }
-    } else {
-      const ta = textareaRef.current;
-      if (ta) {
-        savedTexSelRef.current = {
-          start: ta.selectionStart ?? texDraft.length,
-          end: ta.selectionEnd ?? texDraft.length,
-        };
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onDismiss();
+        return;
       }
-    }
-  }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {
+        const text = selectionText || anchor.selected_text || originSnippet;
+        if (text && onCopy) {
+          e.preventDefault();
+          e.stopPropagation();
+          onCopy(text);
+        }
+        return;
+      }
+      if ((e.key === "Backspace" || e.key === "Delete") && !disabled) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (hasOuterStyle && styleCtx?.outer_span && styleCtx.outer_tex) {
+          onSave({
+            replacement: "",
+            overrideSpan: styleCtx.outer_span,
+            overrideOriginal: styleCtx.outer_tex,
+          });
+        } else {
+          onSave({ replacement: "" });
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [anchor.selected_text, disabled, hasOuterStyle, onCopy, onDismiss, onSave, originSnippet, selectionText, styleCtx]);
 
-  function findChipEl(chipId: string | undefined): HTMLSpanElement | null {
-    if (!chipId || !editorRef.current) return null;
-    return editorRef.current.querySelector<HTMLSpanElement>(`[data-chip-id="${chipId}"]`);
-  }
-
-  useLayoutEffect(() => {
-    if (mode !== "visual") return;
-    const el = editorRef.current;
-    if (!el) return;
-    const parsed = parseProseNodes(domSeedRef.current);
-    el.innerHTML = "";
-    appendProseNodesToDom(el, parsed.nodes, macros, citeMap, labelMap);
-    el.focus();
-    placeCaretAtEnd(el);
-    captureCaret();
-    // Intentionally depend ONLY on [mode, domVersion] so state updates never wipe live DOM chips.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, domVersion]);
-
-  function syncFromDom(): string {
-    const el = editorRef.current;
-    if (!el) return texDraft;
-    const serialized = serializeChildNodes(el);
-    domSeedRef.current = serialized;
-    setTexDraft(serialized);
-    return serialized;
-  }
-
-  function highlightChipElement(next: ActiveChipState | null) {
-    const prevEl = findChipEl(activeChip?.chipId);
-    if (prevEl) prevEl.classList.remove("ring-2", "ring-primary");
-    const nextEl = findChipEl(next?.chipId);
-    if (nextEl) nextEl.classList.add("ring-2", "ring-primary");
-    setActiveChip(next);
-    if (next) setInsertRefOpen(false);
-    setRefChipSearch("");
-    setRefChipCat("all");
-  }
-
-  function styleChangedFromInitial(next: PhraseStyle): boolean {
-    return next.bold !== initialStyle.bold
-      || next.italic !== initialStyle.italic
-      || next.underline !== initialStyle.underline
-      || next.strike !== initialStyle.strike
-      || next.color !== initialStyle.color;
-  }
-
-  function handleSave() {
+  function applyAndSave(action: "bold" | "italic" | "underline" | "strike" | "clear" | { color: string }) {
     if (disabled) return;
-    const innerTex = mode === "visual" ? syncFromDom() : texDraft;
-    const changedStyle = styleChangedFromInitial(phraseStyle);
+    const italicCmd = styleCtx?.italic_cmd ?? "emph";
+    const colorSyntax = styleCtx?.color_syntax ?? "textcolor";
 
-    if (!changedStyle) {
-      onSave({ replacement: innerTex });
+    if (action === "clear") {
+      const cleaned = stripInlineTexStyles(originSnippet);
+      if (hasOuterStyle && styleCtx?.outer_span && styleCtx.outer_tex) {
+        const wrapped = styleCtx.is_note && styleCtx.outer_tex.startsWith("\\note{") && styleCtx.outer_tex.endsWith("}")
+          ? `\\note{${cleaned}}`
+          : cleaned;
+        onSave({
+          replacement: wrapped,
+          overrideSpan: styleCtx.outer_span,
+          overrideOriginal: styleCtx.outer_tex,
+        });
+      } else if (cleaned !== originSnippet) {
+        onSave({ replacement: cleaned });
+      } else {
+        onDismiss();
+      }
       return;
     }
 
-    const italicCmd = styleCtx?.italic_cmd ?? "emph";
-    const colorSyntax = styleCtx?.color_syntax ?? "textcolor";
-    let wrapped = applyPhraseStyles(innerTex, phraseStyle, italicCmd, colorSyntax);
+    const nextStyle: PhraseStyle = typeof action === "object"
+      ? { ...initialStyle, color: action.color && initialStyle.color.toLowerCase() === action.color ? "" : action.color }
+      : { ...initialStyle, [action]: !initialStyle[action] };
 
+    const changed = nextStyle.bold !== initialStyle.bold
+      || nextStyle.italic !== initialStyle.italic
+      || nextStyle.underline !== initialStyle.underline
+      || nextStyle.strike !== initialStyle.strike
+      || nextStyle.color !== initialStyle.color;
+
+    if (!changed) {
+      if (typeof action === "object" && !action.color) {
+        const strippedColor = originSnippet
+          .replace(/\\textcolor\{[^{}]+\}\{([^{}]*)\}/g, "$1")
+          .replace(/\{\\color\{[^{}]+\}\s*([^{}]*)\}/g, "$1");
+        if (strippedColor !== originSnippet) {
+          onSave({ replacement: strippedColor });
+          return;
+        }
+      }
+      onDismiss();
+      return;
+    }
+
+    let wrapped = applyPhraseStyles(originSnippet, nextStyle, italicCmd, colorSyntax);
     if (hasOuterStyle && styleCtx?.outer_span && styleCtx.outer_tex) {
       if (styleCtx.is_note && styleCtx.outer_tex.startsWith("\\note{") && styleCtx.outer_tex.endsWith("}")) {
         wrapped = `\\note{${wrapped}}`;
@@ -769,1176 +728,96 @@ export function MixedProseEditor({
     onSave({ replacement: wrapped });
   }
 
-  function switchToTex() {
-    highlightChipElement(null);
-    const synced = mode === "visual" ? syncFromDom() : texDraft;
-    setTexDraft(synced);
-    setMode("tex");
-    requestAnimationFrame(() => {
-      const ta = textareaRef.current;
-      if (!ta) return;
-      ta.focus();
-      const len = ta.value.length;
-      ta.setSelectionRange(len, len);
-    });
-  }
-
-  function switchToVisual() {
-    const reparsed = parseProseNodes(texDraft);
-    if (!reparsed.supported) return;
-    domSeedRef.current = texDraft;
-    highlightChipElement(null);
-    setMode("visual");
-    setDomVersion(v => v + 1);
-  }
-
-  function applyFormat(action: "bold" | "italic" | "underline" | "strike" | "clear" | { color: string }) {
-    if (disabled) return;
-
-    // TeX mode: operate on textarea sub-selection if non-empty, else toggle whole-phrase style
-    if (mode === "tex") {
-      const ta = textareaRef.current;
-      const start = ta?.selectionStart ?? 0;
-      const end = ta?.selectionEnd ?? 0;
-      if (ta && start < end) {
-        if (action === "clear") {
-          const cleaned = stripInlineTexStyles(texDraft.slice(start, end));
-          const next = texDraft.slice(0, start) + cleaned + texDraft.slice(end);
-          setTexDraft(next);
-          requestAnimationFrame(() => { ta.focus(); ta.setSelectionRange(start, start + cleaned.length); });
-          return;
-        }
-        const [open, close] = typeof action === "object"
-          ? (action.color ? [`\\textcolor{${action.color}}{`, "}"] : ["", ""])
-          : action === "bold" ? ["\\textbf{", "}"]
-          : action === "italic" ? ["\\emph{", "}"]
-          : action === "underline" ? ["\\underline{", "}"]
-          : ["\\sout{", "}"];
-        if (!open) {
-          const cleaned = texDraft.slice(start, end).replace(/\\textcolor\{[^{}]+\}\{([^{}]*)\}/g, "$1");
-          const next = texDraft.slice(0, start) + cleaned + texDraft.slice(end);
-          setTexDraft(next);
-          return;
-        }
-        const res = wrapTexRange(texDraft, start, end, open, close);
-        setTexDraft(res.next);
-        requestAnimationFrame(() => { ta.focus(); ta.setSelectionRange(res.newStart, res.newEnd); });
-        return;
-      }
-      // No sub-selection -> toggle whole-phrase style
-      if (action === "clear") {
-        setPhraseStyle({ bold: false, italic: false, underline: false, strike: false, color: "" });
-        setTexDraft(prev => stripInlineTexStyles(prev));
-      } else if (typeof action === "object") {
-        setPhraseStyle(prev => ({ ...prev, color: prev.color === action.color ? "" : action.color }));
-      } else {
-        setPhraseStyle(prev => ({ ...prev, [action]: !prev[action] }));
-      }
-      return;
-    }
-
-    // Visual mode: check for non-collapsed selection inside editorRef
-    const root = editorRef.current;
-    const sel = window.getSelection();
-    const hasSubSelection = !!(
-      root
-      && sel
-      && !sel.isCollapsed
-      && sel.rangeCount > 0
-      && root.contains(sel.anchorNode)
-      && root.contains(sel.focusNode)
-    );
-
-    if (hasSubSelection && root && sel) {
-      const range = sel.getRangeAt(0);
-      if (action === "clear") {
-        const ancestor = findStyleAncestor(root, range.commonAncestorContainer, el =>
-          ["STRONG", "B", "EM", "I", "U", "S", "STRIKE", "DEL"].includes(el.tagName) || !!el.dataset.texColor
-        );
-        if (ancestor) unwrapElement(ancestor);
-        else {
-          const frag = range.extractContents();
-          const walker = document.createTreeWalker(frag, NodeFilter.SHOW_ELEMENT);
-          const toUnwrap: HTMLElement[] = [];
-          while (walker.nextNode()) {
-            const el = walker.currentNode as HTMLElement;
-            if (["STRONG", "B", "EM", "I", "U", "S", "STRIKE", "DEL"].includes(el.tagName) || el.dataset.texColor) {
-              toUnwrap.push(el);
-            }
-          }
-          toUnwrap.forEach(unwrapElement);
-          range.insertNode(frag);
-        }
-        syncFromDom();
-        return;
-      }
-
-      if (typeof action === "object") {
-        const existingColor = findStyleAncestor(root, range.commonAncestorContainer, el => !!el.dataset.texColor);
-        if (!action.color) {
-          if (existingColor) unwrapElement(existingColor);
-        } else if (existingColor && existingColor.textContent === range.toString()) {
-          existingColor.dataset.texColor = action.color;
-          existingColor.style.color = colorCss(action.color) ?? "";
-        } else {
-          const span = root.ownerDocument.createElement("span");
-          span.dataset.texColor = action.color;
-          span.style.color = colorCss(action.color) ?? "";
-          span.appendChild(range.extractContents());
-          range.insertNode(span);
-          const nextRange = root.ownerDocument.createRange();
-          nextRange.selectNodeContents(span);
-          sel.removeAllRanges();
-          sel.addRange(nextRange);
-        }
-        syncFromDom();
-        return;
-      }
-
-      const tagInfo = action === "bold" ? { tag: "strong", match: ["STRONG", "B"], cmd: "textbf" }
-        : action === "italic" ? { tag: "em", match: ["EM", "I"], cmd: "emph" }
-        : action === "underline" ? { tag: "u", match: ["U"], cmd: "underline" }
-        : { tag: "s", match: ["S", "STRIKE", "DEL"], cmd: "sout" };
-
-      const existing = findStyleAncestor(root, range.commonAncestorContainer, el => tagInfo.match.includes(el.tagName));
-      if (existing) {
-        unwrapElement(existing);
-      } else {
-        const wrapper = root.ownerDocument.createElement(tagInfo.tag);
-        wrapper.dataset.texCmd = tagInfo.cmd;
-        wrapper.appendChild(range.extractContents());
-        range.insertNode(wrapper);
-        const nextRange = root.ownerDocument.createRange();
-        nextRange.selectNodeContents(wrapper);
-        sel.removeAllRanges();
-        sel.addRange(nextRange);
-      }
-      syncFromDom();
-      return;
-    }
-
-    // No sub-selection -> toggle whole-phrase style!
-    if (action === "clear") {
-      setPhraseStyle({ bold: false, italic: false, underline: false, strike: false, color: "" });
-      const cleaned = stripInlineTexStyles(syncFromDom());
-      domSeedRef.current = cleaned;
-      setTexDraft(cleaned);
-      setDomVersion(v => v + 1);
-    } else if (typeof action === "object") {
-      setPhraseStyle(prev => ({ ...prev, color: prev.color === action.color ? "" : action.color }));
-    } else {
-      setPhraseStyle(prev => ({ ...prev, [action]: !prev[action] }));
-    }
-  }
-
-  function insertMathChip() {
-    if (disabled) return;
-    setInsertRefOpen(false);
-    if (mode === "tex") {
-      const ta = textareaRef.current;
-      const pos = ta?.selectionStart ?? savedTexSelRef.current?.start ?? texDraft.length;
-      const end = ta?.selectionEnd ?? savedTexSelRef.current?.end ?? pos;
-      const next = texDraft.slice(0, pos) + "$x$" + texDraft.slice(end);
-      setTexDraft(next);
-      requestAnimationFrame(() => {
-        if (!ta) return;
-        ta.focus();
-        ta.setSelectionRange(pos + 1, pos + 2);
-      });
-      return;
-    }
-    const root = editorRef.current;
-    if (!root) return;
-    const chip = createChipElement(
-      root.ownerDocument,
-      { kind: "math", raw: "$x$", open: "$", close: "$", inner: "x" },
-      macros,
-      citeMap,
-      labelMap
-    );
-    const sel = window.getSelection();
-    const targetRange = (sel && sel.rangeCount > 0 && root.contains(sel.anchorNode))
-      ? sel.getRangeAt(0)
-      : (savedRangeRef.current && root.contains(savedRangeRef.current.startContainer))
-        ? savedRangeRef.current.cloneRange()
-        : null;
-    if (targetRange) {
-      targetRange.deleteContents();
-      targetRange.insertNode(chip);
-      targetRange.setStartAfter(chip);
-      targetRange.collapse(true);
-      savedRangeRef.current = targetRange.cloneRange();
-      sel?.removeAllRanges();
-      sel?.addRange(targetRange);
-    } else {
-      root.appendChild(chip);
-    }
-    syncFromDom();
-    highlightChipElement({ kind: "math", chipId: chip.dataset.chipId ?? "", tex: "$x$" });
-  }
-
-  function toggleInsertRefPanel() {
-    if (disabled) return;
-    captureCaret();
-    if (!insertRefOpen) {
-      highlightChipElement(null);
-      setInsertRefSearch("");
-      setInsertRefCat("all");
-      setInsertCiteKeys([]);
-      if (insertRefTab === "cite" && availableCites.length === 0 && availableLabels.length > 0) {
-        setInsertRefTab("ref");
-      }
-      setInsertRefOpen(true);
-    } else {
-      setInsertRefOpen(false);
-    }
-  }
-
-  function resolveVisualInsertRange(root: HTMLElement): Range {
-    const saved = savedRangeRef.current;
-    if (saved && root.contains(saved.startContainer) && root.contains(saved.endContainer)) {
-      return saved.cloneRange();
-    }
-    const sel = window.getSelection();
-    if (sel && sel.rangeCount > 0 && root.contains(sel.anchorNode)) {
-      return sel.getRangeAt(0).cloneRange();
-    }
-    const fallback = root.ownerDocument.createRange();
-    fallback.selectNodeContents(root);
-    fallback.collapse(false);
-    return fallback;
-  }
-
-  function getVisualTextBeforeRange(root: HTMLElement, range: Range): { text: string; textNode: Text | null; offset: number } {
-    if (range.startContainer.nodeType === Node.TEXT_NODE) {
-      const tn = range.startContainer as Text;
-      return { text: (tn.textContent ?? "").slice(0, range.startOffset), textNode: tn, offset: range.startOffset };
-    }
-    if (range.startContainer.nodeType === Node.ELEMENT_NODE && range.startOffset > 0) {
-      const prev = range.startContainer.childNodes[range.startOffset - 1];
-      if (prev && prev.nodeType === Node.TEXT_NODE) {
-        const tn = prev as Text;
-        const val = tn.textContent ?? "";
-        return { text: val, textNode: tn, offset: val.length };
-      }
-    }
-    if (root.lastChild && root.lastChild.nodeType === Node.TEXT_NODE && range.startContainer === root && range.startOffset === root.childNodes.length) {
-      const tn = root.lastChild as Text;
-      const val = tn.textContent ?? "";
-      return { text: val, textNode: tn, offset: val.length };
-    }
-    return { text: "", textNode: null, offset: 0 };
-  }
-
-  function insertCrossRefAtCaret(opt: LabelOption) {
-    if (disabled) return;
-    const existingPrefixRe = /(?:^|[\s(])(?:figures?|figs?\.|tables?|tabs?\.|eqs?\.|equations?|sections?|secs?\.|\\S|§)([\u00A0 ]?)$/i;
-
-    if (mode === "tex") {
-      const pos = savedTexSelRef.current?.start ?? textareaRef.current?.selectionStart ?? texDraft.length;
-      const end = savedTexSelRef.current?.end ?? textareaRef.current?.selectionEnd ?? pos;
-      let before = texDraft.slice(0, pos);
-      const after = texDraft.slice(end);
-      const hasExistingPrefix = existingPrefixRe.test(before);
-      let insertStr = "";
-      if (hasExistingPrefix) {
-        if (before.endsWith(" ")) before = before.slice(0, -1) + "~";
-        insertStr = `\\ref{${opt.key}}`;
-      } else {
-        const leadSpace = /[A-Za-z0-9)]$/.test(before) ? " " : "";
-        if (insertAutoPrefix) {
-          if (opt.category === "fig") insertStr = `${leadSpace}figure~\\ref{${opt.key}}`;
-          else if (opt.category === "tab") insertStr = `${leadSpace}table~\\ref{${opt.key}}`;
-          else if (opt.category === "eq") insertStr = `${leadSpace}\\eqref{${opt.key}}`;
-          else if (opt.category === "sec") insertStr = `${leadSpace}\\S\\ref{${opt.key}}`;
-          else insertStr = `${leadSpace}\\ref{${opt.key}}`;
-        } else {
-          insertStr = `${leadSpace}\\ref{${opt.key}}`;
-        }
-      }
-      const next = before + insertStr + after;
-      const newCaret = before.length + insertStr.length;
-      setTexDraft(next);
-      setInsertRefOpen(false);
-      savedTexSelRef.current = { start: newCaret, end: newCaret };
-      requestAnimationFrame(() => {
-        const ta = textareaRef.current;
-        if (!ta) return;
-        ta.focus();
-        ta.setSelectionRange(newCaret, newCaret);
-      });
-      return;
-    }
-
-    const root = editorRef.current;
-    if (!root) return;
-    const range = resolveVisualInsertRange(root);
-    range.deleteContents();
-    const { text: textBefore, textNode, offset } = getVisualTextBeforeRange(root, range);
-    const hasExistingPrefix = existingPrefixRe.test(textBefore);
-
-    let prefixText = "";
-    let cmd = "ref";
-    if (hasExistingPrefix) {
-      if (textBefore.endsWith(" ") && textNode && offset > 0) {
-        const full = textNode.textContent ?? "";
-        textNode.textContent = full.slice(0, offset - 1) + "\u00A0" + full.slice(offset);
-        range.setStart(textNode, offset);
-        range.collapse(true);
-      }
-      cmd = "ref";
-    } else {
-      const leadSpace = /[A-Za-z0-9)]$/.test(textBefore) ? " " : "";
-      if (insertAutoPrefix) {
-        if (opt.category === "fig") prefixText = `${leadSpace}figure\u00A0`;
-        else if (opt.category === "tab") prefixText = `${leadSpace}table\u00A0`;
-        else if (opt.category === "eq") { prefixText = leadSpace; cmd = "eqref"; }
-        else if (opt.category === "sec") prefixText = `${leadSpace}§`;
-        else prefixText = leadSpace;
-      } else {
-        prefixText = leadSpace;
-      }
-    }
-
-    const rawTex = `\\${cmd}{${opt.key}}`;
-    const chip = createChipElement(
-      root.ownerDocument,
-      { kind: "ref", raw: rawTex, cmd, key: opt.key },
-      macros,
-      citeMap,
-      labelMap
-    );
-
-    const frag = root.ownerDocument.createDocumentFragment();
-    if (prefixText) frag.appendChild(root.ownerDocument.createTextNode(prefixText));
-    frag.appendChild(chip);
-    range.insertNode(frag);
-
-    const afterRange = root.ownerDocument.createRange();
-    afterRange.setStartAfter(chip);
-    afterRange.collapse(true);
-    savedRangeRef.current = afterRange.cloneRange();
-    syncFromDom();
-    setInsertRefOpen(false);
-    requestAnimationFrame(() => {
-      root.focus();
-      const sel = window.getSelection();
-      sel?.removeAllRanges();
-      sel?.addRange(afterRange);
-    });
-  }
-
-  function insertCitationsAtCaret(keysToInsert: string[]) {
-    if (disabled || keysToInsert.length === 0) return;
-    const rawTex = `\\${insertCiteCmd}{${keysToInsert.join(", ")}}`;
-
-    if (mode === "tex") {
-      const pos = savedTexSelRef.current?.start ?? textareaRef.current?.selectionStart ?? texDraft.length;
-      const end = savedTexSelRef.current?.end ?? textareaRef.current?.selectionEnd ?? pos;
-      const before = texDraft.slice(0, pos);
-      const after = texDraft.slice(end);
-      const leadSpace = /[A-Za-z0-9)]$/.test(before) ? " " : "";
-      const next = before + leadSpace + rawTex + after;
-      const newCaret = before.length + leadSpace.length + rawTex.length;
-      setTexDraft(next);
-      setInsertCiteKeys([]);
-      setInsertRefOpen(false);
-      savedTexSelRef.current = { start: newCaret, end: newCaret };
-      requestAnimationFrame(() => {
-        const ta = textareaRef.current;
-        if (!ta) return;
-        ta.focus();
-        ta.setSelectionRange(newCaret, newCaret);
-      });
-      return;
-    }
-
-    const root = editorRef.current;
-    if (!root) return;
-    const range = resolveVisualInsertRange(root);
-    range.deleteContents();
-    const { text: textBefore } = getVisualTextBeforeRange(root, range);
-    const leadSpace = /[A-Za-z0-9)]$/.test(textBefore) ? " " : "";
-    const chip = createChipElement(
-      root.ownerDocument,
-      { kind: "cite", raw: rawTex, cmd: insertCiteCmd, opts: "", keys: keysToInsert },
-      macros,
-      citeMap,
-      labelMap
-    );
-
-    const frag = root.ownerDocument.createDocumentFragment();
-    if (leadSpace) frag.appendChild(root.ownerDocument.createTextNode(leadSpace));
-    frag.appendChild(chip);
-    range.insertNode(frag);
-
-    const afterRange = root.ownerDocument.createRange();
-    afterRange.setStartAfter(chip);
-    afterRange.collapse(true);
-    savedRangeRef.current = afterRange.cloneRange();
-    syncFromDom();
-    setInsertCiteKeys([]);
-    setInsertRefOpen(false);
-    requestAnimationFrame(() => {
-      root.focus();
-      const sel = window.getSelection();
-      sel?.removeAllRanges();
-      sel?.addRange(afterRange);
-    });
-  }
-
-  function updateActiveMathChip(nextTex: string) {
-    if (!activeChip || activeChip.kind !== "math") return;
-    const el = findChipEl(activeChip.chipId);
-    if (!el) return;
-    const open = el.dataset.delimOpen || "$";
-    const close = el.dataset.delimClose || "$";
-    const inner = nextTex.startsWith(open) && nextTex.endsWith(close)
-      ? nextTex.slice(open.length, nextTex.length - close.length)
-      : nextTex.replace(/^\$+/, "").replace(/\$+$/, "");
-    el.dataset.tex = nextTex;
-    el.dataset.mathInner = inner;
-    el.title = `${nextTex}（点击可视化编辑公式）`;
-    el.innerHTML = renderMathPreviewHtml(inner, macros);
-    syncFromDom();
-    highlightChipElement(null);
-  }
-
-  function updateActiveCiteChip(nextTex: string) {
-    if (!activeChip || activeChip.kind !== "cite") return;
-    const el = findChipEl(activeChip.chipId);
-    if (!el) return;
-    const m = nextTex.trim().match(/^\\([A-Za-z*]+)((?:\[[^\]]*\])*)\{([^{}]+)\}$/);
-    const cmd = m?.[1] || "citep";
-    const keys = m?.[3] ? m[3].split(",").map(s => s.trim()).filter(Boolean) : [];
-    el.dataset.tex = nextTex;
-    el.dataset.citeCmd = cmd;
-    el.dataset.citeKeys = keys.join(",");
-    el.title = `${nextTex}（点击编辑文献引用）`;
-    el.textContent = keys.length ? formatCiteChipLabel(keys, cmd, citeMap) : nextTex;
-    syncFromDom();
-    highlightChipElement(null);
-  }
-
-  function updateActiveRefChip(nextKey: string) {
-    if (!activeChip || activeChip.kind !== "ref") return;
-    const el = findChipEl(activeChip.chipId);
-    if (!el) return;
-    const cmd = el.dataset.refCmd || "ref";
-    const nextTex = `\\${cmd}{${nextKey}}`;
-    const info = labelMap.get(nextKey);
-    el.dataset.tex = nextTex;
-    el.dataset.refKey = nextKey;
-    el.title = `${nextTex}${info?.title ? ` — ${info.title}` : ""}（点击切换或跳转目标）`;
-    el.textContent = formatRefChipLabel(cmd, nextKey, labelMap);
-
-    // Smart prefix adaptation on immediately preceding text node (e.g. Table -> Figure)
-    const prevNode = el.previousSibling;
-    if (prevNode && prevNode.nodeType === Node.TEXT_NODE && info) {
-      const txt = prevNode.textContent ?? "";
-      if (info.category === "fig" && /(?:^|\b)(Table|table)([\u00A0 ])$/.test(txt)) {
-        prevNode.textContent = txt.replace(/(Table|table)([\u00A0 ])$/, (_, word: string, sp: string) =>
-          `${word[0] === "T" ? "Figure" : "figure"}${sp}`
-        );
-      } else if (info.category === "tab" && /(?:^|\b)(Figure|figure|Fig\.|fig\.)([\u00A0 ])$/.test(txt)) {
-        prevNode.textContent = txt.replace(/(Figure|figure|Fig\.|fig\.)([\u00A0 ])$/, (_, word: string, sp: string) =>
-          `${word[0] === "F" ? "Table" : "table"}${sp}`
-        );
-      }
-    }
-
-    syncFromDom();
-    highlightChipElement(null);
-  }
-
-  function removeActiveChip() {
-    if (!activeChip) return;
-    findChipEl(activeChip.chipId)?.remove();
-    highlightChipElement(null);
-    syncFromDom();
-  }
-
-  const canSwitchVisual = mode === "tex" && parseProseNodes(texDraft).supported;
-  const isShortSingleLine = !originSnippet.includes("\n") && originSnippet.length <= 48 && !initialParsed.hasChips;
-  const lineCount = texDraft.split("\n").length;
-  const texRows = texDraft.length > 160
-    ? Math.min(14, Math.max(5, Math.ceil(texDraft.length / 64) + lineCount - 1))
-    : Math.min(8, Math.max(2, Math.ceil(texDraft.length / 48) + lineCount - 1));
-
   const styleBtnCls = (active: boolean) => cn(
-    "inline-flex size-6 items-center justify-center rounded text-xs transition-colors disabled:opacity-45",
+    "inline-flex size-6 cursor-pointer items-center justify-center rounded text-xs transition-colors focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-45",
     active
-      ? "bg-accent text-foreground ring-1 ring-input"
-      : "text-muted-foreground hover:bg-accent/70 hover:text-foreground"
+      ? "bg-brand-soft text-brand ring-1 ring-brand/35"
+      : "text-muted-foreground hover:bg-accent hover:text-foreground"
   );
 
-  const filteredRefLabels = useMemo(() => {
-    const q = refChipSearch.trim().toLowerCase();
-    return availableLabels.filter(item => {
-      if (refChipCat !== "all" && item.category !== refChipCat) return false;
-      if (!q) return true;
-      return item.key.toLowerCase().includes(q)
-        || (item.number?.toLowerCase().includes(q) ?? false)
-        || (item.title?.toLowerCase().includes(q) ?? false);
-    });
-  }, [availableLabels, refChipSearch, refChipCat]);
+  const fmtButtons = [
+    ["bold", lang === "en" ? "Bold" : "加粗", initialStyle.bold, Bold],
+    ["italic", lang === "en" ? "Italic" : "斜体", initialStyle.italic, Italic],
+    ["underline", lang === "en" ? "Underline" : "下划线", initialStyle.underline, Underline],
+    ["strike", lang === "en" ? "Strikethrough" : "删除线", initialStyle.strike, Strikethrough],
+  ] as const;
 
-  const filteredInsertCites = useMemo(() => {
-    const q = insertRefSearch.trim().toLowerCase();
-    if (!q) return availableCites;
-    return availableCites.filter(item =>
-      item.label.toLowerCase().includes(q)
-      || item.key.toLowerCase().includes(q)
-      || (item.title?.toLowerCase().includes(q) ?? false)
-    );
-  }, [availableCites, insertRefSearch]);
-
-  const filteredInsertLabels = useMemo(() => {
-    const q = insertRefSearch.trim().toLowerCase();
-    return availableLabels.filter(item => {
-      if (insertRefCat !== "all" && item.category !== insertRefCat) return false;
-      if (!q) return true;
-      return item.key.toLowerCase().includes(q)
-        || (item.number?.toLowerCase().includes(q) ?? false)
-        || (item.title?.toLowerCase().includes(q) ?? false);
-    });
-  }, [availableLabels, insertRefSearch, insertRefCat]);
+  const clearLabel = lang === "en" ? "Clear formatting" : "清除样式";
 
   return (
-    <div className="space-y-2">
-      {/* Compact Formatting & Mode Toolbar */}
-      <div className="flex flex-wrap items-center gap-1 border-b border-border/70 pb-1.5">
-        <div className="inline-flex items-center gap-0.5">
-          <button
-            type="button"
-            title="加粗（\\textbf）"
-            aria-label="加粗"
-            aria-pressed={phraseStyle.bold}
-            disabled={disabled}
-            onMouseDown={e => e.preventDefault()}
-            onClick={() => applyFormat("bold")}
-            className={styleBtnCls(phraseStyle.bold)}
-          >
-            <Bold className="size-3.5" />
-          </button>
-          <button
-            type="button"
-            title="斜体（\\emph）"
-            aria-label="斜体"
-            aria-pressed={phraseStyle.italic}
-            disabled={disabled}
-            onMouseDown={e => e.preventDefault()}
-            onClick={() => applyFormat("italic")}
-            className={styleBtnCls(phraseStyle.italic)}
-          >
-            <Italic className="size-3.5" />
-          </button>
-          <button
-            type="button"
-            title="下划线（\\underline）"
-            aria-label="下划线"
-            aria-pressed={phraseStyle.underline}
-            disabled={disabled}
-            onMouseDown={e => e.preventDefault()}
-            onClick={() => applyFormat("underline")}
-            className={styleBtnCls(phraseStyle.underline)}
-          >
-            <Underline className="size-3.5" />
-          </button>
-          <button
-            type="button"
-            title="中划线（\\sout）"
-            aria-label="中划线"
-            aria-pressed={phraseStyle.strike}
-            disabled={disabled}
-            onMouseDown={e => e.preventDefault()}
-            onClick={() => applyFormat("strike")}
-            className={styleBtnCls(phraseStyle.strike)}
-          >
-            <Strikethrough className="size-3.5" />
-          </button>
-        </div>
-
-        <span aria-hidden className="mx-0.5 h-3.5 w-px bg-border/80" />
-
-        {/* Color Swatches */}
-        <div className="inline-flex items-center gap-1" role="group" aria-label="文字颜色">
-          {TEXT_COLORS.map(item => {
-            const selected = phraseStyle.color.toLowerCase() === item.name;
-            return (
+    <div
+      role="toolbar"
+      aria-label={lang === "en" ? "Text formatting" : "文本样式"}
+      className="flex items-center gap-1"
+    >
+      <div className="inline-flex items-center gap-0.5">
+        {fmtButtons.map(([act, label, active, Icon]) => (
+          <Tooltip key={act}>
+            <TooltipTrigger asChild>
               <button
-                key={item.name || "default"}
                 type="button"
-                title={item.label}
-                aria-label={item.label}
-                aria-pressed={selected}
+                aria-label={label}
+                aria-pressed={active}
                 disabled={disabled}
                 onMouseDown={e => e.preventDefault()}
-                onClick={() => applyFormat({ color: item.name })}
-                className={cn(
-                  "inline-flex size-4 items-center justify-center rounded-full border transition-transform hover:scale-110 disabled:opacity-45",
-                  item.hex ? "border-black/20 dark:border-white/25" : "border-border bg-card",
-                  selected && "ring-2 ring-primary ring-offset-1 ring-offset-popover"
-                )}
-                style={item.hex ? { backgroundColor: item.hex } : undefined}
+                onClick={() => applyAndSave(act)}
+                className={styleBtnCls(active)}
               >
-                {!item.hex && <span className="block h-px w-2.5 -rotate-45 bg-muted-foreground" />}
+                <Icon className="size-3.5" />
               </button>
-            );
-          })}
-        </div>
+            </TooltipTrigger>
+            <TooltipContent side="top">{label}</TooltipContent>
+          </Tooltip>
+        ))}
+      </div>
 
-        <button
-          type="button"
-          title="清除样式"
-          aria-label="清除样式"
-          disabled={disabled}
-          onMouseDown={e => e.preventDefault()}
-          onClick={() => applyFormat("clear")}
-          className={styleBtnCls(false)}
-        >
-          <RemoveFormatting className="size-3.5" />
-        </button>
+      <span aria-hidden className="mx-0.5 h-3.5 w-px bg-border/80" />
 
-        <div className="ml-auto flex items-center gap-1">
-          <Button
+      <div className="inline-flex items-center gap-1" role="group" aria-label={lang === "en" ? "Text color" : "文字颜色"}>
+        {TEXT_COLORS.map(item => {
+          const selected = initialStyle.color.toLowerCase() === item.name;
+          const colorLabel = lang === "en" ? item.labelEn : item.label;
+          return (
+            <Tooltip key={item.name || "default"}>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  aria-label={colorLabel}
+                  aria-pressed={selected}
+                  disabled={disabled}
+                  onMouseDown={e => e.preventDefault()}
+                  onClick={() => applyAndSave({ color: item.name })}
+                  className={cn(
+                    "inline-flex size-4 cursor-pointer items-center justify-center rounded-full border transition-transform hover:scale-110 focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-45",
+                    item.hex ? "border-black/20 dark:border-white/25" : "border-border bg-card",
+                    selected && "ring-2 ring-brand ring-offset-1 ring-offset-popover"
+                  )}
+                  style={item.hex ? { backgroundColor: item.hex } : undefined}
+                >
+                  {!item.hex && <span className="block h-px w-2.5 -rotate-45 bg-muted-foreground" />}
+                </button>
+              </TooltipTrigger>
+              <TooltipContent side="top">{colorLabel}</TooltipContent>
+            </Tooltip>
+          );
+        })}
+      </div>
+
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <button
             type="button"
-            size="sm"
-            variant="ghost"
-            title="在光标处插入行内公式"
-            className="h-6 gap-0.5 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+            aria-label={clearLabel}
             disabled={disabled}
             onMouseDown={e => e.preventDefault()}
-            onClick={insertMathChip}
+            onClick={() => applyAndSave("clear")}
+            className={styleBtnCls(false)}
           >
-            <Plus className="size-3" />公式
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            title="在光标处插入文献引用或文内交叉引用"
-            aria-expanded={insertRefOpen}
-            className={cn(
-              "h-6 gap-0.5 px-1.5 text-[11px] transition-colors",
-              insertRefOpen
-                ? "bg-accent font-medium text-foreground ring-1 ring-input"
-                : "text-muted-foreground hover:text-foreground"
-            )}
-            disabled={disabled}
-            onMouseDown={e => e.preventDefault()}
-            onClick={toggleInsertRefPanel}
-          >
-            <Plus className="size-3" />引用
-          </Button>
-          {mode === "visual" ? (
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              className="h-6 px-1.5 font-mono text-[11px] text-muted-foreground hover:text-foreground"
-              disabled={disabled}
-              onClick={switchToTex}
-            >
-              TeX
-            </Button>
-          ) : (
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              className="h-6 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
-              disabled={disabled || !canSwitchVisual}
-              title={canSwitchVisual ? "切换回混排可视化模式" : "当前含复杂宏，请在 TeX 模式编辑"}
-              onClick={switchToVisual}
-            >
-              可视化
-            </Button>
-          )}
-        </div>
-      </div>
-
-      {/* Main Editing Surface */}
-      {mode === "visual" ? (
-        <div
-          id={activeChip ? undefined : "direct-edit-input"}
-          ref={editorRef}
-          role="textbox"
-          aria-multiline="true"
-          aria-label="直接修改内容"
-          contentEditable={!disabled}
-          suppressContentEditableWarning
-          style={colorCss(phraseStyle.color) ? { color: colorCss(phraseStyle.color) } : undefined}
-          className={cn(
-            "min-h-9 max-h-[min(24rem,62vh)] w-full overflow-y-auto rounded-md border border-border bg-card px-2.5 py-2 text-[13px] leading-relaxed text-foreground focus-visible:outline-2 focus-visible:outline-ring",
-            phraseStyle.bold && "font-bold",
-            phraseStyle.italic && "italic",
-            phraseStyle.underline && "underline",
-            phraseStyle.strike && "line-through",
-            disabled && "opacity-55"
-          )}
-          onInput={() => { syncFromDom(); captureCaret(); }}
-          onKeyUp={captureCaret}
-          onMouseUp={captureCaret}
-          onFocus={captureCaret}
-          onPaste={event => {
-            event.preventDefault();
-            const plain = event.clipboardData.getData("text/plain");
-            if (plain) document.execCommand("insertText", false, plain);
-            syncFromDom();
-            captureCaret();
-          }}
-          onClick={event => {
-            const chip = (event.target as HTMLElement).closest<HTMLSpanElement>("[data-atom-kind]");
-            if (chip && editorRef.current?.contains(chip)) {
-              event.preventDefault();
-              const kind = chip.dataset.atomKind as ActiveChipState["kind"];
-              highlightChipElement({ kind, chipId: chip.dataset.chipId ?? "", tex: chip.dataset.tex ?? "" });
-            } else {
-              if (activeChip) highlightChipElement(null);
-              captureCaret();
-            }
-          }}
-          onKeyDown={event => {
-            if (event.nativeEvent.isComposing) return;
-            if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
-              event.preventDefault();
-              handleSave();
-            } else if (event.key === "Enter" && !event.shiftKey && isShortSingleLine && !activeChip && !insertRefOpen) {
-              event.preventDefault();
-              handleSave();
-            }
-          }}
-        />
-      ) : (
-        <Textarea
-          id="direct-edit-input"
-          ref={textareaRef}
-          aria-label="直接修改 TeX 内容"
-          rows={texRows}
-          value={texDraft}
-          disabled={disabled}
-          onChange={event => { setTexDraft(event.target.value); captureCaret(); }}
-          onSelect={captureCaret}
-          onKeyUp={captureCaret}
-          onMouseUp={captureCaret}
-          style={colorCss(phraseStyle.color) ? { color: colorCss(phraseStyle.color) } : undefined}
-          className={cn(
-            "[field-sizing:content] min-h-16 max-h-[min(24rem,62vh)] font-mono text-xs leading-relaxed",
-            phraseStyle.bold && "font-bold",
-            phraseStyle.italic && "italic",
-            phraseStyle.underline && "underline",
-            phraseStyle.strike && "line-through"
-          )}
-          onKeyDown={event => {
-            if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && !event.nativeEvent.isComposing) {
-              event.preventDefault();
-              handleSave();
-            }
-          }}
-        />
-      )}
-
-      {/* Embedded Inline Chip Sub-Editor (Smooth Accordion) */}
-      <div className="ui-accordion" data-open={mode === "visual" && activeChip ? "true" : "false"}>
-        <div>
-      {mode === "visual" && activeChip && (() => {
-        const activeChipEl = findChipEl(activeChip.chipId);
-        return (
-        <div className="space-y-1.5 rounded-lg border border-border bg-muted/45 p-2">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-medium text-primary">
-              {activeChip.kind === "math" ? "编辑行内公式" : activeChip.kind === "cite" ? "编辑行内引文" : "编辑交叉引用"}
-            </span>
-            <div className="flex items-center gap-1">
-              {activeChip.kind === "ref" && (() => {
-                const key = activeChipEl?.dataset.refKey ?? "";
-                const targetPage = labelMap.get(key)?.target_page;
-                return targetPage ? (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    className="h-5 gap-0.5 px-1.5 text-[11px] text-primary"
-                    onClick={() => onJumpPage(targetPage)}
-                  >
-                    <ArrowUpRight className="size-3" />跳转第 {targetPage} 页
-                  </Button>
-                ) : null;
-              })()}
-              <Button
-                type="button"
-                size="icon"
-                variant="ghost"
-                aria-label="删除此行内项"
-                className="size-5 text-muted-foreground hover:text-destructive"
-                onClick={removeActiveChip}
-              >
-                <Trash2 className="size-3" />
-              </Button>
-              <Button
-                type="button"
-                size="icon"
-                variant="ghost"
-                aria-label="关闭行内编辑器"
-                className="size-5 text-muted-foreground hover:text-foreground"
-                onClick={() => highlightChipElement(null)}
-              >
-                <X className="size-3" />
-              </Button>
-            </div>
-          </div>
-
-          {activeChip.kind === "math" && (
-            <VisualMathEditor
-              key={`${activeChip.chipId}:${activeChip.tex}`}
-              anchor={{
-                ...anchor,
-                phrase_tex: activeChip.tex,
-                math_delim: [activeChipEl?.dataset.delimOpen || "$", activeChipEl?.dataset.delimClose || "$"],
-                math_inner: activeChipEl?.dataset.mathInner ?? activeChip.tex.replace(/^\$|\$$/g, ""),
-              }}
-              disabled={disabled}
-              onSave={updateActiveMathChip}
-            />
-          )}
-
-          {activeChip.kind === "cite" && (
-            <CitationEditor
-              key={`${activeChip.chipId}:${activeChip.tex}`}
-              anchor={{
-                ...anchor,
-                phrase_tex: activeChip.tex,
-                cite_cmd: activeChipEl?.dataset.citeCmd,
-                cite_keys: (activeChipEl?.dataset.citeKeys ?? "").split(",").filter(Boolean),
-              }}
-              disabled={disabled}
-              onSave={updateActiveCiteChip}
-            />
-          )}
-
-          {activeChip.kind === "ref" && (
-            <div className="space-y-1.5">
-              <div className="flex items-center gap-1.5">
-                <div className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-border/80 bg-muted/50 p-0.5">
-                  {CAT_FILTER_TABS.map(tab => (
-                    <button
-                      key={tab.key}
-                      type="button"
-                      onClick={() => setRefChipCat(tab.key)}
-                      className={cn(
-                        "rounded px-1.5 py-0.5 text-[11px] transition-colors",
-                        refChipCat === tab.key
-                          ? "bg-primary/18 font-medium text-primary ring-1 ring-primary/40"
-                          : "text-muted-foreground hover:text-foreground"
-                      )}
-                    >
-                      {tab.label}
-                    </button>
-                  ))}
-                </div>
-                <Input
-                  value={refChipSearch}
-                  onChange={e => setRefChipSearch(e.target.value)}
-                  placeholder="筛选标签名、编号或标题…"
-                  className="h-7 min-w-0 flex-1 text-xs"
-                />
-              </div>
-              <div className="max-h-32 divide-y divide-border/60 overflow-y-auto rounded border border-border bg-card">
-                {filteredRefLabels.length > 0 ? filteredRefLabels.map(item => {
-                  const isSelected = activeChipEl?.dataset.refKey === item.key;
-                  return (
-                    <button
-                      key={item.key}
-                      type="button"
-                      onClick={() => updateActiveRefChip(item.key)}
-                      className={cn(
-                        "flex w-full items-center justify-between gap-2 px-2 py-1 text-left text-xs hover:bg-muted/70",
-                        isSelected && "bg-primary/10"
-                      )}
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <Badge variant="outline" className="shrink-0 px-1 py-0 text-[10px]">
-                            {CATEGORY_LABELS[item.category]}{item.number ? ` ${item.number}` : ""}
-                          </Badge>
-                          <span className="truncate font-mono text-[11px] font-medium text-foreground">{item.key}</span>
-                        </div>
-                        {item.title && <p className="truncate text-[11px] text-muted-foreground">{item.title}</p>}
-                      </div>
-                      {isSelected && <Check className="size-3.5 shrink-0 text-primary" />}
-                    </button>
-                  );
-                }) : (
-                  <p className="px-2 py-2 text-center text-[11px] text-muted-foreground">未找到匹配的标签</p>
-                )}
-              </div>
-            </div>
-          )}
-        </div>
-        );
-      })()}
-        </div>
-      </div>
-
-      {/* Unified Insert Reference Sub-Panel (+ 引用, Smooth Accordion) */}
-      <div className="ui-accordion" data-open={insertRefOpen ? "true" : "false"}>
-        <div>
-      {insertRefOpen && (
-        <div className="space-y-2 rounded-lg border border-border bg-muted/45 p-2">
-          <div className="flex items-center justify-between gap-2">
-            <div className="inline-flex items-center gap-0.5 rounded-md border border-border/80 bg-muted/60 p-0.5 text-[11px]">
-              <button
-                type="button"
-                onClick={() => { setInsertRefTab("cite"); setInsertRefSearch(""); }}
-                className={cn(
-                  "rounded px-2 py-0.5 font-medium transition-colors",
-                  insertRefTab === "cite"
-                    ? "bg-primary/18 text-primary ring-1 ring-primary/45"
-                    : "text-muted-foreground hover:text-foreground"
-                )}
-              >
-                文献引用 (.bib)
-              </button>
-              <button
-                type="button"
-                onClick={() => { setInsertRefTab("ref"); setInsertRefSearch(""); }}
-                className={cn(
-                  "rounded px-2 py-0.5 font-medium transition-colors",
-                  insertRefTab === "ref"
-                    ? "bg-primary/18 text-primary ring-1 ring-primary/45"
-                    : "text-muted-foreground hover:text-foreground"
-                )}
-              >
-                文内交叉引用 (图/表/式/节)
-              </button>
-            </div>
-            <Button
-              type="button"
-              size="icon"
-              variant="ghost"
-              aria-label="关闭插入引用面板"
-              className="size-5 shrink-0 text-muted-foreground hover:text-foreground"
-              onClick={() => setInsertRefOpen(false)}
-            >
-              <X className="size-3" />
-            </Button>
-          </div>
-
-          {insertRefTab === "cite" ? (
-            <div className="space-y-1.5">
-              <div className="grid grid-cols-2 gap-1 rounded-md border border-border bg-muted/40 p-0.5 text-[11px]">
-                <button
-                  type="button"
-                  disabled={disabled}
-                  onClick={() => setInsertCiteCmd("citep")}
-                  className={cn(
-                    "rounded px-1.5 py-0.5 font-medium transition-colors",
-                    insertCiteCmd === "citep"
-                      ? "bg-primary/18 text-primary ring-1 ring-primary/45"
-                      : "text-muted-foreground hover:text-foreground"
-                  )}
-                >
-                  括号引用 \citep
-                </button>
-                <button
-                  type="button"
-                  disabled={disabled}
-                  onClick={() => setInsertCiteCmd("citet")}
-                  className={cn(
-                    "rounded px-1.5 py-0.5 font-medium transition-colors",
-                    insertCiteCmd === "citet"
-                      ? "bg-primary/18 text-primary ring-1 ring-primary/45"
-                      : "text-muted-foreground hover:text-foreground"
-                  )}
-                >
-                  正文引用 \citet
-                </button>
-              </div>
-
-              {insertCiteKeys.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1 rounded border border-border/80 bg-card/70 p-1">
-                  {insertCiteKeys.map(key => {
-                    const label = citeMap.get(key)?.label ?? key;
-                    return (
-                      <Badge key={key} variant="accent" className="max-w-full gap-1 pr-1 text-[10px]">
-                        <span className="truncate">{label}</span>
-                        <button
-                          type="button"
-                          aria-label={`移除 ${label}`}
-                          onClick={() => setInsertCiteKeys(prev => prev.filter(k => k !== key))}
-                          className="inline-flex size-3 items-center justify-center rounded-full hover:bg-primary/15"
-                        >
-                          <X className="size-2.5" />
-                        </button>
-                      </Badge>
-                    );
-                  })}
-                  <Button
-                    type="button"
-                    size="sm"
-                    className="ml-auto h-5 px-2 text-[11px]"
-                    disabled={disabled}
-                    onClick={() => insertCitationsAtCaret(insertCiteKeys)}
-                  >
-                    插入所选 ({insertCiteKeys.length})
-                  </Button>
-                </div>
-              )}
-
-              {availableCites.length > 0 ? (
-                <>
-                  <Input
-                    value={insertRefSearch}
-                    onChange={e => setInsertRefSearch(e.target.value)}
-                    placeholder="筛选作者、年份或标题…"
-                    className="h-7 text-xs"
-                  />
-                  <div className="max-h-36 divide-y divide-border/60 overflow-y-auto rounded border border-border bg-card">
-                    {filteredInsertCites.length > 0 ? filteredInsertCites.map(item => {
-                      const selected = insertCiteKeys.includes(item.key);
-                      return (
-                        <div
-                          key={item.key}
-                          className={cn(
-                            "flex items-center justify-between gap-2 px-2 py-1 transition-colors hover:bg-muted/70",
-                            selected && "bg-primary/10"
-                          )}
-                        >
-                          <button
-                            type="button"
-                            disabled={disabled}
-                            onClick={() => setInsertCiteKeys(prev =>
-                              prev.includes(item.key) ? prev.filter(k => k !== item.key) : [...prev, item.key]
-                            )}
-                            className="min-w-0 flex-1 text-left"
-                          >
-                            <div className="flex items-center gap-1.5">
-                              {selected && <Check className="size-3 shrink-0 text-primary" />}
-                              <span className="truncate text-xs font-medium text-foreground">{item.label}</span>
-                              <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{item.key}</span>
-                            </div>
-                            {item.title && (
-                              <p className="truncate text-[11px] text-muted-foreground" title={item.title}>
-                                {item.title}
-                              </p>
-                            )}
-                          </button>
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            className="h-5 shrink-0 px-1.5 text-[10px]"
-                            disabled={disabled}
-                            onClick={() => insertCitationsAtCaret([item.key])}
-                          >
-                            插入
-                          </Button>
-                        </div>
-                      );
-                    }) : (
-                      <p className="px-2 py-2.5 text-center text-[11px] text-muted-foreground">未找到匹配的参考文献</p>
-                    )}
-                  </div>
-                </>
-              ) : (
-                <p className="py-2 text-center text-[11px] text-muted-foreground">未在当前项目的 .bib 中读取到参考文献。</p>
-              )}
-            </div>
-          ) : (
-            <div className="space-y-1.5">
-              <div className="flex flex-wrap items-center justify-between gap-1.5">
-                <div className="inline-flex items-center gap-0.5 rounded-md border border-border/80 bg-muted/50 p-0.5">
-                  {CAT_FILTER_TABS.map(tab => (
-                    <button
-                      key={tab.key}
-                      type="button"
-                      onClick={() => setInsertRefCat(tab.key)}
-                      className={cn(
-                        "rounded px-1.5 py-0.5 text-[11px] transition-colors",
-                        insertRefCat === tab.key
-                          ? "bg-primary/18 font-medium text-primary ring-1 ring-primary/40"
-                          : "text-muted-foreground hover:text-foreground"
-                      )}
-                    >
-                      {tab.label}
-                    </button>
-                  ))}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setInsertAutoPrefix(p => !p)}
-                  className={cn(
-                    "rounded border px-1.5 py-0.5 text-[10px] font-medium transition-colors",
-                    insertAutoPrefix
-                      ? "border-primary/45 bg-primary/15 text-primary"
-                      : "border-border bg-card text-muted-foreground hover:text-foreground"
-                  )}
-                >
-                  {insertAutoPrefix ? "自动带前缀 figure~/table~" : "仅编号 \\ref"}
-                </button>
-              </div>
-              {availableLabels.length > 0 ? (
-                <>
-                  <Input
-                    value={insertRefSearch}
-                    onChange={e => setInsertRefSearch(e.target.value)}
-                    placeholder="筛选标签名、编号或标题…"
-                    className="h-7 text-xs"
-                  />
-                  <div className="max-h-36 divide-y divide-border/60 overflow-y-auto rounded border border-border bg-card">
-                    {filteredInsertLabels.length > 0 ? filteredInsertLabels.map(item => (
-                      <button
-                        key={item.key}
-                        type="button"
-                        disabled={disabled}
-                        onClick={() => insertCrossRefAtCaret(item)}
-                        className="flex w-full items-center justify-between gap-2 px-2 py-1.5 text-left text-xs transition-colors hover:bg-muted/70"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5">
-                            <Badge variant="outline" className="shrink-0 px-1 py-0 text-[10px]">
-                              {CATEGORY_LABELS[item.category]}{item.number ? ` ${item.number}` : ""}
-                            </Badge>
-                            <span className="truncate font-mono text-[11px] font-medium text-foreground">{item.key}</span>
-                          </div>
-                          {item.title && <p className="truncate text-[11px] text-muted-foreground">{item.title}</p>}
-                        </div>
-                        <span className="shrink-0 text-[10px] text-primary">插入</span>
-                      </button>
-                    )) : (
-                      <p className="px-2 py-2.5 text-center text-[11px] text-muted-foreground">未找到匹配的标签</p>
-                    )}
-                  </div>
-                </>
-              ) : (
-                <p className="py-2 text-center text-[11px] text-muted-foreground">未在当前文档检测到交叉引用标签。</p>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-        </div>
-      </div>
-
-      {/* Footer Action Bar */}
-      <div className="flex items-center justify-between gap-2 pt-0.5">
-        <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
-          {styleCtx?.is_note && <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">红字批注</Badge>}
-          <span className="truncate">
-            {isShortSingleLine ? "Enter 确认 · 选中部分文字可局部设样式" : "Ctrl+Enter 确认 · 点击行内芯片可直接编辑"}
-          </span>
-        </div>
-        <Button
-          variant="brand"
-          size="sm"
-          className="h-7 shrink-0 px-2.5 text-xs"
-          disabled={disabled}
-          onClick={handleSave}
-        >
-          确认
-        </Button>
-      </div>
+            <RemoveFormatting className="size-3.5" />
+          </button>
+        </TooltipTrigger>
+        <TooltipContent side="top">{clearLabel}</TooltipContent>
+      </Tooltip>
     </div>
   );
 }
