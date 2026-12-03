@@ -901,6 +901,11 @@ def decode_source(raw):
         return raw.decode("latin-1"), "latin-1"
 
 
+def utf8_byte_span(text, start, end):
+    byte_start = len(text[:start].encode("utf-8"))
+    return [byte_start, byte_start + len(text[start:end].encode("utf-8"))]
+
+
 def split_tex_sentence_spans(text):
     sentences = []
     brace_depth = 0
@@ -2906,6 +2911,10 @@ class SyncIndex:
         }
         if math_info:
             result.update(math_info)
+        if encoding_used == "utf-8":
+            result["phrase_byte_span"] = utf8_byte_span(full_text, phrase_start, phrase_end)
+            if style_ctx and "outer_span" in style_ctx:
+                result["outer_byte_span"] = utf8_byte_span(full_text, *style_ctx["outer_span"])
         if cite_info:
             result.update(cite_info)
         if ref_info:
@@ -2972,6 +2981,16 @@ def _build_char_xs_bp(line_info: dict) -> list[float]:
         return xs
     step = (lx1 - lx0) / max(1, n)
     return [round(lx0 + step * i, 2) for i in range(n + 1)]
+
+
+def pdf_line_metric(line):
+    x0, y0, x1, y1 = line["bbox"]
+    return {
+        "text": line["text"], "x0_bp": round(x0, 2), "x1_bp": round(x1, 2),
+        "y0_bp": round(y0, 2), "y1_bp": round(y1, 2),
+        "baseline_y_bp": round(line["baseline_y"], 2), "width_bp": round(max(0.0, x1 - x0), 2),
+        "char_xs_bp": _build_char_xs_bp(line),
+    }
 
 
 def _extract_pdf_lines_fast(pdf_bytes: bytes, page_num: int) -> tuple[list[dict], list[dict], float, float, float, float]:
@@ -3625,7 +3644,7 @@ def resolve_paragraph_edit_anchor(
 
     raw_bytes = target_file.read_bytes()
     source_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-    full_text, _ = decode_source(raw_bytes)
+    full_text, encoding = decode_source(raw_bytes)
     lines = [ln.removesuffix("\r") for ln in full_text.split("\n")]
     line_offsets = [0, *(m.end() for m in re.finditer("\n", full_text))]
 
@@ -3923,19 +3942,7 @@ def resolve_paragraph_edit_anchor(
         else:
             first_line_indent_bp = 0.0
 
-    pdf_lines = [
-        {
-            "text": ln["text"],
-            "x0_bp": round(float(ln["bbox"][0]), 2),
-            "x1_bp": round(float(ln["bbox"][2]), 2),
-            "y0_bp": round(float(ln["bbox"][1]), 2),
-            "y1_bp": round(float(ln["bbox"][3]), 2),
-            "baseline_y_bp": round(float(ln["baseline_y"]), 2),
-            "width_bp": round(max(0.0, float(ln["bbox"][2]) - float(ln["bbox"][0])), 2),
-            "char_xs_bp": _build_char_xs_bp(ln),
-        }
-        for ln in para_lines
-    ]
+    pdf_lines = [pdf_line_metric(ln) for ln in para_lines]
     paragraph_box_bp = [round(px0, 2), round(py0, 2), round(px1, 2), round(py1, 2)]
     last_ln_w = max(0.0, para_lines[-1]["bbox"][2] - para_lines[-1]["bbox"][0])
     last_line_width_ratio = round(max(0.0, min(1.0, last_ln_w / max(1.0, px1 - px0))), 3)
@@ -3976,6 +3983,8 @@ def resolve_paragraph_edit_anchor(
         "file": str(target_file),
         "line": start_line,
         "edit_span": {"start": span_start, "end": span_end},
+        **({"byte_span": utf8_byte_span(full_text, span_start, span_end)} if encoding == "utf-8" else {}),
+        **({"line_ending": "\r\n"} if "\r\n" in full_text else {}),
         "phrase_span": [span_start, span_end],
         "tex_snippet": tex_snippet,
         "source_sha256": source_sha256,

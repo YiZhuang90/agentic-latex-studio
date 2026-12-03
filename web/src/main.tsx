@@ -1,5 +1,5 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
-import { Activity, AlertCircle, Atom, BookOpen, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Copy, Download, Eye, FileText, FolderArchive, FolderOpen, FolderPlus, GitCompare, History, ImagePlus, Layers, Link2, ListTree, Maximize, MessageSquare, MessageSquarePlus, Minus, Package, PencilLine, Plus, Quote, RefreshCw, Scan, Search, Sigma, Sparkles, StickyNote, X } from "lucide-react";
+import { Activity, AlertCircle, Atom, BookOpen, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Copy, Download, Eye, FileText, FolderArchive, FolderOpen, FolderPlus, GitCompare, History, ImagePlus, Layers, Link2, ListTree, Maximize, MessageSquare, MessageSquarePlus, Minus, Package, PencilLine, Plus, Quote, RefreshCw, Scan, Search, Sigma, Sparkles, StickyNote, X, Zap } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { z } from "zod/v4";
@@ -19,10 +19,10 @@ import { Switch } from "./components/ui/switch";
 import { Tabs, TabsList, TabsTrigger } from "./components/ui/tabs";
 import { Textarea } from "./components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./components/ui/tooltip";
-import type { AgentFixItem, AgyProjectItem, Anchor, Annotation, BBox, CheckpointEntry, CheckpointListResponse, ExportMode, ExportResponse, FixDiagnosticsResponse, Focus, InsertAnchor, InsertKind, LocalReplacementItem, ParagraphEditAnchor, ProjectListResponse, Projection, ProofreadCategory, ProofreadResponse, Rect, RenderedFigure, RenderedRemark, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, WarningItem, Word } from "./lib/contracts";
+import type { AgentFixItem, AgyProjectItem, Anchor, Annotation, BBox, CheckpointEntry, CheckpointListResponse, ExportMode, ExportResponse, FixDiagnosticsResponse, Focus, InsertAnchor, InsertKind, LocalReplacementItem, ParagraphEditAnchor, PdfLineMetric, ProjectListResponse, Projection, ProofreadCategory, ProofreadResponse, Rect, RenderedFigure, RenderedRemark, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, TurboEditFrameResponse, WarningItem, Word } from "./lib/contracts";
 import { createTranslator, loadLang, saveLang, SUPERPOWER_DESC_EN, type Lang } from "./lib/i18n";
 import { CitationEditor, VisualMathEditor } from "./lib/mathEdit";
-import { CrossRefEditor, InPlaceParagraphEditor, ProseFormatPill } from "./lib/proseEdit";
+import { CrossRefEditor, InPlaceParagraphEditor, matchTurboProse, ProseFormatPill, turboCursorAt, turboProseDelta, turboProseText, type PdfCaret, type StageAEdit, type TurboCursor } from "./lib/proseEdit";
 import { Scheduler } from "./lib/scheduler";
 import { anchorMarkdown, filename, formatOutline, projectLabel, searchPage } from "./lib/selection";
 import { cn } from "./lib/utils";
@@ -111,6 +111,64 @@ const checkpointKinds = {
   auto: ["自动草稿", "default"],
 } as const satisfies Record<CheckpointEntry["kind"], readonly [string, string]>;
 const emptyWords: Word[] = [];
+const utf8 = new TextEncoder();
+const turboPageKey = (path: string, page: number) => `${path}:${page}`;
+
+type TurboPageFrame = { image: HTMLImageElement; seq: number; build: string; revision: number; words: Word[] };
+type TurboDraft = {
+  id: number;
+  document: string;
+  page: number;
+  anchor: ParagraphEditAnchor;
+  span: [number, number];
+  byteStart: number;
+  sha: string;
+  sent: string;
+  desired: string;
+  caret: PdfCaret;
+  cursor?: TurboCursor;
+  matches: ReturnType<typeof matchTurboProse>;
+  visualTex: string;
+  seq: number;
+  queued: boolean;
+  failed?: boolean;
+  fallback?: { caret: PdfCaret; actions: StageAEdit[] };
+  preview?: { tex: string; frame: TurboEditFrameResponse };
+};
+
+function turboByteDelta(before: string, after: string, byteStart: number) {
+  const old = Array.from(before);
+  const next = Array.from(after);
+  let start = 0;
+  let end = 0;
+  while (start < old.length && start < next.length && old[start] === next[start]) start++;
+  while (end < old.length - start && end < next.length - start && old[old.length - 1 - end] === next[next.length - 1 - end]) end++;
+  return {
+    byte_offset: byteStart + utf8.encode(old.slice(0, start).join("")).length,
+    delete_len: utf8.encode(old.slice(start, old.length - end).join("")).length,
+    insert_text: next.slice(start, next.length - end).join(""),
+  };
+}
+
+function turboWords(lines: PdfLineMetric[]): Word[] {
+  return lines.flatMap(line => {
+    const chars = Array.from(line.text);
+    const xs = line.char_xs_bp;
+    const words: Word[] = [];
+    let i = 0;
+    while (i < chars.length) {
+      if (/\s/.test(chars[i])) { i++; continue; }
+      const start = i;
+      while (i < chars.length && !/\s/.test(chars[i])) i++;
+      if (xs) words.push([xs[start], line.y0_bp, xs[i], line.y1_bp, chars.slice(start, i).join("")]);
+    }
+    return words;
+  });
+}
+
+function sameCaret(a: PdfCaret, b: PdfCaret) {
+  return a.lineIdx === b.lineIdx && a.charIdx === b.charIdx;
+}
 const presets = ["精简润色", "检查公式符号", "修复排版溢出", "搜支撑/反驳文献"];
 const checkups = [
   ["版面视觉", "checkup_visual"], ["图文一致", "checkup_figure"],
@@ -348,6 +406,8 @@ function Studio() {
     initialCaretTexIndex?: number;
     initialDirtyFromTex?: string;
     autoCloseOnRender?: boolean;
+    turboCaret?: PdfCaret;
+    initialStageAActions?: StageAEdit[];
   }>();
   const [inPlaceSync, setInPlaceSync] = useState<"idle" | "saving" | "synced" | "error">("idle");
   const [inPlaceRenderedSeq, setInPlaceRenderedSeq] = useState(0);
@@ -355,6 +415,12 @@ function Studio() {
   const inPlaceLiveRef = useRef<{ file: string; span: [number, number]; sha: string; tex: string } | null>(null);
   const inPlacePendingRenderRef = useRef<{ page: number; fromBuildId: string | null } | null>(null);
   const inPlaceChain = useRef<Promise<void>>(Promise.resolve());
+  const turboChain = useRef<Promise<void>>(Promise.resolve());
+  const turboSeq = useRef(0);
+  const turboPageSeq = useRef(new Map<string, number>());
+  const turboDraft = useRef<TurboDraft | null>(null);
+  const turboSelection = useRef<{ id: number; text: string } | null>(null);
+  const [turboFrames, setTurboFrames] = useState<Record<string, TurboPageFrame>>({});
   const prefetchedParaRef = useRef<{
     reqId: number;
     promise: Promise<ParagraphEditAnchor | null>;
@@ -450,6 +516,20 @@ function Studio() {
   const activity = useRef({ dialog: false, grounded: false });
   const [loadingSelection, setLoadingSelection] = useState(false);
   const doc = state?.active_doc;
+  const showRemarks = !!(state?.show_remarks ?? doc?.show_remarks);
+  const turboAvailable = state?.turbo_available === true;
+  const turboEnabled = turboAvailable && !showRemarks && doc?.doc_mode === "normal";
+  const turboWarmPath = turboEnabled && interactionMode === "edit" && doc?.build_id ? doc.tex_path : undefined;
+  useEffect(() => {
+    if (!turboWarmPath) return;
+    void scheduler.call(tool.action, { action: "turbo_prepare", tex_path: turboWarmPath }, "render").catch(() => {});
+  }, [turboWarmPath]);
+  useLayoutEffect(() => {
+    if (turboDraft.current && (!turboEnabled || turboDraft.current.document !== doc?.tex_path)) {
+      turboDraft.current = null;
+      setInPlacePara(undefined);
+    }
+  }, [doc?.tex_path, turboEnabled]);
   const count = doc?.page_count ?? 0;
   const canPoll = () => !operation.current && !activity.current.dialog && !activity.current.grounded;
   const diagnostics = state?.diagnostics;
@@ -949,7 +1029,7 @@ function Studio() {
     operation.current = true;
     setWorking(true);
     setFeedback(undefined);
-    try { await work(); } catch (error) { report(error, prefix); }
+    try { await turboChain.current; await work(); } catch (error) { report(error, prefix); }
     finally { operation.current = false; setWorking(false); }
   }
 
@@ -1163,7 +1243,7 @@ function Studio() {
 
   function lookupAnchor(reqId: number, build: string, texPath: string, target: number, selection: Selection, forEdit = false) {
     const [x, y, width, height] = selection.rect;
-    const task = scheduler.call<Anchor>(tool.sync, {
+    const task = turboChain.current.then(() => scheduler.call<Anchor>(tool.sync, {
       build_id: build, tex_path: texPath, direction: "inverse", page: target,
       x_bp: x + width / 2, y_bp: y + height / 2,
       ...(width > 0 && height > 0 && { rect_bp: selection.rect }),
@@ -1171,7 +1251,7 @@ function Studio() {
       ...(selection.contextBefore && { context_before: selection.contextBefore.slice(0, 300) }),
       ...(selection.contextAfter && { context_after: selection.contextAfter.slice(0, 300) }),
       crop_preview: selection.box && !forEdit,
-    }).then(anchor => {
+    })).then(anchor => {
       if (lookupSeq.current !== reqId || latest.current?.active_doc?.tex_path !== texPath) return undefined;
       if (anchor.build_id && anchor.build_id !== build) void refresh("poll");
       setGrounded(prev => prev?.id === reqId ? { ...prev, status: "ready", anchor, error: undefined } : prev);
@@ -1227,6 +1307,8 @@ function Studio() {
     window.getSelection()?.removeAllRanges();
     prefetchedParaRef.current = null;
     if (interactionMode === "edit" && !selection.box && selection.text) {
+      turboDraft.current = null;
+      inPlaceSeq.current++;
       inPlacePendingRenderRef.current = null;
       setInPlacePara(undefined);
       const [rx, ry, rw, rh] = selection.rects?.[0] ?? selection.rect;
@@ -1236,7 +1318,7 @@ function Studio() {
         promise: Promise<ParagraphEditAnchor | null>;
         value: ParagraphEditAnchor | null;
       } = { reqId, promise: Promise.resolve(null), value: null };
-      entry.promise = scheduler.call<ParagraphEditAnchor>(tool.action, {
+      entry.promise = turboChain.current.then(() => scheduler.call<ParagraphEditAnchor>(tool.action, {
         action: "resolve_paragraph_edit",
         tex_path: doc.tex_path,
         build_id: build,
@@ -1244,7 +1326,7 @@ function Studio() {
         x_bp: rx + rw / 2,
         y_bp: ry + rh / 2,
         clicked_word: firstWord,
-      }).then(pa => {
+      })).then(pa => {
         if (prefetchedParaRef.current === entry && pa?.direct_editable) {
           entry.value = pa;
           return pa;
@@ -1325,12 +1407,194 @@ function Studio() {
     const paraSpan: [number, number] = Array.isArray(paraAnchor.edit_span)
       ? paraAnchor.edit_span
       : [paraAnchor.edit_span.start, paraAnchor.edit_span.end];
-    const relStart = targetSpan[0] - paraSpan[0];
-    const relEnd = targetSpan[1] - paraSpan[0];
-    if (relStart < 0 || relEnd > paraAnchor.tex_snippet.length || relEnd < relStart) return null;
+    const chars = Array.from(paraAnchor.tex_snippet);
+    const start = targetSpan[0] - paraSpan[0];
+    const end = targetSpan[1] - paraSpan[0];
+    if (start < 0 || end > chars.length || end < start) return null;
+    const relStart = chars.slice(0, start).join("").length;
+    const relEnd = relStart + chars.slice(start, end).join("").length;
     if (paraAnchor.tex_snippet.slice(relStart, relEnd) !== originSnippet) return null;
     const nextTex = paraAnchor.tex_snippet.slice(0, relStart) + replacement + paraAnchor.tex_snippet.slice(relEnd);
     return { nextTex, paraSpan, relStart, relEnd };
+  }
+
+  function queueTurbo(task: () => Promise<void>) {
+    turboChain.current = turboChain.current.then(task).catch(error => report(error, t("直接修改失败")));
+  }
+
+  function markTurboEdit(document: string, page: number) {
+    const seq = ++turboSeq.current;
+    turboPageSeq.current.set(turboPageKey(document, page), seq);
+    return seq;
+  }
+
+  async function requestTurbo(document: string, page: number, file: string, sha: string,
+                              edit: Record<string, unknown>): Promise<TurboEditFrameResponse> {
+    try {
+      return await scheduler.call<TurboEditFrameResponse>(tool.action, {
+        action: "turbo_edit_frame", tex_path: document, file, page, source_sha256: sha, include_text: true, ...edit,
+      });
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  function presentTurbo(document: string, page: number, seq: number, frame: TurboEditFrameResponse,
+                        onPaint?: () => void) {
+    const key = turboPageKey(document, page);
+    const build = latest.current?.active_doc?.build_id;
+    if (!build || !frame.png_b64 || frame.turbo_revision === undefined || turboPageSeq.current.get(key) !== seq) return;
+    const revision = frame.turbo_revision;
+    const image = new Image();
+    image.src = `data:image/png;base64,${frame.png_b64}`;
+    void image.decode().then(() => {
+      const active = latest.current?.active_doc;
+      if (active?.tex_path !== document || active.doc_mode !== "normal" || active.show_remarks || turboPageSeq.current.get(key) !== seq) return;
+      const words = turboWords(frame.text_lines ?? []);
+      setTurboFrames(prev => turboPageSeq.current.get(key) === seq
+        ? { ...prev, [key]: { image, build, seq, revision, words } } : prev);
+      onPaint?.();
+    }).catch(error => report(error, t("读取预览失败", "Could not decode preview")));
+  }
+
+  async function persistTurboFallback(document: string, file: string, span: [number, number], sha: string,
+                                      original: string, replacement: string) {
+    if (original === replacement) return;
+    const result = await scheduler.call<Record<string, unknown>>(tool.directEdit, {
+      tex_path: document, target_file: file, source_sha256: sha, edit_span: span,
+      original_snippet: original, replacement, show_remarks: false,
+    });
+    const next = extractStudioState(result);
+    if (next && latest.current?.active_doc?.tex_path === document) publish(next);
+  }
+
+  function newTurboDraft(id: number, document: string, page: number, anchor: ParagraphEditAnchor) {
+    if (!anchor.byte_span || !anchor.source_sha256 || !anchor.pdf_lines?.length || !/\.tex$/i.test(anchor.file)) return null;
+    const caret = { lineIdx: anchor.clicked_line_index ?? 0, charIdx: anchor.clicked_char_in_line ?? 0 };
+    const matches = matchTurboProse(anchor.tex_snippet, anchor.pdf_lines, anchor.prefix_text, true);
+    const draft: TurboDraft = {
+      id, document, page, anchor, caret, matches, visualTex: anchor.tex_snippet,
+      span: Array.isArray(anchor.edit_span) ? anchor.edit_span : [anchor.edit_span.start, anchor.edit_span.end],
+      byteStart: anchor.byte_span[0], sha: anchor.source_sha256, sent: anchor.tex_snippet, desired: anchor.tex_snippet,
+      seq: 0, queued: false,
+    };
+    draft.cursor = matches.find(match => sameCaret(match.caret, caret))?.cursor;
+    return draft;
+  }
+
+  function refreshTurboCaret(draft: TurboDraft, lines: PdfLineMetric[], tex: string) {
+    if (turboDraft.current !== draft || !draft.cursor || draft.desired !== tex || draft.fallback) return;
+    const [x0, y0, x1, y1] = draft.anchor.paragraph_box_bp;
+    const margin = Math.max(40, draft.anchor.line_height_bp * 4);
+    const nearby = lines.filter(line => line.x0_bp >= x0 - margin && line.x0_bp < x1 &&
+      line.x1_bp > x0 && line.y1_bp >= y0 - margin && line.y0_bp <= y1 + margin);
+    const matches = matchTurboProse(tex, nearby, draft.anchor.prefix_text);
+    const cursor = draft.cursor;
+    const closest = matches.reduce<(typeof matches)[number] | undefined>((best, match) => {
+      if (match.cursor.start !== cursor.start || match.cursor.end !== cursor.end) return best;
+      return !best || Math.abs(match.cursor.offset - cursor.offset) < Math.abs(best.cursor.offset - cursor.offset) ? match : best;
+    }, undefined);
+    if (closest) {
+      const first = Math.min(...matches.map(match => match.caret.lineIdx));
+      const last = Math.max(...matches.map(match => match.caret.lineIdx));
+      const paragraph = nearby.slice(first, last + 1);
+      draft.matches = matches.map(match => ({ ...match, caret: { ...match.caret, lineIdx: match.caret.lineIdx - first } }));
+      draft.visualTex = tex;
+      draft.caret = { ...closest.caret, lineIdx: closest.caret.lineIdx - first };
+      const caretOffset = paragraph.slice(0, draft.caret.lineIdx).reduce((n, line) => n + Array.from(line.text).length + 1, 0);
+      draft.anchor = { ...draft.anchor, pdf_lines: paragraph, clicked_line_index: draft.caret.lineIdx,
+        clicked_char_in_line: draft.caret.charIdx, caret_text_offset: caretOffset + draft.caret.charIdx,
+        first_baseline_y_bp: paragraph[0].baseline_y_bp, line_count: paragraph.length,
+        paragraph_box_bp: [Math.min(x0, ...paragraph.map(line => line.x0_bp)), paragraph[0].y0_bp,
+          Math.max(x1, ...paragraph.map(line => line.x1_bp)), paragraph.at(-1)!.y1_bp] };
+    }
+    draft.anchor = { ...draft.anchor, tex_snippet: tex, edit_span: draft.span, source_sha256: draft.sha,
+      byte_span: [draft.byteStart, draft.byteStart + utf8.encode(tex).length] };
+    inPlaceLiveRef.current = { file: draft.anchor.file, span: draft.span, sha: draft.sha, tex };
+    setInPlacePara(prev => prev?.id === draft.id ? { ...prev, anchor: draft.anchor, turboCaret: draft.caret } : prev);
+  }
+
+  function pumpTurboDraft(draft: TurboDraft) {
+    if (draft.queued) return;
+    draft.queued = true;
+    queueTurbo(async () => {
+      const file = draft.anchor.file;
+      try {
+        while (draft.sent !== draft.desired) {
+          const tex = draft.desired;
+          const edit = turboByteDelta(draft.sent, tex, draft.byteStart);
+          const frame = await requestTurbo(draft.document, draft.page, file, draft.sha, edit);
+          if (frame.ok || frame.edit_applied) {
+            draft.sent = tex;
+            draft.sha = frame.source_sha256 ?? draft.sha;
+            draft.span = [draft.span[0], draft.span[0] + Array.from(tex).length];
+          }
+          if (!frame.ok) {
+            draft.failed = true;
+            const remaining = draft.desired;
+            if (turboDraft.current === draft) {
+              turboDraft.current = null;
+              setInPlacePara(prev => prev?.id === draft.id ? undefined : prev);
+            }
+            const key = turboPageKey(draft.document, draft.page);
+            if (turboPageSeq.current.get(key) === draft.seq) turboPageSeq.current.delete(key);
+            await persistTurboFallback(draft.document, file, draft.span, draft.sha, draft.sent, remaining);
+            if (frame.error) throw new Error(frame.error);
+            break;
+          }
+          if (turboDraft.current === draft) {
+            inPlaceLiveRef.current = { file, span: draft.span, sha: draft.sha, tex };
+          }
+          draft.preview = { tex, frame };
+        }
+      } finally {
+        draft.queued = false;
+      }
+      if (!draft.failed && draft.preview && draft.preview.tex === draft.desired) {
+        const { tex, frame } = draft.preview;
+        presentTurbo(draft.document, draft.page, draft.seq, frame, () => refreshTurboCaret(draft, frame.text_lines ?? [], tex));
+      } else if (turboPageSeq.current.get(turboPageKey(draft.document, draft.page)) === draft.seq) {
+        turboPageSeq.current.delete(turboPageKey(draft.document, draft.page));
+      }
+      if (draft.fallback && turboDraft.current === draft) {
+        const { caret, actions } = draft.fallback;
+        const lines = draft.anchor.pdf_lines ?? [];
+        const caretOffset = lines.slice(0, caret.lineIdx).reduce((n, line) => n + Array.from(line.text).length + 1, 0);
+        const id = ++inPlaceSeq.current;
+        turboDraft.current = null;
+        setInPlacePara(prev => prev?.id === draft.id ? { ...prev, id, initialEditingActive: true,
+          initialStageAActions: actions, anchor: { ...draft.anchor, source_sha256: draft.sha, edit_span: draft.span,
+            tex_snippet: draft.sent, caret_text_offset: caretOffset + caret.charIdx } } : prev);
+      }
+    });
+  }
+
+  function editStageA(id: number, action: StageAEdit, caret: PdfCaret) {
+    const draft = turboDraft.current;
+    if (!draft || draft.id !== id || draft.failed) return false;
+    if (draft.fallback) {
+      draft.fallback.actions.push(action);
+      return true;
+    }
+    const cursor = sameCaret(caret, draft.caret) ? draft.cursor : draft.visualTex === draft.desired
+      ? draft.matches.find(match => sameCaret(match.caret, caret))?.cursor : undefined;
+    const edit = cursor && turboProseDelta(draft.desired, cursor, action, draft.anchor.line_ending);
+    if (!edit) {
+      if (draft.queued) {
+        draft.fallback = { caret, actions: [action] };
+        return true;
+      }
+      turboDraft.current = null;
+      return false;
+    }
+    draft.cursor = edit.cursor;
+    draft.caret = caret;
+    if (edit.tex !== draft.desired) {
+      draft.desired = edit.tex;
+      draft.seq = markTurboEdit(draft.document, draft.page);
+      pumpTurboDraft(draft);
+    }
+    return true;
   }
 
   function saveDirectEdit(
@@ -1346,6 +1610,25 @@ function Studio() {
     if (!anchor || !directEditable || !targetSpan || originSnippet === undefined || replacement === originSnippet) {
       lookupSeq.current++;
       setGrounded(undefined);
+      return;
+    }
+    if (turboEnabled && !anchor.is_math && !anchor.is_citation && !anchor.is_cross_ref && anchor.phrase_byte_span && /\.tex$/i.test(anchor.file)) {
+      const bytes = overrideSpan ? anchor.outer_byte_span : anchor.phrase_byte_span;
+      lookupSeq.current++;
+      prefetchedParaRef.current = null;
+      setGrounded(undefined);
+      const seq = markTurboEdit(current.document, current.page);
+      queueTurbo(async () => {
+        const edit = bytes ? { byte_offset: bytes[0], delete_len: bytes[1] - bytes[0] } : { char_span: targetSpan };
+        const frame = await requestTurbo(current.document, current.page, anchor.file, anchor.source_sha256, { ...edit, insert_text: replacement });
+        if (frame.ok) presentTurbo(current.document, current.page, seq, frame);
+        else {
+          const key = turboPageKey(current.document, current.page);
+          if (turboPageSeq.current.get(key) === seq) turboPageSeq.current.delete(key);
+          if (!frame.edit_applied) await persistTurboFallback(current.document, anchor.file, targetSpan, anchor.source_sha256, originSnippet, replacement);
+          else if (frame.error) throw new Error(frame.error);
+        }
+      });
       return;
     }
     const prefetch = prefetchedParaRef.current?.reqId === current.id ? prefetchedParaRef.current : null;
@@ -1450,6 +1733,43 @@ function Studio() {
       return;
     }
     const prefetch = prefetchedParaRef.current?.reqId === current.id ? prefetchedParaRef.current : null;
+    if (turboEnabled && anchor.phrase_byte_span && /\.tex$/i.test(anchor.file)) {
+      if (turboSelection.current?.id === current.id) {
+        turboSelection.current.text += char;
+        return;
+      }
+      const pending = { id: current.id, text: char };
+      turboSelection.current = pending;
+      const replace = (pa: ParagraphEditAnchor | null) => {
+        if (turboSelection.current !== pending || lookupSeq.current !== pending.id) return;
+        turboSelection.current = null;
+        const replacement = turboProseText(pending.text, pa?.line_ending);
+        const spliced = pa && pa.source_sha256 === anchor.source_sha256
+          ? spliceParagraphEdit(pa, anchor, targetSpan, originSnippet, replacement) : null;
+        const id = ++inPlaceSeq.current;
+        const draft = pa && spliced ? newTurboDraft(id, current.document, current.page, pa) : null;
+        const cursor = spliced && turboCursorAt(spliced.nextTex, spliced.relStart + replacement.length);
+        if (!draft || !pa || !spliced || !cursor) {
+          saveDirectEdit(current, replacement);
+          return;
+        }
+        const [x, y, w, h] = current.selection.rects?.[0] ?? current.selection.rect;
+        lookupSeq.current++;
+        prefetchedParaRef.current = null;
+        setGrounded(undefined);
+        setInPlaceSync("idle");
+        setInPlacePara({ id, page: current.page, x_bp: x + w / 2, y_bp: y + h / 2, anchor: pa });
+        turboDraft.current = draft;
+        draft.cursor = cursor;
+        draft.desired = spliced.nextTex;
+        draft.seq = markTurboEdit(current.document, current.page);
+        pumpTurboDraft(draft);
+      };
+      if (prefetch?.value) replace(prefetch.value);
+      else if (prefetch) void prefetch.promise.then(replace);
+      else replace(null);
+      return;
+    }
     prefetchedParaRef.current = null;
     const [rx, ry, rw, rh] = current.selection.rects?.[0] ?? current.selection.rect;
 
@@ -1688,7 +2008,6 @@ function Studio() {
     });
   }
 
-  const showRemarks = !!(state?.show_remarks ?? doc?.show_remarks);
   const remarksCount = state?.remarks_count ?? doc?.remarks_count ?? 0;
   const renderedRemarks = state?.rendered_remarks ?? doc?.rendered_remarks ?? [];
   const renderedFigures = state?.rendered_figures ?? doc?.rendered_figures ?? [];
@@ -1905,13 +2224,35 @@ function Studio() {
 
   function handleClickProse(info: { page: number; x_bp: number; y_bp: number; clicked_word: string }) {
     if (!doc?.build_id || working || interactionMode !== "edit") return;
-    const reqId = ++inPlaceSeq.current;
     setCtxMenu(undefined);
     setInsertPopup(undefined);
     setActiveRemark(undefined);
     setGrounded(undefined);
     setSelectedFigureId(undefined);
-    void scheduler.call<ParagraphEditAnchor>(tool.action, {
+    const live = turboDraft.current;
+    const visibleFrame = turboFrames[turboPageKey(doc.tex_path, info.page)];
+    if (turboEnabled && visibleFrame && (doc.turbo_revision ?? 0) < visibleFrame.revision &&
+        live?.document === doc.tex_path && live.page === info.page && !live.queued) {
+      const lines = live.anchor.pdf_lines ?? [];
+      const lineIdx = lines.findIndex(line => info.y_bp >= line.y0_bp && info.y_bp <= line.y1_bp &&
+        info.x_bp >= line.x0_bp - 3 && info.x_bp <= line.x1_bp + 3);
+      const xs = lines[lineIdx]?.char_xs_bp;
+      if (xs?.length && live.visualTex === live.desired && live.sha === inPlaceLiveRef.current?.sha) {
+        const charIdx = xs.reduce((nearest, x, i) => Math.abs(x - info.x_bp) < Math.abs(xs[nearest] - info.x_bp) ? i : nearest, 0);
+        live.caret = { lineIdx, charIdx };
+        live.cursor = live.matches.find(match => sameCaret(match.caret, live.caret))?.cursor;
+        const caretOffset = lines.slice(0, lineIdx).reduce((n, line) => n + Array.from(line.text).length + 1, 0);
+        live.anchor = { ...live.anchor, clicked_line_index: lineIdx, clicked_char_in_line: charIdx, caret_text_offset: caretOffset + charIdx };
+        live.id = ++inPlaceSeq.current;
+        setInPlaceSync("idle");
+        setInPlacePara({ id: live.id, ...info, anchor: live.anchor, turboCaret: live.caret });
+        return;
+      }
+    }
+    const reqId = ++inPlaceSeq.current;
+    turboDraft.current = null;
+    if (turboEnabled) setInPlacePara(undefined);
+    void turboChain.current.then(() => inPlaceChain.current).then(() => scheduler.call<ParagraphEditAnchor>(tool.action, {
       action: "resolve_paragraph_edit",
       tex_path: doc.tex_path,
       build_id: doc.build_id,
@@ -1919,8 +2260,8 @@ function Studio() {
       x_bp: info.x_bp,
       y_bp: info.y_bp,
       clicked_word: info.clicked_word,
-    }).then(anchor => {
-      if (inPlaceSeq.current !== reqId) return;
+    })).then(anchor => {
+      if (inPlaceSeq.current !== reqId || latest.current?.active_doc?.tex_path !== doc.tex_path) return;
       if (!anchor.direct_editable) {
         setFeedback({ text: anchor.direct_edit_reason || "此处为模板固定区域，不支持原位直改。", warning: true });
         return;
@@ -1935,6 +2276,7 @@ function Studio() {
         tex: anchor.tex_snippet,
       };
       setInPlaceSync("idle");
+      if (turboEnabled) turboDraft.current = newTurboDraft(reqId, doc.tex_path, info.page, anchor);
       setInPlacePara({ id: reqId, page: info.page, x_bp: info.x_bp, y_bp: info.y_bp, anchor });
     }).catch(error => {
       if (inPlaceSeq.current !== reqId) return;
@@ -2221,7 +2563,12 @@ function Studio() {
               else if (value === "__create_project__") showCreateProject();
               else compile({ tex_path: value, doc_mode: "normal" });
             }}>
-              <SelectTrigger aria-label={t("选择项目 .tex 文件")} className="w-40 min-w-0 flex-1 sm:w-48 sm:flex-none"><SelectValue placeholder={t("选择项目 .tex 文件")} /></SelectTrigger>
+              <SelectTrigger aria-label={t("选择项目 .tex 文件")} className="w-40 min-w-0 flex-1 sm:w-48 sm:flex-none">
+                <SelectValue placeholder={t("选择项目 .tex 文件")} />
+                {turboAvailable && <Zap className="size-3 shrink-0 text-brand" aria-label={t("Turbo 实时引擎已启用")}>
+                  <title>{t("Turbo 实时引擎已启用")}</title>
+                </Zap>}
+              </SelectTrigger>
               <SelectContent>
                 {[...new Set([...files, ...(doc ? [doc.tex_path] : [])])].map(file =>
                   <SelectItem key={file} value={file}><span title={file}>{projectLabel(file)}</span></SelectItem>)}
@@ -2635,8 +2982,13 @@ function Studio() {
               const pageSelectedFig = selectedFigure?.page === target ? selectedFigure : undefined;
               const pageInsert = insertPopup?.page === target ? insertPopup : undefined;
               const pageInPlace = inPlacePara?.page === target ? inPlacePara : undefined;
+              const frameKey = turboPageKey(doc.tex_path, target);
+              const turboFrame = turboEnabled ? turboFrames[frameKey] : undefined;
+              const turboCaughtUp = !!turboFrame && (doc.turbo_revision ?? 0) >= turboFrame.revision &&
+                (turboPageSeq.current.get(frameKey) ?? 0) <= turboFrame.seq;
               return <PdfPageSurface key={`${doc.tex_path}:${target}`} build={doc.build_id!} page={target} fingerprint={doc.page_fps?.[index] ?? ""}
                 size={size} baseWidth={base} zoom={zoom} epoch={epoch} viewport={viewport} scheduler={scheduler}
+                turboFrame={turboFrame} turboCaughtUp={turboCaughtUp}
                 words={state?.text_layer?.[index] ?? emptyWords} boxMode={boxMode} directEditMode={interactionMode === "edit"} interactive={!working}
                 inWindow={pageDistance <= 2} isCurrent={pageDistance === 0} pageDistance={pageDistance}
                 matches={searchOverlays.get(target) ?? []}
@@ -2655,6 +3007,34 @@ function Studio() {
                   }
                   : undefined}
                 onRenderedBuild={(renderedPage, renderedBuildId, renderedFp) => {
+                  if (turboFrame && turboCaughtUp) {
+                    setTurboFrames(prev => {
+                      if (prev[frameKey] !== turboFrame) return prev;
+                      const next = { ...prev };
+                      delete next[frameKey];
+                      return next;
+                    });
+                    const live = turboDraft.current;
+                    if (live?.id === pageInPlace?.id && live?.document === doc.tex_path && live.page === target && !live.queued && live.cursor) {
+                      const line = live.anchor.pdf_lines?.[live.caret.lineIdx];
+                      if (line) {
+                        const tex = live.sent;
+                        void scheduler.call<ParagraphEditAnchor>(tool.action, {
+                          action: "resolve_paragraph_edit", tex_path: doc.tex_path, build_id: renderedBuildId,
+                          page: target, x_bp: line.char_xs_bp?.[live.caret.charIdx] ?? line.x0_bp,
+                          y_bp: (line.y0_bp + line.y1_bp) / 2, clicked_word: line.text.trim().split(/\s+/)[0],
+                        }).then(anchor => {
+                          if (turboDraft.current !== live || live.queued || live.desired !== tex) return;
+                          if (anchor.source_sha256 === live.sha && anchor.pdf_lines?.length) {
+                            refreshTurboCaret(live, anchor.pdf_lines, tex);
+                          } else {
+                            turboDraft.current = null;
+                            setInPlacePara(prev => prev?.id === live.id ? undefined : prev);
+                          }
+                        }).catch(() => {});
+                      }
+                    }
+                  }
                   setPendingFigureResize(prev => {
                     if (!prev || prev.page !== renderedPage) return prev;
                     if (renderedBuildId !== prev.fromBuildId || renderedFp !== prev.fromPageFp) return undefined;
@@ -2734,6 +3114,7 @@ function Studio() {
                             try { el.setSelectionRange(len, len); } catch { /* ignore */ }
                           }
                         }}
+                        onCloseAutoFocus={isProseFormatPill && turboEnabled ? event => event.preventDefault() : undefined}
                         className={cn(
                           isProseFormatPill
                             ? "w-auto rounded-lg p-1.5 shadow-lg"
@@ -3186,9 +3567,15 @@ function Studio() {
                     initialUnwrapped={pageInPlace.initialUnwrapped}
                     initialCaretTexIndex={pageInPlace.initialCaretTexIndex}
                     initialDirtyFromTex={pageInPlace.initialDirtyFromTex}
+                    initialStageAActions={pageInPlace.initialStageAActions}
                     autoCloseOnRender={pageInPlace.autoCloseOnRender}
+                    turboCaret={pageInPlace.turboCaret}
+                    onStageAEdit={turboEnabled && turboDraft.current?.id === pageInPlace.id
+                      ? (action, caret) => editStageA(pageInPlace.id, action, caret) : undefined}
                     onCommit={commitInPlacePara}
                     onClose={() => {
+                      const live = turboDraft.current;
+                      if (live?.id === pageInPlace.id && (live.queued || live.failed || !live.preview)) turboDraft.current = null;
                       inPlacePendingRenderRef.current = null;
                       setInPlacePara(undefined);
                       setInPlaceSync("idle");

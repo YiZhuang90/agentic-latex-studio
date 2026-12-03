@@ -56,6 +56,8 @@ export interface ParagraphEditAnchor {
   line: number;
   source_sha256?: string;
   edit_span: [number, number] | { start: number; end: number };
+  byte_span?: [number, number];
+  line_ending?: "\r\n";
   tex_snippet: string;
   paragraph_box_bp: BBox;
   pdf_lines?: PdfLineMetric[];
@@ -88,6 +90,7 @@ export interface DocumentState {
   doc_mode: "normal" | "diff";
   build_id: string | null;
   normal_build_id: string | null;
+  turbo_revision?: number;
   diff_build_id: string | null;
   page_count: number;
   target_journal?: string;
@@ -225,6 +228,8 @@ export interface Anchor {
   direct_edit_reason?: string;
   edit_span?: [number, number];
   phrase_span?: [number, number];
+  phrase_byte_span?: [number, number];
+  outer_byte_span?: [number, number];
   phrase_tex?: string;
   is_math?: boolean;
   math_delim?: [string, string];
@@ -325,6 +330,8 @@ export interface ProjectListResponse {
   default_parent: string;
 }
 export interface StudioState extends StateStamp {
+  turbo_available?: boolean;
+  turbo_active?: boolean;
   available_tex_files: string[];
   recent_tex_files?: string[];
   workspace_dir?: string | null;
@@ -341,6 +348,20 @@ export interface StudioState extends StateStamp {
   remarks_count?: number;
   rendered_remarks?: RenderedRemark[];
   rendered_figures?: RenderedFigure[];
+}
+export interface TurboEditFrameResponse {
+  ok: boolean;
+  page?: number;
+  png_b64?: string;
+  elapsed_ms?: number;
+  page_count?: number;
+  text_lines?: PdfLineMetric[];
+  source_sha256?: string;
+  byte_len?: number;
+  delta_bytes?: number;
+  turbo_revision?: number;
+  edit_applied?: boolean;
+  error?: string;
 }
 export interface LayoutAlert {
   kind: string;

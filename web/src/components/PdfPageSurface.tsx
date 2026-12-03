@@ -27,6 +27,8 @@ interface Props {
   viewport: RefObject<HTMLDivElement | null>;
   scheduler: Scheduler;
   words: Word[];
+  turboFrame?: { image: HTMLImageElement; seq: number; build: string; words?: Word[] };
+  turboCaughtUp?: boolean;
   boxMode: boolean;
   directEditMode?: boolean;
   interactive: boolean;
@@ -195,9 +197,11 @@ function extractSurroundingContext(
 
 function paint(canvas: HTMLCanvasElement | null, image: HTMLImageElement | undefined) {
   if (!canvas || !image) return;
-  canvas.width = image.naturalWidth;
-  canvas.height = image.naturalHeight;
-  canvas.getContext("2d")?.drawImage(image, 0, 0);
+  if (canvas.width !== image.naturalWidth) canvas.width = image.naturalWidth;
+  if (canvas.height !== image.naturalHeight) canvas.height = image.naturalHeight;
+  const context = canvas.getContext("2d");
+  context?.clearRect(0, 0, canvas.width, canvas.height);
+  context?.drawImage(image, 0, 0);
 }
 
 interface ActiveTextDrag {
@@ -223,6 +227,8 @@ export function PdfPageSurface({
   viewport,
   scheduler,
   words,
+  turboFrame,
+  turboCaughtUp,
   boxMode,
   directEditMode,
   interactive,
@@ -278,8 +284,10 @@ export function PdfPageSurface({
   const [liveRibbons, setLiveRibbons] = useState<SelectionRibbon[]>([]);
   const [overText, setOverText] = useState(false);
   const [visible, setVisible] = useState(false);
-  const [bitmap, setBitmap] = useState<{ image: HTMLImageElement; key: string }>();
-  const image = bitmap?.image;
+  const [bitmap, setBitmap] = useState<{ image: HTMLImageElement; key: string; fingerprint: string }>();
+  const liveTurbo = turboFrame && (!turboCaughtUp || bitmap?.fingerprint !== fingerprint) ? turboFrame : undefined;
+  const image = liveTurbo?.image ?? bitmap?.image;
+  const lastRenderedBuild = useRef<string | undefined>(undefined);
   const [tile, setTile] = useState<{ image: HTMLImageElement; clip: Rect; build: string; zoom: number }>();
   const [failed, setFailed] = useState(false);
   const width = baseWidth * zoom;
@@ -320,9 +328,8 @@ export function PdfPageSurface({
       scheduler.bitmap(build, epoch, page, fingerprint, requested).then(next => {
         if (live) {
           figCropRef.current = null;
-          setBitmap({ image: next, key });
+          setBitmap({ image: next, key, fingerprint });
           setFailed(false);
-          onRenderedBuild?.(page, build, fingerprint);
         }
       }).catch(error => { if (live && !(error instanceof StaleView)) setFailed(true); });
     };
@@ -335,7 +342,7 @@ export function PdfPageSurface({
   }, [build, epoch, page, fingerprint, shouldRender, isCurrent, pageDistance, baseWidth, dpr, zoom, scheduler, bitmap?.key]);
 
   useEffect(() => {
-    if (!shouldRender || !visible || zoom < 2.2) { setTile(undefined); return; }
+    if (!shouldRender || !visible || liveTurbo || zoom < 2.2) { setTile(undefined); return; }
     let live = true;
     const timer = window.setTimeout(() => {
       const bounds = surface.current?.getBoundingClientRect();
@@ -355,17 +362,28 @@ export function PdfPageSurface({
       }).catch(() => { /* The full raster stays visible if a tile is superseded or unavailable. */ });
     }, 70);
     return () => { live = false; window.clearTimeout(timer); };
-  }, [shouldRender, visible, zoom, epoch, build, size, page, viewport, fingerprint, baseWidth, dpr, scheduler]);
+  }, [shouldRender, visible, liveTurbo, zoom, epoch, build, size, page, viewport, fingerprint, baseWidth, dpr, scheduler]);
 
   useEffect(() => () => {
     if (textDrag.current?.raf) cancelAnimationFrame(textDrag.current.raf);
   }, []);
 
-  const activeTile = shouldRender && tile?.build === build && tile.zoom === zoom ? tile : undefined;
-  useLayoutEffect(() => { paint(canvas.current, image); }, [shouldRender, image]);
+  const activeTile = shouldRender && !liveTurbo && tile?.build === build && tile.zoom === zoom ? tile : undefined;
+  useLayoutEffect(() => {
+    paint(canvas.current, image);
+    figCropRef.current = null;
+  }, [shouldRender, image]);
+  useLayoutEffect(() => {
+    if (!shouldRender || liveTurbo || bitmap?.fingerprint !== fingerprint) return;
+    const key = `${build}:${fingerprint}:${turboFrame?.seq ?? 0}`;
+    if (lastRenderedBuild.current === key) return;
+    lastRenderedBuild.current = key;
+    onRenderedBuild?.(page, build, fingerprint);
+  }, [shouldRender, liveTurbo, bitmap, build, fingerprint, page, onRenderedBuild, turboFrame?.seq]);
   useLayoutEffect(() => { paint(tileCanvas.current, activeTile?.image); }, [activeTile]);
 
-  const lines = useMemo(() => (shouldRender ? buildPageLines(words, size[0]) : []), [shouldRender, words, size[0]]);
+  const visibleWords = liveTurbo?.words ?? words;
+  const lines = useMemo(() => (shouldRender ? buildPageLines(visibleWords, size[0]) : []), [shouldRender, visibleWords, size[0]]);
   const linesRef = useRef(lines);
   useLayoutEffect(() => { linesRef.current = lines; }, [lines]);
 

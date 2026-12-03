@@ -17,6 +17,9 @@ from threading import Lock, RLock, Thread
 import time
 from uuid import uuid4
 
+from server.compiler import file_stamp
+from server.synctex_engine import pdf_line_metric
+
 
 _WSL = ("wsl", "-d", "Ubuntu", "--exec")
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -113,6 +116,14 @@ def _page_index(page):
     if type(page) is not int or not 1 <= page <= _MAX_INT:
         raise ValueError("Turbo page must be a positive 1-based integer")
     return page - 1
+
+
+def normalize_text_lines(lines):
+    return [pdf_line_metric({
+        "text": line["text"], "bbox": (line["x0"], line["y0"], line["x1"], line["y1"]),
+        "baseline_y": line["baseline_y"],
+        "char_boxes": [(char["c"], char["x0"], char["x1"]) for char in line["chars"]],
+    }) for line in lines]
 
 
 def _primer_pair(directory, stem):
@@ -224,6 +235,7 @@ class TurboSession:
         self._log_lock = Lock()
         self._log = bytearray()
         self._buffers = {}
+        self._tex_stamps = {}
         self._pending = []
         self._process = None
         self._reader = None
@@ -250,24 +262,29 @@ class TurboSession:
         with self._log_lock:
             return self._log.decode("utf-8", errors="replace")
 
+    def _project_files(self):
+        for folder, dirs, names in os.walk(self.project_dir):
+            folder = Path(folder)
+            dirs[:] = [name for name in dirs if name not in {".git", ".svn", ".hg", ".latex-studio"}
+                       and not (folder / name).is_symlink() and not (folder / name).is_junction()]
+            for name in names:
+                path = folder / name
+                if not path.is_symlink() and path.is_file():
+                    yield path
+
     def _stage(self):
         aliases = {}
         with tempfile.TemporaryFile() as archive:
             with tarfile.open(fileobj=archive, mode="w") as tar:
-                for folder, dirs, names in os.walk(self.project_dir):
-                    folder = Path(folder)
-                    dirs[:] = [name for name in dirs if name not in {".git", ".svn", ".hg", ".latex-studio"}
-                               and not (folder / name).is_symlink() and not (folder / name).is_junction()]
-                    for name in names:
-                        path = folder / name
-                        if path.is_symlink() or not path.is_file() or path.suffix.lower() == ".eps":
-                            continue
-                        rel = path.relative_to(self.project_dir).as_posix()
-                        if rel in (".frame.png", ".text.json"):
-                            continue
-                        tar.add(path, arcname=rel, recursive=False)
-                        if rel.lower().endswith("-eps-converted-to.pdf"):
-                            aliases[rel[:-len("-eps-converted-to.pdf")] + ".pdf"] = path
+                for path in self._project_files():
+                    rel = path.relative_to(self.project_dir).as_posix()
+                    if rel in (".frame.png", ".text.json") or path.suffix.lower() == ".eps":
+                        continue
+                    if path.suffix.lower() == ".tex":
+                        self._tex_stamps[path] = file_stamp(path)
+                    tar.add(path, arcname=rel, recursive=False)
+                    if rel.lower().endswith("-eps-converted-to.pdf"):
+                        aliases[rel[:-len("-eps-converted-to.pdf")] + ".pdf"] = path
                 for rel, path in aliases.items():
                     tar.add(path, arcname=rel, recursive=False)
             archive.seek(0)
@@ -376,6 +393,29 @@ class TurboSession:
                 raise TurboError("Turbo session is closed")
             _, name = self._source(rel_path)
             self._sync_full(name, content.encode("utf-8") if isinstance(content, str) else content)
+
+    def sync_project_tex(self, pending, *, discover=False):
+        """Keep the VFS current without replacing unsaved live edits."""
+        with self._lock:
+            changed = {path: stamp for path in self._tex_stamps.keys() - pending
+                       if (stamp := file_stamp(path)) != self._tex_stamps[path]}
+            if discover or changed:
+                changed.update((path, file_stamp(path)) for path in self._project_files()
+                               if path.suffix.lower() == ".tex" and path not in self._tex_stamps and path not in pending)
+            for path, stamp in changed.items():
+                rel = path.relative_to(self.project_dir).as_posix()
+                name = posixpath.relpath(rel, posixpath.dirname(self._main) or ".")
+                # Hide the old staged contents if an input was removed on disk.
+                try:
+                    current = path.read_bytes() if stamp is not None else b""
+                except FileNotFoundError:
+                    current, stamp = b"", None
+                self._sync_full(name, current)
+                self._tex_stamps[path] = stamp
+
+    def source_written(self, path):
+        with self._lock:
+            self._tex_stamps[path] = file_stamp(path)
 
     def render_page_png(self, page_1idx: int, dpi: int = 144) -> tuple[bytes, float]:
         page = _page_index(page_1idx)

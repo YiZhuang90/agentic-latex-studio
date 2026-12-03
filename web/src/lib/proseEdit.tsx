@@ -141,7 +141,7 @@ function formatRefChipLabel(cmd: string, key: string, labelMap: Map<string, Labe
 /* -------------------------------------------------------------------------- */
 
 type ProseNode =
-  | { kind: "text"; text: string }
+  | { kind: "text"; text: string; start: number; end: number }
   | { kind: "math"; raw: string; open: string; close: string; inner: string }
   | { kind: "cite"; raw: string; cmd: string; opts: string; keys: string[] }
   | { kind: "ref"; raw: string; cmd: string; key: string }
@@ -165,22 +165,32 @@ function readBalancedBraces(src: string, start: number): { content: string; end:
   return { content: src.slice(start + 1, i - 1), end: i };
 }
 
-function parseProseNodes(src: string): { nodes: ProseNode[]; supported: boolean; hasChips: boolean } {
+function parseProseNodes(src: string, turbo = false): { nodes: ProseNode[]; supported: boolean; hasChips: boolean } {
   const nodes: ProseNode[] = [];
   let supported = true;
   let hasChips = false;
   let buf = "";
+  let bufferStart = 0;
   let i = 0;
 
   const flush = () => {
     if (buf) {
-      nodes.push({ kind: "text", text: buf });
+      nodes.push({ kind: "text", text: buf, start: bufferStart, end: i });
       buf = "";
     }
   };
 
   while (i < src.length) {
     const ch = src[i];
+    if (!buf) bufferStart = i;
+    if (turbo && ch === "\\") {
+      const literal = src.slice(i).match(TURBO_LITERAL);
+      if (literal) {
+        buf += literal[0];
+        i += literal[0].length;
+        continue;
+      }
+    }
 
     // Non-breaking space ~ -> \u00A0
     if (ch === "~") {
@@ -363,6 +373,126 @@ function parseProseNodes(src: string): { nodes: ProseNode[]; supported: boolean;
 
   flush();
   return { nodes, supported, hasChips };
+}
+
+const TURBO_ESCAPES: Record<string, string> = {
+  "\\": "\\textbackslash{}", "~": "\\textasciitilde{}", "^": "\\textasciicircum{}",
+  "$": "\\$", "&": "\\&", "%": "\\%", "#": "\\#", "_": "\\_", "{": "\\{", "}": "\\}",
+};
+const TURBO_LITERAL = /^\\(?:text(?:backslash|asciitilde|asciicircum)\{\}|[$&%#_{}])/;
+const TURBO_UNESCAPES = new Map(Object.entries(TURBO_ESCAPES).map(([glyph, tex]) => [tex, glyph]));
+
+export function turboProseText(text: string, lineEnding = "\n") {
+  return text.replace(/\r\n?|\n/g, lineEnding).replace(/[\\~^$&%#_{}]/g, ch => TURBO_ESCAPES[ch]);
+}
+
+export type PdfCaret = { lineIdx: number; charIdx: number };
+export type StageAEdit = { type: "insert"; text: string } | { type: "backspace" } | { type: "delete" };
+export type TurboCursor = { offset: number; start: number; end: number };
+
+function texGlyphs(text: string) {
+  return [...text.matchAll(/\\(?:text(?:backslash|asciitilde|asciicircum)\{\}|[$&%#_{}]|,|S(?![A-Za-z]))|---|--|``|''|\r\n|[\s\S]/gu)];
+}
+
+function plainTurboRuns(tex: string) {
+  const parsed = parseProseNodes(tex, true);
+  return parsed.supported ? parsed.nodes.flatMap(node => {
+    if (node.kind !== "text") return [];
+    const glyphs = texGlyphs(tex.slice(node.start, node.end));
+    return glyphs.some(g => /^[%$&#_^{}\\]$/.test(g[0])) ? [] : [{ start: node.start, end: node.end, glyphs }];
+  }) : [];
+}
+
+export function turboProseDelta(tex: string, cursor: TurboCursor, action: StageAEdit, lineEnding?: string) {
+  const { offset, start, end } = cursor;
+  let left = offset;
+  let right = offset;
+  const insert = action.type === "insert" ? turboProseText(action.text, lineEnding) : "";
+  if (action.type !== "insert") {
+    if (action.type === "backspace" && offset === start) return start === 0 ? { tex, cursor } : undefined;
+    if (action.type === "delete" && offset === end) return end === tex.length ? { tex, cursor } : undefined;
+    const glyphs = texGlyphs(tex.slice(start, end));
+    const glyph = glyphs.find(g => start + g.index + (action.type === "backspace" ? g[0].length : 0) === offset);
+    if (!glyph) return undefined;
+    left = start + glyph.index;
+    right = left + glyph[0].length;
+  }
+  return {
+    tex: tex.slice(0, left) + insert + tex.slice(right),
+    cursor: { start, end: end + insert.length - (right - left), offset: left + insert.length },
+  };
+}
+
+export function turboCursorAt(tex: string, offset: number): TurboCursor | undefined {
+  const run = plainTurboRuns(tex).find(node => node.start <= offset && offset <= node.end);
+  return run ? { offset, start: run.start, end: run.end } : undefined;
+}
+
+function glyphProjection<T>(glyphs: { text: string; start: T; end: T }[]) {
+  const starts: T[] = [];
+  const ends: T[] = [];
+  let text = "";
+  for (const glyph of glyphs) {
+    const token = /\s/u.test(glyph.text) ? " " : glyph.text.replace(/[ﬀ-ﬆ]/g, ch => ch.normalize("NFKC"));
+    if (token === " " && text.endsWith(" ")) {
+      ends[text.length] = glyph.end;
+    } else {
+      starts[text.length] = glyph.start;
+      text += token;
+      ends[text.length] = glyph.end;
+    }
+  }
+  return { text, starts, ends };
+}
+
+export function matchTurboProse(tex: string, lines: PdfLineMetric[], prefix = "", exactParagraph = false) {
+  const sourceRuns = plainTurboRuns(tex).map(node => ({
+    ...glyphProjection(node.glyphs.map(g => ({
+      text: TURBO_UNESCAPES.get(g[0]) ?? ({ "---": "—", "--": "–", "``": "“", "''": "”", "~": " ", "\\,": " ", "\\S": "§" } as Record<string, string>)[g[0]] ?? g[0],
+      start: node.start + g.index, end: node.start + g.index + g[0].length,
+    }))),
+    start: node.start, end: node.end,
+  }));
+  for (const dehyphenate of [false, true]) {
+    const pdf = glyphProjection(lines.flatMap((line, lineIdx) => {
+      const chars = Array.from(line.text);
+      const start = lineIdx === 0 && prefix && line.text.startsWith(prefix) ? Array.from(prefix).length : 0;
+      const softHyphen = dehyphenate && lineIdx < lines.length - 1 && chars.at(-1) === "-";
+      const glyphs = chars.slice(start, softHyphen ? -1 : undefined).map((text, i) => ({
+        text, start: { lineIdx, charIdx: i + start }, end: { lineIdx, charIdx: i + start + 1 },
+      }));
+      if (!softHyphen && lineIdx < lines.length - 1) glyphs.push({
+        text: " ", start: { lineIdx, charIdx: chars.length }, end: { lineIdx: lineIdx + 1, charIdx: 0 },
+      });
+      return glyphs;
+    }));
+    let after = 0;
+    const matches: { caret: PdfCaret; cursor: TurboCursor }[] = [];
+    let complete = true;
+    for (const run of sourceRuns) {
+      const needle = run.text.trim();
+      if (!needle) continue;
+      const index = pdf.text.indexOf(needle, after);
+      if (index < 0 || pdf.text.indexOf(needle, index + 1) >= 0 ||
+          (exactParagraph && ((run.start === 0 && pdf.text.slice(0, index).trim()) ||
+            (run.end === tex.length && pdf.text.slice(index + needle.length).trim())))) {
+        complete = false;
+        break;
+      }
+      const leading = run.text.startsWith(" ") ? 1 : 0;
+      for (let i = 0; i <= needle.length; i++) {
+        for (const edge of ["starts", "ends"] as const) {
+          if ((i === 0 && edge === "ends") || (i === needle.length && edge === "starts")) continue;
+          const caret = pdf[edge][index + i];
+          const offset = run[edge][leading + i];
+          if (caret && offset !== undefined) matches.push({ caret, cursor: { offset, start: run.start, end: run.end } });
+        }
+      }
+      after = index + needle.length;
+    }
+    if (complete) return matches;
+  }
+  return [];
 }
 
 const EMPTY_MACROS: Record<string, string> = Object.freeze({});
@@ -662,7 +792,7 @@ export function ProseFormatPill({
         }
         return;
       }
-      if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey && !disabled && onTypeReplace) {
+      if (Array.from(e.key).length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey && !disabled && onTypeReplace) {
         e.preventDefault();
         e.stopPropagation();
         onTypeReplace(e.key);
@@ -1790,6 +1920,9 @@ export function InPlaceParagraphEditor({
   onDissolveToStageA,
   onContextMenu,
   onJumpPage,
+  turboCaret,
+  onStageAEdit,
+  initialStageAActions,
 }: {
   anchor: ParagraphEditAnchor;
   pageSize: Size;
@@ -1807,6 +1940,9 @@ export function InPlaceParagraphEditor({
   onDissolveToStageA?: (caretBp: { x_bp: number; y_bp: number }) => void;
   onContextMenu?: (event: ReactMouseEvent<HTMLElement>, caretBp?: { x_bp: number; y_bp: number }) => void;
   onJumpPage: (page: number) => void;
+  turboCaret?: PdfCaret;
+  onStageAEdit?: (action: StageAEdit, caret: PdfCaret) => boolean;
+  initialStageAActions?: StageAEdit[];
 }) {
   const macros = anchor.math_macros ?? EMPTY_MACROS;
   const availableCites = anchor.available_cites ?? EMPTY_CITES;
@@ -1816,11 +1952,12 @@ export function InPlaceParagraphEditor({
 
   const pdfLines = anchor.pdf_lines ?? [];
   const hasStageALines = pdfLines.length > 0;
-  const prefixLen = anchor.prefix_text?.length ?? 0;
-  const minCharForLine = (li: number) => (li === 0 && prefixLen > 0 ? Math.min(prefixLen, pdfLines[0]?.text.length ?? 0) : 0);
+  const prefixLen = Array.from(anchor.prefix_text ?? "").length;
+  const lineLength = (li: number) => Array.from(pdfLines[li]?.text ?? "").length;
+  const minCharForLine = (li: number) => (li === 0 && prefixLen > 0 ? Math.min(prefixLen, lineLength(0)) : 0);
   const initLineIdx = Math.max(0, Math.min(pdfLines.length - 1, anchor.clicked_line_index ?? 0));
   const initCharIdx = hasStageALines
-    ? Math.max(minCharForLine(initLineIdx), Math.min(pdfLines[initLineIdx].text.length, anchor.clicked_char_in_line ?? 0))
+    ? Math.max(minCharForLine(initLineIdx), Math.min(lineLength(initLineIdx), anchor.clicked_char_in_line ?? 0))
     : 0;
 
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -1832,17 +1969,22 @@ export function InPlaceParagraphEditor({
   const isLineLockedRef = useRef(false);
   const goalXRef = useRef<number | null>(null);
   const stageBInitOffsetRef = useRef<number>(anchor.caret_text_offset ?? 0);
-  const pendingFirstActionRef = useRef<
-    { type: "insert"; text: string } | { type: "backspace" } | { type: "delete" } | null
-  >(null);
+  const pendingFirstActionsRef = useRef<StageAEdit[]>(initialStageAActions ?? []);
+  const composingRef = useRef(false);
+  const committedImeRef = useRef("");
   const lastInputAtRef = useRef<number>(initialDirtyFromTex !== undefined ? Date.now() : 0);
 
   const [editingActive, setEditingActive] = useState(Boolean(initialEditingActive) || !hasStageALines);
-  const [stageACaret, setStageACaret] = useState<{ lineIdx: number; charIdx: number }>({
+  const [stageACaret, setStageACaret] = useState<PdfCaret>({
     lineIdx: initLineIdx,
     charIdx: initCharIdx,
   });
   const [imeComposingText, setImeComposingText] = useState("");
+  useLayoutEffect(() => {
+    if (editingActive) return;
+    lastCommittedRef.current = anchor.tex_snippet;
+    if (turboCaret) setStageACaret(turboCaret);
+  }, [anchor.tex_snippet, editingActive, turboCaret]);
   const [miniBar, setMiniBar] = useState<{ left: number; top: number } | null>(null);
   const [overflowing, setOverflowing] = useState(false);
   const [letterSpacing, setLetterSpacing] = useState("0em");
@@ -1877,7 +2019,7 @@ export function InPlaceParagraphEditor({
     if (!line) return x0;
     const xs = line.char_xs_bp;
     if (xs && xs.length > 0) return xs[Math.max(0, Math.min(xs.length - 1, ci))];
-    const len = Math.max(1, line.text.length);
+    const len = Math.max(1, lineLength(li));
     return line.x0_bp + (Math.max(0, Math.min(len, ci)) / len) * line.width_bp;
   }
 
@@ -1885,7 +2027,7 @@ export function InPlaceParagraphEditor({
     const line = pdfLines[li];
     if (!line) return 0;
     const minC = minCharForLine(li);
-    const maxC = line.text.length;
+    const maxC = lineLength(li);
     const xs = line.char_xs_bp;
     if (xs && xs.length >= maxC + 1) {
       let best = minC;
@@ -1903,15 +2045,16 @@ export function InPlaceParagraphEditor({
   function flatPdfPos(li: number, ci: number): number {
     let pos = 0;
     for (let i = 0; i < li && i < pdfLines.length; i++) {
-      pos += pdfLines[i].text.length + 1;
+      pos += lineLength(i) + 1;
     }
     return pos + ci;
   }
 
-  function enterStageB(action: { type: "insert"; text: string } | { type: "backspace" } | { type: "delete" } | null) {
+  function enterStageB(action: StageAEdit | null) {
+    if (action && onStageAEdit?.(action, stageACaret)) return;
     const delta = flatPdfPos(stageACaret.lineIdx, stageACaret.charIdx) - flatPdfPos(initLineIdx, initCharIdx);
     stageBInitOffsetRef.current = Math.max(0, (anchor.caret_text_offset ?? 0) + delta);
-    pendingFirstActionRef.current = action;
+    pendingFirstActionsRef.current = action ? [action] : [];
     lastInputAtRef.current = Date.now();
     setImeComposingText("");
     setEditingActive(true);
@@ -2100,9 +2243,9 @@ export function InPlaceParagraphEditor({
     }
 
     // Apply queued first keystroke/backspace/delete/paste seamlessly with ZERO dropped chars
-    const firstAct = pendingFirstActionRef.current;
-    if (firstAct) {
-      pendingFirstActionRef.current = null;
+    const firstActions = pendingFirstActionsRef.current;
+    pendingFirstActionsRef.current = [];
+    for (const firstAct of firstActions) {
       if (isLineLockedRef.current) unwrapIfLineLocked(false);
       const sel = window.getSelection();
       if (firstAct.type === "insert" && firstAct.text) {
@@ -2383,7 +2526,7 @@ export function InPlaceParagraphEditor({
           }}
           className="pdf-caret pointer-events-none absolute w-[2px] -translate-x-[1px] rounded-full bg-brand shadow-[0_0_4px_rgba(5,150,105,0.3)]"
         />
-        {imeComposingText && (
+        {imeComposingText && !onStageAEdit && (
           <div
             style={{
               left: `${(caretX / pageSize[0]) * 100}%`,
@@ -2407,12 +2550,26 @@ export function InPlaceParagraphEditor({
           readOnly={false}
           onChange={e => {
             const val = e.target.value;
-            if (val && !imeComposingText) enterStageB({ type: "insert", text: val });
+            const input = e.nativeEvent as InputEvent;
+            if (val && val === committedImeRef.current) {
+              committedImeRef.current = "";
+              return;
+            }
+            if (val && !composingRef.current && !input.isComposing && input.inputType !== "insertCompositionText") {
+              enterStageB({ type: "insert", text: val });
+            }
           }}
-          onCompositionStart={() => setImeComposingText(" ")}
+          onCompositionStart={() => {
+            committedImeRef.current = "";
+            composingRef.current = true;
+            setImeComposingText(" ");
+          }}
           onCompositionUpdate={e => setImeComposingText(e.data || " ")}
           onCompositionEnd={e => {
             const committed = e.data;
+            composingRef.current = false;
+            committedImeRef.current = committed;
+            e.currentTarget.value = "";
             setImeComposingText("");
             if (committed) enterStageB({ type: "insert", text: committed });
           }}
@@ -2427,7 +2584,8 @@ export function InPlaceParagraphEditor({
             onContextMenu?.(e, { x_bp: caretX, y_bp: caretCenterY });
           }}
           onKeyDown={e => {
-            if (e.nativeEvent.isComposing) return;
+            if (composingRef.current || e.nativeEvent.isComposing) return;
+            committedImeRef.current = "";
             if (e.key === "Escape") {
               e.preventDefault();
               e.stopPropagation();
@@ -2440,7 +2598,7 @@ export function InPlaceParagraphEditor({
               setStageACaret(prev => {
                 const minC = minCharForLine(prev.lineIdx);
                 if (prev.charIdx > minC) return { lineIdx: prev.lineIdx, charIdx: prev.charIdx - 1 };
-                if (prev.lineIdx > 0) return { lineIdx: prev.lineIdx - 1, charIdx: pdfLines[prev.lineIdx - 1].text.length };
+                if (prev.lineIdx > 0) return { lineIdx: prev.lineIdx - 1, charIdx: lineLength(prev.lineIdx - 1) };
                 return prev;
               });
               return;
@@ -2449,7 +2607,7 @@ export function InPlaceParagraphEditor({
               e.preventDefault();
               goalXRef.current = null;
               setStageACaret(prev => {
-                const maxC = pdfLines[prev.lineIdx]?.text.length ?? 0;
+                const maxC = lineLength(prev.lineIdx);
                 if (prev.charIdx < maxC) return { lineIdx: prev.lineIdx, charIdx: prev.charIdx + 1 };
                 if (prev.lineIdx < pdfLines.length - 1) return { lineIdx: prev.lineIdx + 1, charIdx: 0 };
                 return prev;
@@ -2477,7 +2635,7 @@ export function InPlaceParagraphEditor({
             if (e.key === "End") {
               e.preventDefault();
               goalXRef.current = null;
-              setStageACaret(prev => ({ lineIdx: prev.lineIdx, charIdx: pdfLines[prev.lineIdx]?.text.length ?? 0 }));
+              setStageACaret(prev => ({ lineIdx: prev.lineIdx, charIdx: lineLength(prev.lineIdx) }));
               return;
             }
             if (e.key === "Backspace") {
@@ -2490,7 +2648,7 @@ export function InPlaceParagraphEditor({
               enterStageB({ type: "delete" });
               return;
             }
-            if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            if (Array.from(e.key).length === 1 && !e.ctrlKey && !e.metaKey && (!e.altKey || e.getModifierState("AltGraph"))) {
               e.preventDefault();
               enterStageB({ type: "insert", text: e.key });
             }

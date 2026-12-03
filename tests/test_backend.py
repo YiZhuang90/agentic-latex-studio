@@ -113,6 +113,75 @@ class TurboTests(TemporaryCase):
             studio.close()
             self.assertEqual(source.read_bytes(), b"turbo")
 
+    def test_turbo_char_span_uses_live_utf8_and_returns_pdf_line_metrics(self):
+        source = self.directory / "main.tex"
+        original = "Café 😀 word\r\n".encode()
+        source.write_bytes(original)
+        studio = Studio(self.directory / "studio")
+        self.addCleanup(studio.close)
+        live = original
+
+        def change(_path, offset, delete_len, text):
+            nonlocal live
+            live = live[:offset] + text.encode() + live[offset + delete_len:]
+            return live
+
+        with patch("server.mcp_server.is_turbo_available", return_value=True), patch("server.mcp_server.TurboSession") as session:
+            bridge = session.return_value
+            bridge.apply_change.side_effect = change
+            bridge.render_page_png.return_value = b"image", 1.0
+            bridge.frame_page_count.return_value = 1
+            bridge.extract_page_text.return_value = {"lines": [{
+                "text": "茶😀", "x0": 10, "x1": 30, "y0": 40, "y1": 52, "baseline_y": 49,
+                "chars": [{"c": ord("茶"), "x0": 10, "x1": 18}, {"c": ord("😀"), "x0": 20, "x1": 30}],
+            }]}
+
+            def edit(span, text, source_sha):
+                response = dispatch(studio, "tools/call", {"name": "latex_studio_app_action", "arguments": {
+                    "action": "turbo_edit_frame", "tex_path": str(source), "page": 1, "char_span": span,
+                    "insert_text": text, "include_text": True, "source_sha256": source_sha,
+                }})
+                self.assertFalse(response.get("isError"), response)
+                return response["structuredContent"]
+
+            first = edit([5, 6], "茶雪", hashlib.sha256(original).hexdigest())
+            bridge.apply_change.assert_called_with("main.tex", 6, 4, "茶雪")
+            self.assertEqual(first["delta_bytes"], 2)
+            second = edit([6, 7], "😀", first["source_sha256"])
+            bridge.apply_change.assert_called_with("main.tex", 9, 3, "😀")
+            expected = "Café 茶😀 word\r\n".encode()
+            self.assertEqual(second["source_sha256"], hashlib.sha256(expected).hexdigest())
+            self.assertEqual(second["byte_len"], len(expected))
+            self.assertEqual(second["delta_bytes"], 1)
+            self.assertGreater(second["turbo_revision"], first["turbo_revision"])
+            self.assertEqual(second["text_lines"], [{
+                "text": "茶😀", "x0_bp": 10, "x1_bp": 30, "y0_bp": 40, "y1_bp": 52,
+                "baseline_y_bp": 49, "width_bp": 20, "char_xs_bp": [10, 20, 30],
+            }])
+            studio._flush_turbo_writes(source)
+            self.assertEqual(source.read_bytes(), expected)
+
+    def test_normal_build_revision_waits_for_turbo_writeback(self):
+        source = self.directory / "main.tex"
+        original = b"\\documentclass{article}\n\\begin{document}\nOld prose.\n\\end{document}\n"
+        source.write_bytes(original)
+        studio = Studio(self.directory / "studio")
+        self.addCleanup(studio.close)
+        self.assertEqual(studio.build(source, wait=True)["status"], "ok")
+        with patch("server.mcp_server.is_turbo_available", return_value=True), patch("server.mcp_server.TurboSession") as session:
+            bridge = session.return_value
+            bridge.apply_change.return_value = original.replace(b"Old", b"New")
+            bridge.render_page_png.return_value = b"image", 1.0
+            bridge.frame_page_count.return_value = 1
+            _, frame = studio.app_action("turbo_edit_frame", tex_path=source, page=1,
+                                         byte_offset=original.index(b"Old"), delete_len=3, insert_text="New")
+            studio._turbo_writes[source].timer.cancel()
+            self.assertEqual(studio.build(source, wait=True)["status"], "ok")
+            self.assertLess(studio.public_doc(source, "normal")["turbo_revision"], frame["turbo_revision"])
+            studio._flush_turbo_writes(source)
+            self.assertEqual(studio.build(source, wait=True)["status"], "ok")
+            self.assertEqual(studio.public_doc(source, "normal")["turbo_revision"], frame["turbo_revision"])
+
     def test_live_turbo_native_font_unicode(self):
         if not is_turbo_available():
             self.skipTest("Ubuntu WSL2 TeXpresso installation is unavailable")
@@ -130,6 +199,10 @@ class TurboTests(TemporaryCase):
         self.assertEqual(session.page_count(), 1)
         lines = session.extract_page_text(1)["lines"]
         self.assertEqual([line["text"] for line in lines].count(prose), 2)
+        changed = prose.replace("effective", "different")
+        source.write_bytes(source.read_bytes().replace(prose.encode(), changed.encode()))
+        session.sync_project_tex(set())
+        self.assertEqual([line["text"] for line in session.extract_page_text(1)["lines"]].count(changed), 2)
 
     def test_live_turbo_puff_unicode_frames_and_revert(self):
         puff = Path(r"D:\Projects\Puff")
@@ -167,7 +240,9 @@ class TurboTests(TemporaryCase):
         first = edit(1, include_text=True)
         session = studio._turbo_sessions[source]
         lines = session.extract_page_text(1)["lines"]
-        self.assertEqual(first["text_lines"], lines)
+        self.assertEqual([line["text"] for line in first["text_lines"]], [line["text"] for line in lines])
+        for line in first["text_lines"]:
+            self.assertEqual(len(line["char_xs_bp"]), len(line["text"]) + 1)
         self.assertGreater(session.extract_page_text(1)["page_width_bp"], 0)
         text = " ".join(line["text"] for line in lines)
         self.assertIn("subcritical transition governed by stochastic processes (Avila et al. 2011). Below the onset", text)
@@ -878,6 +953,9 @@ class PDFTests(TemporaryCase):
         p_start, p_end = sub_anchor["phrase_span"]
         self.assertEqual(sub_anchor["phrase_tex"], "Viscous forces")
         self.assertEqual(decoded[p_start:p_end], "Viscous forces")
+        p_bytes = sub_anchor["phrase_byte_span"]
+        self.assertGreater(p_bytes[0], p_start)
+        self.assertEqual(path.read_bytes()[slice(*p_bytes)], b"Viscous forces")
         from server.synctex_engine import narrow_phrase_span
         sample_sent = "In every case turbulence is confined to a structure about $20d$ long, the length of a puff."
         m_start, m_end = narrow_phrase_span(sample_sent, "about 20d long")
@@ -2536,6 +2614,33 @@ class PDFTests(TemporaryCase):
         self.assertFalse(res_ins.get("isError"), res_ins)
         self.assertFalse(spy_build.call_args.kwargs["wait"])
         self.assertTrue(spy_build.call_args.kwargs["use_fmt"])
+
+    def test_unicode_edit_anchors_report_paragraph_phrase_and_outer_byte_spans(self):
+        source = self.directory / "unicode.tex"
+        text = (
+            "% Préface 😀\r\n\\documentclass{article}\r\n\\begin{document}\r\n"
+            "Café readers verified \\textbf{laminar flow} under carefully controlled conditions.\r\n"
+            "\\end{document}\r\n"
+        )
+        source.write_bytes(text.encode())
+        studio = Studio(self.directory / "unicode-build")
+        self.addCleanup(studio.close)
+        result = studio.build(source, wait=True, origin="app")
+        self.assertEqual(result["status"], "ok", result)
+        snapshot = studio.snapshot_for(source, "normal")
+        with fitz.open(stream=snapshot.pdf, filetype="pdf") as pdf:
+            rect = pdf[0].search_for("laminar flow")[0]
+        x, y = (rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2
+        _, paragraph = studio.app_action("resolve_paragraph_edit", tex_path=source, page=1, x_bp=x, y_bp=y)
+        _, phrase = studio.synctex(snapshot.build_id, "inverse", page=1, x_bp=x, y_bp=y,
+                                   rect_bp=[rect.x0, rect.y0, rect.width, rect.height], selected_text="laminar flow")
+        self.assertTrue(paragraph["direct_editable"], paragraph)
+        raw = source.read_bytes()
+        self.assertEqual(paragraph["source_sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertGreater(paragraph["byte_span"][0], paragraph["edit_span"]["start"])
+        self.assertEqual(raw[slice(*paragraph["byte_span"])].decode(), paragraph["tex_snippet"])
+        self.assertEqual(raw[slice(*phrase["phrase_byte_span"])].decode(), phrase["phrase_tex"])
+        self.assertEqual(raw[slice(*phrase["outer_byte_span"])].decode(), r"\textbf{laminar flow}")
 
     def test_resolve_paragraph_edit_boundaries_scoped_cmds_and_inplace_debounce(self):
         import time as _time

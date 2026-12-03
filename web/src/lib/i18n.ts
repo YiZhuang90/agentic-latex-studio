@@ -21,6 +21,7 @@ export function saveLang(lang: Lang): void {
 const EN_MAP: Record<string, string> = {
   // Header & navigation
   "选择项目 .tex 文件": "Select project .tex file",
+  "Turbo 实时引擎已启用": "Turbo live engine active",
   "打开其他项目…": "Open another project…",
   "新建论文项目…": "New paper project…",
   "手动输入 .tex 路径…": "Enter .tex path manually…",
