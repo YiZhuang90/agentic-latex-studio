@@ -14,6 +14,7 @@ import sys
 import tempfile
 from threading import Event
 from types import SimpleNamespace
+import unicodedata
 import unittest
 from unittest.mock import patch
 
@@ -26,12 +27,13 @@ from server.compiler import Compiler, aux_hash, bibliography_key
 from server.differ import python_diff, tokenize
 from server.log_parser import parse_log
 from server.layout_guard import alert_delta, analyze_layout
-from server.mcp_server import RESOURCE, Studio, _is_excluded_workspace, _uri_or_path_to_dir, data_dir, TOOLS
+from server.mcp_server import RESOURCE, Studio, _is_excluded_workspace, _uri_or_path_to_dir, data_dir, dispatch, TOOLS
 from server.projects import MANIFEST_NAME, ProjectRegistry, find_project_root, read_manifest
 from server.superpowers import draft_markers, parse_tex_macros
 from server.renderer import Renderer
 from server.render_worker import encode
 from server.synctex_engine import SyncIndex, locate_text
+from server.turbo_bridge import TurboSession, is_turbo_available
 from server.win_proc import Cancelled, run_tool
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,6 +44,174 @@ class TemporaryCase(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name).resolve()
+
+
+class TurboTests(TemporaryCase):
+    def test_turbo_detection_is_cached_and_requires_wsl2(self):
+        is_turbo_available.cache_clear()
+        self.addCleanup(is_turbo_available.cache_clear)
+        listing = SimpleNamespace(stdout="  NAME       STATE    VERSION\r\n* Ubuntu     Running  2\r\n".encode("utf-16-le"))
+        with patch("server.turbo_bridge.subprocess.run", side_effect=[listing, SimpleNamespace(returncode=0)]) as run:
+            self.assertTrue(is_turbo_available())
+            self.assertTrue(is_turbo_available())
+            self.assertEqual(run.call_count, 2)
+            probe = run.call_args.args[0][-1]
+            self.assertIn("/texpresso/build/texpresso", probe)
+            self.assertIn("/texpresso/build/texpresso-xetex", probe)
+            self.assertIn("/bin/tectonic", probe)
+        is_turbo_available.cache_clear()
+        with patch("server.turbo_bridge.subprocess.run", side_effect=[listing, SimpleNamespace(returncode=1)]):
+            self.assertFalse(is_turbo_available())
+            probe = run.call_args.args[0][-1]
+            for binary in ("build/texpresso", "build/texpresso-xetex", "bin/tectonic"):
+                self.assertIn(f'{binary}"', probe)
+        is_turbo_available.cache_clear()
+        with patch("server.turbo_bridge.subprocess.run", return_value=SimpleNamespace(stdout=b"* Ubuntu Running 1")) as run:
+            self.assertFalse(is_turbo_available())
+            run.assert_called_once()
+        is_turbo_available.cache_clear()
+        with patch("server.turbo_bridge.subprocess.run", side_effect=FileNotFoundError):
+            self.assertFalse(is_turbo_available())
+
+    def test_unavailable_action_keeps_pdflatex_fallback(self):
+        studio = Studio(self.directory / "studio")
+        self.addCleanup(studio.close)
+        with patch("server.mcp_server.is_turbo_available", return_value=False), patch("server.mcp_server.TurboSession") as session:
+            _, status = studio.app_action("turbo_status")
+            self.assertEqual(status, {"turbo_available": False, "turbo_active": False})
+            state = studio.state(workspace_dir=str(self.directory), isolated=True)
+            self.assertFalse(state["turbo_available"])
+            self.assertFalse(state["turbo_active"])
+            response = dispatch(studio, "tools/call", {"name": "latex_studio_app_action", "arguments": {
+                "action": "turbo_edit_frame", "tex_path": "unopened.tex", "page": 1,
+                "byte_offset": 0, "delete_len": 0, "insert_text": "x",
+            }})
+            self.assertEqual(response["structuredContent"], {"ok": False, "turbo_available": False,
+                                                           "turbo_active": False, "fallback": "pdflatex"})
+            session.assert_not_called()
+
+    def test_turbo_writeback_preserves_external_edits(self):
+        source = self.directory / "main.tex"
+        source.write_bytes(b"original")
+        studio = Studio(self.directory / "studio")
+        self.addCleanup(studio.close)
+        with patch("server.mcp_server.is_turbo_available", return_value=True), patch("server.mcp_server.TurboSession") as session:
+            bridge = session.return_value
+            bridge.apply_change.return_value = b"turbo"
+            bridge.render_page_png.return_value = b"image", 1.0
+            bridge.frame_page_count.return_value = 1
+            arguments = dict(tex_path=source, page=1, byte_offset=0, delete_len=8, insert_text="turbo")
+            self.assertTrue(studio.app_action("turbo_edit_frame", **arguments)[1]["ok"])
+            self.assertEqual(source.read_bytes(), b"original")
+            source.write_bytes(b"external")
+            write = studio._turbo_writes[source]
+            write.timer.join(timeout=2)
+            self.assertFalse(write.timer.is_alive())
+            self.assertEqual(source.read_bytes(), b"external")
+            self.assertIn("changed on disk", studio.app_action("turbo_status", tex_path=source)[1]["source_write_error"])
+            self.assertTrue(studio.app_action("turbo_edit_frame", **arguments)[1]["ok"])
+            studio.close()
+            self.assertEqual(source.read_bytes(), b"turbo")
+
+    def test_live_turbo_native_font_unicode(self):
+        if not is_turbo_available():
+            self.skipTest("Ubuntu WSL2 TeXpresso installation is unavailable")
+        source = self.directory / "native.tex"
+        prose = "Office, effective, affine, “quoted”, ‘single’, en–dash, em—dash."
+        source.write_text(
+            "\\documentclass{article}\n\\begin{document}\n"
+            '\\font\\previewfont="[lmroman10-regular.otf]" at 10pt\n'
+            f"\\previewfont {prose}\\par\n\\XeTeXgenerateactualtext=1\n{prose}\n"
+            "\\end{document}\n",
+            encoding="utf-8",
+        )
+        session = TurboSession(self.directory, source)
+        self.addCleanup(session.close)
+        self.assertEqual(session.page_count(), 1)
+        lines = session.extract_page_text(1)["lines"]
+        self.assertEqual([line["text"] for line in lines].count(prose), 2)
+
+    def test_live_turbo_puff_unicode_frames_and_revert(self):
+        puff = Path(r"D:\Projects\Puff")
+        if not is_turbo_available() or not (puff / "main_v2.tex").is_file():
+            self.skipTest("Ubuntu WSL2 TeXpresso installation or the Puff fixture is unavailable")
+
+        def fingerprint():
+            hashes = {}
+            for path in puff.rglob("*"):
+                if path.is_file() and not path.is_symlink():
+                    with path.open("rb") as stream:
+                        hashes[path.relative_to(puff)] = hashlib.file_digest(stream, "sha256").digest()
+            return hashes
+
+        original = fingerprint()
+        self.addCleanup(lambda: self.assertEqual(fingerprint(), original))
+        project = self.directory / "puff"
+        shutil.copytree(puff, project, ignore=shutil.ignore_patterns(".git"))
+        source = project / "main_v2.tex"
+        raw = source.read_bytes()
+        studio = Studio(self.directory / "studio")
+        self.addCleanup(studio.close)
+
+        def edit(page, offset=0, delete=0, insert="", include_text=False):
+            result = dispatch(studio, "tools/call", {"name": "latex_studio_app_action", "arguments": {
+                "action": "turbo_edit_frame", "tex_path": str(source), "page": page,
+                "byte_offset": offset, "delete_len": delete, "insert_text": insert, "include_text": include_text,
+            }})
+            self.assertFalse(result.get("isError"), result)
+            frame = result["structuredContent"]
+            self.assertTrue(frame["ok"], frame)
+            self.assertGreaterEqual(frame["page_count"], 3)
+            return frame
+
+        first = edit(1, include_text=True)
+        session = studio._turbo_sessions[source]
+        lines = session.extract_page_text(1)["lines"]
+        self.assertEqual(first["text_lines"], lines)
+        self.assertGreater(session.extract_page_text(1)["page_width_bp"], 0)
+        text = " ".join(line["text"] for line in lines)
+        self.assertIn("subcritical transition governed by stochastic processes (Avila et al. 2011). Below the onset", text)
+        self.assertIn("sufficiently", text)
+        chars = [chr(char["c"]) for line in lines for char in line["chars"]]
+        clean = sum(char != "\ufffd" and not unicodedata.category(char).startswith("C") for char in chars)
+        self.assertGreaterEqual(clean / len(chars), 0.98)
+        self.assertNotRegex(session.tex_log, r"(?im)^.*Warning: .*undefined")
+        self.assertTrue(studio.state(tex_path=str(source))["turbo_active"])
+
+        third = edit(3)
+        timings = {}
+        for page, needle, old, new, baseline in (
+            (1, b"one transition", b"one", "new", first),
+            (3, b"facility. The test section", b"facility", "apparatus", third),
+        ):
+            with self.subTest(page=page):
+                offset = raw.index(needle)
+                edit(page, offset, len(old), new)
+                edit(page, offset, len(new), old.decode())
+                changed = edit(page, offset, len(old), new, include_text=page == 1)
+                timings[page] = changed["elapsed_ms"]
+                if page == 1:
+                    self.assertIn("supercritical new transition", " ".join(line["text"] for line in changed["text_lines"]))
+                with Image.open(BytesIO(base64.b64decode(changed["png_b64"]))) as image:
+                    image.verify()
+                self.assertNotEqual(changed["png_b64"], baseline["png_b64"])
+                self.assertLess(timings[page], 120)
+                self.assertEqual(edit(page, offset, len(new), old.decode())["png_b64"], baseline["png_b64"])
+
+        offset = raw.index(b"one transition")
+        changed = edit(1, offset, 3, "new")
+        write = studio._turbo_writes[source]
+        write.timer.join(timeout=2)
+        self.assertEqual(source.read_bytes(), raw[:offset] + b"new" + raw[offset + 3:])
+        session._process.kill()
+        session._process.wait(timeout=5)
+        self.assertEqual(edit(1)["png_b64"], changed["png_b64"])
+        self.assertEqual(edit(1, offset, 3, "one")["png_b64"], first["png_b64"])
+        studio.close()
+        self.assertEqual(source.read_bytes(), raw)
+        if len(timings) == 2:
+            print(f"Turbo Puff: {clean}/{len(chars)} clean characters ({clean / len(chars):.2%}), "
+                  f"warm Page 1 with text {timings[1]:.3f} ms, warm Page 3 {timings[3]:.3f} ms")
 
 
 def make_pdf(path, second="Second page", rotation=0):
