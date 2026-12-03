@@ -22,6 +22,33 @@ description: >-
 
 ---
 
+## 核心前提：两大不可缺失的底层支柱（缺一即失效）
+
+若缺少以下任一层，「流式交互」就会退化为错位、跳动、出戏的粗糙对话框：
+
+### 支柱 1：逐字符 + 逐行几何坐标中间层（Per-Character & Per-Line Geometry Layer）
+所有交互锚定与初始视觉重合都必须建立在 PyMuPDF 单趟 `page.get_text("rawdict", flags=0)`（零图像解码）构建的几何中间层之上：
+- **逐行坐标 `pdf_lines[]`**：每行包含精确的 `text`、`x0_bp`、`x1_bp`、`y0_bp`、`y1_bp`、`baseline_y_bp`（排除上下标后的真实主基线 `origin[1]`）、`width_bp`。
+- **逐字母 X 边界 `char_xs_bp[]`**：单调非递减数组，严格满足 `len(char_xs_bp) == len(text) + 1`（`[c0.x0, c1.x0, ..., c_{n-1}.x1]`），自动处理连字（ligature）拆分与同基线片段合并。
+- **点击落点映射**：返回精确的 `clicked_line_index` 与 `clicked_char_in_line`（`argmin |char_xs_bp[k] - x_bp|`，并自动夹紧在锁定前缀之后）。
+- **核心作用**：
+  1. 在 **Stage A** 决定纯 PDF 光标的 `0.1 px` 精确落点与方向键逐字/逐行移动；
+  2. 在 **Stage B** 挂载瞬间驱动 `<div data-pdf-line>` 逐行坐标锁与逐行 `word-spacing`/`letter-spacing` 校准，使初始换行点、行高、末行落点与原 PDF 像素级重合。
+
+### 支柱 2：原始排版特征完整解析（Visual Continuity & Typography Parsing）
+要在进入 Stage B 时保持近乎零感知的视觉连贯性，后端必须从 PDF 原始 span（`flags=0`）解析并向前端传递完整的排版特征字典：
+- **字号与垂直基线**：`font_size_bp`、`font_ascent_bp`（字形上升高）、`first_baseline_y_bp`（首行基线）、`line_height_bp`（**必须**用相邻行 `baseline_y_bp` 差值中位数，绝不用 `bbox` 高度）；前端扣除 CSS `half-leading`（`alignedTop = first_baseline_y - (0.5 * lh + 0.3375 * fs)`）实现垂直基线压齐。
+- **字重与倾斜（区分前缀与正文）**：
+  - 通过 PyMuPDF `span["flags"] & 16` + 字体名正则（`bold|bx|cmb|medi|demi|semibold|black|heavy`）解析 `font_weight`；通过 `flags & 2` + 字体名（`italic|ti|slant|oblique`）解析 `font_style`。
+  - **必须分别采样**自动编号前缀（`prefix_weight` / `prefix_style`）与可编辑正文（`font_weight` / `font_style`），以准确还原如「正体 `2.1. ` + 斜体 `Facility`」的混合样式。
+- **段落排版与缩进**：
+  - 按页面版芯中线对称性精确判定 `text_align`（`center` / `left` / `justify`），且 `textAlignLast` 仅居中块用 `center`、其余一律 `left`（禁止末行强制拉满产生大白河）；
+  - 精确测量 `first_line_indent_bp`（跨页续段与居中块强制归 `0`）；
+  - 居中单行标题与论文标题横向撑满版芯宽，多行居中图注保持实际渲染宽 `[min(x0), max(x1)]`。
+- **块类型与行内富文本还原**：区分 `block_kind`（`prose` / `heading` / `caption` / `title`），保留锁定前缀 `prefix_text`，并在编辑层中如实渲染行内 `\textbf` / `\emph` / `\underline` / `\sout` / `\textcolor` / `\note`、引文 `et al.` 斜体、紧凑 `\sqrt` 以及 `line-height: 0` 的上下标。
+
+---
+
 ## 一、两阶段文本流式交互（Two-Stage Text Fluid Interaction）
 
 ### 1. Stage A：纯 PDF 原生光标与极简选区（Zero Overlay）
