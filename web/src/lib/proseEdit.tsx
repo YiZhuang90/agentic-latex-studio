@@ -8,7 +8,7 @@ import {
   Underline,
   X,
 } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from "react";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
@@ -82,6 +82,9 @@ interface PhraseStyle {
   color: string;
 }
 
+export type ProseFormat = "bold" | "italic" | "underline";
+type FormatAction = ProseFormat | "strike" | "clear" | { color: string };
+
 function applyPhraseStyles(
   inner: string,
   style: PhraseStyle,
@@ -145,7 +148,7 @@ type ProseNode =
   | { kind: "math"; raw: string; open: string; close: string; inner: string }
   | { kind: "cite"; raw: string; cmd: string; opts: string; keys: string[] }
   | { kind: "ref"; raw: string; cmd: string; key: string }
-  | { kind: "style"; style: "bold" | "italic" | "underline" | "strike" | "color" | "note"; cmd: string; color?: string; children: ProseNode[] };
+  | { kind: "style"; style: "bold" | "italic" | "underline" | "strike" | "color" | "note"; cmd: string; color?: string; contentStart: number; children: ProseNode[] };
 
 function readBalancedBraces(src: string, start: number): { content: string; end: number } | null {
   if (src[start] !== "{") return null;
@@ -231,10 +234,10 @@ function parseProseNodes(src: string, turbo = false): { nodes: ProseNode[]; supp
           flush();
           const innerStart = m[0].length;
           const innerContent = src.slice(i + innerStart, balanced.end - 1);
-          const sub = parseProseNodes(innerContent);
+          const sub = parseProseNodes(innerContent, turbo);
           if (!sub.supported) supported = false;
           if (sub.hasChips) hasChips = true;
-          nodes.push({ kind: "style", style: "color", cmd: "color", color: m[1].trim(), children: sub.nodes });
+          nodes.push({ kind: "style", style: "color", cmd: "color", color: m[1].trim(), contentStart: i + innerStart, children: sub.nodes });
           i = balanced.end;
           continue;
         }
@@ -313,14 +316,14 @@ function parseProseNodes(src: string, turbo = false): { nodes: ProseNode[]; supp
         const arg = readBalancedBraces(src, afterCmd);
         if (arg) {
           flush();
-          const sub = parseProseNodes(arg.content);
+          const sub = parseProseNodes(arg.content, turbo);
           if (!sub.supported) supported = false;
           if (sub.hasChips) hasChips = true;
           const style = cmdName === "textbf" ? "bold"
             : cmdName === "underline" ? "underline"
             : cmdName === "sout" ? "strike"
             : "italic";
-          nodes.push({ kind: "style", style, cmd: cmdName, children: sub.nodes });
+          nodes.push({ kind: "style", style, cmd: cmdName, contentStart: afterCmd + 1, children: sub.nodes });
           i = arg.end;
           continue;
         }
@@ -330,10 +333,10 @@ function parseProseNodes(src: string, turbo = false): { nodes: ProseNode[]; supp
         const bodyArg = readBalancedBraces(src, afterCmd);
         if (bodyArg) {
           flush();
-          const sub = parseProseNodes(bodyArg.content);
+          const sub = parseProseNodes(bodyArg.content, turbo);
           if (!sub.supported) supported = false;
           if (sub.hasChips) hasChips = true;
-          nodes.push({ kind: "style", style: "note", cmd: "note", children: sub.nodes });
+          nodes.push({ kind: "style", style: "note", cmd: "note", contentStart: afterCmd + 1, children: sub.nodes });
           i = bodyArg.end;
           continue;
         }
@@ -344,10 +347,10 @@ function parseProseNodes(src: string, turbo = false): { nodes: ProseNode[]; supp
         const bodyArg = colorArg ? readBalancedBraces(src, colorArg.end) : null;
         if (colorArg && bodyArg) {
           flush();
-          const sub = parseProseNodes(bodyArg.content);
+          const sub = parseProseNodes(bodyArg.content, turbo);
           if (!sub.supported) supported = false;
           if (sub.hasChips) hasChips = true;
-          nodes.push({ kind: "style", style: "color", cmd: "textcolor", color: colorArg.content.trim(), children: sub.nodes });
+          nodes.push({ kind: "style", style: "color", cmd: "textcolor", color: colorArg.content.trim(), contentStart: colorArg.end + 1, children: sub.nodes });
           i = bodyArg.end;
           continue;
         }
@@ -394,13 +397,18 @@ function texGlyphs(text: string) {
   return [...text.matchAll(/\\(?:text(?:backslash|asciitilde|asciicircum)\{\}|[$&%#_{}]|,|S(?![A-Za-z]))|---|--|``|''|\r\n|[\s\S]/gu)];
 }
 
-function plainTurboRuns(tex: string) {
+function plainTurboRuns(tex: string, includeStyles = false) {
   const parsed = parseProseNodes(tex, true);
-  return parsed.supported ? parsed.nodes.flatMap(node => {
-    if (node.kind !== "text") return [];
-    const glyphs = texGlyphs(tex.slice(node.start, node.end));
-    return glyphs.some(g => /^[%$&#_^{}\\]$/.test(g[0])) ? [] : [{ start: node.start, end: node.end, glyphs }];
-  }) : [];
+  const collect = (nodes: ProseNode[], base: number): { start: number; end: number; glyphs: ReturnType<typeof texGlyphs> }[] =>
+    nodes.flatMap(node => {
+      if (node.kind === "style" && includeStyles) return collect(node.children, base + node.contentStart);
+      if (node.kind !== "text") return [];
+      const start = base + node.start;
+      const end = base + node.end;
+      const glyphs = texGlyphs(tex.slice(start, end));
+      return glyphs.some(g => /^[%$&#_^{}\\]$/.test(g[0])) ? [] : [{ start, end, glyphs }];
+    });
+  return parsed.supported ? collect(parsed.nodes, 0) : [];
 }
 
 export function turboProseDelta(tex: string, cursor: TurboCursor, action: StageAEdit, lineEnding?: string) {
@@ -445,8 +453,8 @@ function glyphProjection<T>(glyphs: { text: string; start: T; end: T }[]) {
   return { text, starts, ends };
 }
 
-export function matchTurboProse(tex: string, lines: PdfLineMetric[], prefix = "", exactParagraph = false) {
-  const sourceRuns = plainTurboRuns(tex).map(node => ({
+export function matchTurboProse(tex: string, lines: PdfLineMetric[], prefix = "", exactParagraph = false, includeStyles = false) {
+  const sourceRuns = plainTurboRuns(tex, includeStyles).map(node => ({
     ...glyphProjection(node.glyphs.map(g => ({
       text: TURBO_UNESCAPES.get(g[0]) ?? ({ "---": "—", "--": "–", "``": "“", "''": "”", "~": " ", "\\,": " ", "\\S": "§" } as Record<string, string>)[g[0]] ?? g[0],
       start: node.start + g.index, end: node.start + g.index + g[0].length,
@@ -716,30 +724,60 @@ function stripInlineTexStyles(tex: string): string {
   return out;
 }
 
+export function phraseDeletion(anchor: Anchor): DirectEditSavePayload {
+  const style = anchor.style_context;
+  return style?.outer_span && style.outer_tex && (style.bold || style.italic || style.underline || style.strike || style.color)
+    ? { replacement: "", overrideSpan: style.outer_span, overrideOriginal: style.outer_tex }
+    : { replacement: "" };
+}
+
+export function phraseFormatEdit(anchor: Anchor, action: FormatAction, keyboard = false): DirectEditSavePayload | undefined {
+  const origin = anchor.phrase_tex ?? anchor.tex_snippet ?? "";
+  const context = anchor.style_context;
+  const style: PhraseStyle = {
+    bold: !!context?.bold, italic: !!context?.italic, underline: !!context?.underline,
+    strike: !!context?.strike, color: context?.color ?? "",
+  };
+  const outer = context?.outer_span && context.outer_tex &&
+    (style.bold || style.italic || style.underline || style.strike || style.color);
+  let replacement: string;
+  if (action === "clear") {
+    replacement = stripInlineTexStyles(origin);
+  } else if (typeof action === "object" && !action.color && !style.color) {
+    replacement = origin.replace(/\\textcolor\{[^{}]+\}\{([^{}]*)\}/g, "$1")
+      .replace(/\{\\color\{[^{}]+\}\s*([^{}]*)\}/g, "$1");
+    return replacement === origin ? undefined : { replacement };
+  } else {
+    if (typeof action === "object") style.color = style.color.toLowerCase() === action.color ? "" : action.color;
+    else style[action] = !style[action];
+    replacement = applyPhraseStyles(origin, style, context?.italic_cmd === "textit" || (keyboard && action === "italic") ? "textit" : "emph", context?.color_syntax);
+  }
+  if (outer && context?.outer_span && context.outer_tex) {
+    if (context.is_note) replacement = `\\note{${replacement}}`;
+    return { replacement, overrideSpan: context.outer_span, overrideOriginal: context.outer_tex };
+  }
+  return replacement === origin ? undefined : { replacement };
+}
+
 /* -------------------------------------------------------------------------- */
 /*  ProseFormatPill Component (1-Row Word/Notion Floating Format Pill)        */
 /* -------------------------------------------------------------------------- */
 
 export function ProseFormatPill({
   anchor,
-  selectionText,
   disabled,
   lang = "zh",
   onSave,
   onTypeReplace,
-  onCopy,
   onDismiss,
 }: {
   anchor: Anchor;
-  selectionText: string;
   disabled: boolean;
   lang?: Lang;
   onSave: (payload: DirectEditSavePayload) => void;
   onTypeReplace?: (char: string) => void;
-  onCopy?: (text: string) => void;
   onDismiss: () => void;
 }) {
-  const originSnippet = anchor.phrase_tex ?? anchor.tex_snippet ?? "";
   const styleCtx = anchor.style_context;
   const initialStyle: PhraseStyle = useMemo(() => ({
     bold: !!styleCtx?.bold,
@@ -749,17 +787,13 @@ export function ProseFormatPill({
     color: styleCtx?.color ?? "",
   }), [styleCtx]);
 
-  const hasOuterStyle = !!(
-    styleCtx && (styleCtx.bold || styleCtx.italic || styleCtx.underline || styleCtx.strike || styleCtx.color)
-  );
-
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing) return;
+      if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
       const activeEl = document.activeElement as HTMLElement | null;
       if (
         activeEl
-        && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA" || activeEl.isContentEditable)
+        && (activeEl.matches("input, textarea, select") || activeEl.isContentEditable || activeEl.closest("[data-studio-modal]"))
       ) {
         return;
       }
@@ -769,30 +803,13 @@ export function ProseFormatPill({
         onDismiss();
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {
-        const text = selectionText || anchor.selected_text || originSnippet;
-        if (text && onCopy) {
-          e.preventDefault();
-          e.stopPropagation();
-          onCopy(text);
-        }
-        return;
-      }
       if ((e.key === "Backspace" || e.key === "Delete") && !disabled) {
         e.preventDefault();
         e.stopPropagation();
-        if (hasOuterStyle && styleCtx?.outer_span && styleCtx.outer_tex) {
-          onSave({
-            replacement: "",
-            overrideSpan: styleCtx.outer_span,
-            overrideOriginal: styleCtx.outer_tex,
-          });
-        } else {
-          onSave({ replacement: "" });
-        }
+        onSave(phraseDeletion(anchor));
         return;
       }
-      if (Array.from(e.key).length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey && !disabled && onTypeReplace) {
+      if (Array.from(e.key).length === 1 && !disabled && onTypeReplace) {
         e.preventDefault();
         e.stopPropagation();
         onTypeReplace(e.key);
@@ -800,70 +817,13 @@ export function ProseFormatPill({
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [anchor.selected_text, disabled, hasOuterStyle, onCopy, onDismiss, onSave, onTypeReplace, originSnippet, selectionText, styleCtx]);
+  }, [anchor, disabled, onDismiss, onSave, onTypeReplace]);
 
-  function applyAndSave(action: "bold" | "italic" | "underline" | "strike" | "clear" | { color: string }) {
+  function applyAndSave(action: FormatAction) {
     if (disabled) return;
-    const italicCmd = styleCtx?.italic_cmd ?? "emph";
-    const colorSyntax = styleCtx?.color_syntax ?? "textcolor";
-
-    if (action === "clear") {
-      const cleaned = stripInlineTexStyles(originSnippet);
-      if (hasOuterStyle && styleCtx?.outer_span && styleCtx.outer_tex) {
-        const wrapped = styleCtx.is_note && styleCtx.outer_tex.startsWith("\\note{") && styleCtx.outer_tex.endsWith("}")
-          ? `\\note{${cleaned}}`
-          : cleaned;
-        onSave({
-          replacement: wrapped,
-          overrideSpan: styleCtx.outer_span,
-          overrideOriginal: styleCtx.outer_tex,
-        });
-      } else if (cleaned !== originSnippet) {
-        onSave({ replacement: cleaned });
-      } else {
-        onDismiss();
-      }
-      return;
-    }
-
-    const nextStyle: PhraseStyle = typeof action === "object"
-      ? { ...initialStyle, color: action.color && initialStyle.color.toLowerCase() === action.color ? "" : action.color }
-      : { ...initialStyle, [action]: !initialStyle[action] };
-
-    const changed = nextStyle.bold !== initialStyle.bold
-      || nextStyle.italic !== initialStyle.italic
-      || nextStyle.underline !== initialStyle.underline
-      || nextStyle.strike !== initialStyle.strike
-      || nextStyle.color !== initialStyle.color;
-
-    if (!changed) {
-      if (typeof action === "object" && !action.color) {
-        const strippedColor = originSnippet
-          .replace(/\\textcolor\{[^{}]+\}\{([^{}]*)\}/g, "$1")
-          .replace(/\{\\color\{[^{}]+\}\s*([^{}]*)\}/g, "$1");
-        if (strippedColor !== originSnippet) {
-          onSave({ replacement: strippedColor });
-          return;
-        }
-      }
-      onDismiss();
-      return;
-    }
-
-    let wrapped = applyPhraseStyles(originSnippet, nextStyle, italicCmd, colorSyntax);
-    if (hasOuterStyle && styleCtx?.outer_span && styleCtx.outer_tex) {
-      if (styleCtx.is_note && styleCtx.outer_tex.startsWith("\\note{") && styleCtx.outer_tex.endsWith("}")) {
-        wrapped = `\\note{${wrapped}}`;
-      }
-      onSave({
-        replacement: wrapped,
-        overrideSpan: styleCtx.outer_span,
-        overrideOriginal: styleCtx.outer_tex,
-      });
-      return;
-    }
-
-    onSave({ replacement: wrapped });
+    const edit = phraseFormatEdit(anchor, action);
+    if (edit) onSave(edit);
+    else onDismiss();
   }
 
   const styleBtnCls = (active: boolean) => cn(
@@ -1903,6 +1863,16 @@ function unwrapPdfLineContainers(root: HTMLElement) {
   root.normalize();
 }
 
+export type ProseEditorCaret = { x_bp: number; y_bp: number } & (
+  { pdfCaret: PdfCaret } | { tex?: string; offset?: number }
+);
+
+export interface ProseEditorControls {
+  flush: () => void;
+  format: (action: ProseFormat) => void;
+  caret: () => ProseEditorCaret | undefined;
+}
+
 export function InPlaceParagraphEditor({
   anchor,
   pageSize,
@@ -1923,6 +1893,7 @@ export function InPlaceParagraphEditor({
   turboCaret,
   onStageAEdit,
   initialStageAActions,
+  controls,
 }: {
   anchor: ParagraphEditAnchor;
   pageSize: Size;
@@ -1943,6 +1914,7 @@ export function InPlaceParagraphEditor({
   turboCaret?: PdfCaret;
   onStageAEdit?: (action: StageAEdit, caret: PdfCaret) => boolean;
   initialStageAActions?: StageAEdit[];
+  controls: RefObject<ProseEditorControls | null>;
 }) {
   const macros = anchor.math_macros ?? EMPTY_MACROS;
   const availableCites = anchor.available_cites ?? EMPTY_CITES;
@@ -2081,6 +2053,57 @@ export function InPlaceParagraphEditor({
       onCommit(nextTex);
     }
   }
+
+  function getCaret(): ProseEditorCaret | undefined {
+    lastInputAtRef.current = Date.now();
+    if (!editingActive) {
+      const line = pdfLines[stageACaret.lineIdx];
+      if (line) return {
+        pdfCaret: stageACaret,
+        x_bp: getLineCharX(stageACaret.lineIdx, stageACaret.charIdx),
+        y_bp: (line.y0_bp + line.y1_bp) / 2,
+      };
+    }
+    const root = editorRef.current;
+    const selection = window.getSelection();
+    if (!root || !selection?.focusNode || !root.contains(selection.focusNode)) return;
+    const range = document.createRange();
+    range.setStart(selection.focusNode, selection.focusOffset);
+    range.collapse(true);
+    const bounds = range.getBoundingClientRect();
+    const surface = root.closest("[data-page]")?.getBoundingClientRect();
+    if (!surface) return;
+    const point = bounds.height ? {
+      x_bp: (bounds.left - surface.left) / scale,
+      y_bp: (bounds.top + bounds.height / 2 - surface.top) / scale,
+    } : { x_bp: x0, y_bp: (y0 + y1) / 2 };
+
+    // Map the DOM boundary through the same TeX serializer used for saving.
+    const path: number[] = [];
+    for (let node = selection.focusNode; node !== root;) {
+      const parent = node.parentNode!;
+      path.unshift(Array.prototype.indexOf.call(parent.childNodes, node));
+      node = parent;
+    }
+    const clone = root.cloneNode(true) as HTMLElement;
+    const boundary = path.reduce<Node>((node, index) => node.childNodes[index], clone);
+    const marker = "\u0001";
+    const mapped = document.createRange();
+    mapped.setStart(boundary, selection.focusOffset);
+    mapped.collapse(true);
+    mapped.insertNode(document.createTextNode(marker));
+    const marked = serializeChildNodes(clone);
+    const offset = marked.indexOf(marker);
+    const tex = serializeChildNodes(root);
+    return offset >= 0 && marked.slice(0, offset) + marked.slice(offset + 1) === tex
+      ? { ...point, tex, offset }
+      : point;
+  }
+
+  useLayoutEffect(() => {
+    controls.current = { flush: flushCommit, format: action => applySelectionFormat(action, true), caret: getCaret };
+    return () => { controls.current = null; };
+  });
 
   function scheduleCommit() {
     window.clearTimeout(debounceTimer.current);
@@ -2355,10 +2378,13 @@ export function InPlaceParagraphEditor({
     });
   }
 
-  function applySelectionFormat(action: "bold" | "italic" | "underline" | "strike" | "clear" | { color: string }) {
+  function applySelectionFormat(action: FormatAction, keyboard = false) {
     const root = editorRef.current;
-    if (!root) return;
+    const selection = window.getSelection();
+    if (disabled || !root || !selection || selection.isCollapsed ||
+        !root.contains(selection.anchorNode) || !root.contains(selection.focusNode)) return;
     userEditedRef.current = true;
+    lastInputAtRef.current = Date.now();
     if (isLineLockedRef.current) unwrapIfLineLocked(true);
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || sel.rangeCount === 0 || !root.contains(sel.anchorNode) || !root.contains(sel.focusNode)) return;
@@ -2408,7 +2434,7 @@ export function InPlaceParagraphEditor({
       return;
     }
     const tagInfo = action === "bold" ? { tag: "strong", match: ["STRONG", "B"], cmd: "textbf" }
-      : action === "italic" ? { tag: "em", match: ["EM", "I"], cmd: "emph" }
+      : action === "italic" ? { tag: "em", match: ["EM", "I"], cmd: keyboard ? "textit" : "emph" }
       : action === "underline" ? { tag: "u", match: ["U"], cmd: "underline" }
       : { tag: "s", match: ["S", "STRIKE", "DEL"], cmd: "sout" };
     const existing = findStyleAncestor(root, range.commonAncestorContainer, el => tagInfo.match.includes(el.tagName));
@@ -2742,6 +2768,7 @@ export function InPlaceParagraphEditor({
         contentEditable={!disabled}
         suppressContentEditableWarning
         spellCheck={false}
+        data-stage-b-prose=""
         aria-label="段落原位编辑"
         onInput={() => {
           userEditedRef.current = true;
@@ -2754,7 +2781,6 @@ export function InPlaceParagraphEditor({
         onMouseUp={() => requestAnimationFrame(updateMiniBar)}
         onKeyUp={() => requestAnimationFrame(updateMiniBar)}
         onKeyDown={e => {
-          if ((e.ctrlKey || e.metaKey) && !e.altKey && /^[zy]$/i.test(e.key)) flushCommit();
           if (e.key === "Backspace" && anchor.prefix_text) {
             const sel = window.getSelection();
             const root = editorRef.current;
@@ -2774,7 +2800,7 @@ export function InPlaceParagraphEditor({
             onClose();
             return;
           }
-          if ((e.ctrlKey || e.metaKey) && (e.key === "s" || e.key === "S" || e.key === "Enter")) {
+          if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
             e.preventDefault();
             e.stopPropagation();
             flushCommit();

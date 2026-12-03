@@ -35,6 +35,7 @@ interface Props {
   isCurrent: boolean;
   pageDistance: number;
   matches: Rect[];
+  activeMatch?: Rect[];
   annotations: Rect[];
   remarks?: RenderedRemark[];
   activeRemarkId?: string;
@@ -234,6 +235,7 @@ export function PdfPageSurface({
   isCurrent,
   pageDistance,
   matches,
+  activeMatch,
   annotations,
   remarks,
   activeRemarkId,
@@ -546,6 +548,7 @@ export function PdfPageSurface({
     const hit = hitTestPageLines(lines, point[0], point[1], 16);
     if (!hit) return;
     event.preventDefault();
+    event.currentTarget.focus({ preventScroll: true });
     cancelTextDrag();
     textDrag.current = {
       id: event.pointerId,
@@ -736,6 +739,7 @@ export function PdfPageSurface({
         {failed ? (lang === "en" ? "Failed to load page" : "页面加载失败") : shouldRender ? (lang === "en" ? "Loading page…" : "正在加载页面…") : (lang === "en" ? `Page ${page}` : `第 ${page} 页`)}
       </div>}
       {matches.map((rect, i) => <div key={i} className="pointer-events-none absolute bg-brand/22" style={position(rect, size)} />)}
+      {activeMatch?.map((rect, i) => <div key={i} aria-hidden className="pointer-events-none absolute rounded-[2px] bg-brand/35 ring-1 ring-brand" style={position(rect, size)} />)}
       {annotations.map((rect, i) => <div key={i} className="pointer-events-none absolute border-b-2 border-brand/65" style={position(rect, size)} />)}
       {!!remarks?.length && (
         <svg

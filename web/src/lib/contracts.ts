@@ -33,6 +33,7 @@ export interface InsertAnchor {
   line: number;
   anchor_preview: string;
   inline_char_offset?: number;
+  source_sha256?: string;
   block_after_line?: number;
   available_cites?: CiteOption[];
   available_labels?: LabelOption[];
@@ -331,6 +332,7 @@ export interface ProjectListResponse {
   default_parent: string;
 }
 export interface StudioState extends StateStamp {
+  backend_api_version?: number;
   turbo_available?: boolean;
   turbo_active?: boolean;
   can_undo?: boolean;

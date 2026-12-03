@@ -1,0 +1,44 @@
+export const shortcutGroups = [
+  ["编辑与格式", [
+    ["undo", "撤销", [["Z"]]],
+    ["redo", "重做", [["Shift", "Z"], ["Y"]]],
+    ["bold", "加粗", [["B"]]],
+    ["italic", "斜体", [["I"]]],
+    ["underline", "下划线", [["U"]]],
+    ["cut", "剪切", [["X"]]],
+    ["copy", "复制", [["C"]]],
+  ]],
+  ["文档与视图", [
+    ["save", "保存并编译", [["S"]]],
+    ["find", "在 PDF 中查找", [["F"]]],
+    ["zoomIn", "放大", [["="], ["+"]]],
+    ["zoomOut", "缩小", [["−"]]],
+    ["zoomReset", "重置缩放", [["0"]]],
+    ["export", "导出", [["Shift", "E"]]],
+    ["settings", "打开设置", [[","]]],
+  ]],
+  ["学术插入", [
+    ["citation", "插入引文", [["Shift", "C"]]],
+    ["formula", "插入公式", [["Shift", "M"]]],
+  ]],
+] as const;
+
+type Shortcut = (typeof shortcutGroups)[number][1][number][0];
+
+const shortcuts = new Map<string, Shortcut>();
+for (const [, rows] of shortcutGroups) {
+  for (const [action, , chords] of rows) {
+    for (const chord of chords) shortcuts.set(chord.join("+"), action);
+  }
+}
+
+type ShortcutEvent = Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "shiftKey" | "altKey" | "isComposing" | "defaultPrevented">;
+
+export function getShortcut(event: ShortcutEvent): Shortcut | undefined {
+  const mod = event.ctrlKey || event.metaKey;
+  if (!mod || event.defaultPrevented || event.altKey || event.isComposing) return;
+  const key = event.key === "-" ? "−" : event.key.toUpperCase();
+  // Shift produces the Plus character on many layouts. The numpad sends it directly.
+  const chord = event.shiftKey && key !== "+" && key !== "=" ? `Shift+${key}` : key;
+  return shortcuts.get(chord);
+}

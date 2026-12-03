@@ -51,20 +51,34 @@ export class Scheduler {
     return new Promise((resolve, reject) => {
       this.queue.push({ lane, run: async () => {
         try {
-          if (!valid()) throw new StaleView();
-          const result = await this.app.callServerTool({ name, arguments: args }, { timeout: 180_000 });
-          if (!valid()) throw new StaleView();
-          if (result.isError || !result.structuredContent) {
-            const detail = result.content?.find(item => item.type === "text");
-            throw new Error(detail?.text ?? "服务未返回有效数据");
-          }
-          resolve(result.structuredContent as T);
+          resolve(await this.callToolCompat<T>(name, args, valid));
         } catch (error) {
           reject(error);
         }
       } });
       this.pump();
     });
+  }
+
+  private async callToolCompat<T>(name: string, args: Record<string, unknown>, valid: () => boolean): Promise<T> {
+    const compatibleArgs = { ...args };
+    for (let retries = 0; ; retries++) {
+      if (!valid()) throw new StaleView();
+      try {
+        const result = await this.app.callServerTool({ name, arguments: compatibleArgs }, { timeout: 180_000 });
+        if (!valid()) throw new StaleView();
+        if (result.isError || !result.structuredContent) {
+          const detail = result.content?.find(item => item.type === "text");
+          throw new Error(detail?.text ?? "服务未返回有效数据");
+        }
+        return result.structuredContent as T;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const key = /Unknown argument:\s*([a-zA-Z0-9_]+)/i.exec(message)?.[1];
+        if (retries >= 4 || !key || !Object.prototype.hasOwnProperty.call(compatibleArgs, key)) throw error;
+        delete compatibleArgs[key];
+      }
+    }
   }
 
   async bitmap(build: string, epoch: number, page: number, fp: string, width: number, clip?: Rect) {

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -1142,6 +1143,34 @@ class PDFTests(TemporaryCase):
                                "\\end{document}\n", encoding="utf-8")
         self.sync = self.directory / "first.synctex.gz"
         make_sync(self.sync)
+
+    def test_keyboard_insert_uses_exact_unicode_caret_and_rejects_stale_source(self):
+        before = "\\documentclass{article}\r\n\\begin{document}\r\nCafé alpha"
+        original = before + " beta.\r\n\\end{document}\r\n"
+        self.source.write_bytes(original.encode("utf-8"))
+        digest = hashlib.sha256(self.source.read_bytes()).hexdigest()
+        snapshot = SimpleNamespace(inverse=lambda *args: {
+            "file": str(self.source), "line_start": 1, "phrase_span": [0, 1],
+        })
+        studio = Studio(self.directory / "caret_studio")
+        self.addCleanup(studio.close)
+
+        with patch.object(studio, "resolve_snapshot", return_value=snapshot), patch.object(studio, "build"):
+            _, anchor = studio.app_action(
+                "resolve_insert_anchor", tex_path=self.source, build_id="preview", page=1,
+                x_bp=100, y_bp=100, file=str(self.source), source_sha256=digest,
+                inline_char_offset=len(before),
+            )
+            self.assertEqual(anchor["line"], 3)
+            self.assertEqual(anchor["inline_char_offset"], len(before))
+            args = {key: anchor[key] for key in ("file", "line", "inline_char_offset", "source_sha256")}
+            insert = dict(tex_path=self.source, insert_kind="inline_math", payload={"latex": "x"}, **args)
+            studio.app_action("insert_at_anchor", **insert)
+            expected = original.replace("alpha beta", "alpha $x$ beta").encode("utf-8")
+            self.assertEqual(self.source.read_bytes(), expected)
+            with self.assertRaises(ValueError):
+                studio.app_action("insert_at_anchor", **insert)
+            self.assertEqual(self.source.read_bytes(), expected)
 
     def test_direct_edit_exact_span_crlf_and_sha_guard(self):
         workspace = self.directory / "source"
@@ -4055,7 +4084,10 @@ class IntegrationTests(TemporaryCase):
                 self.assertEqual(resource["text"], (ROOT / "dist" / "app.html").read_text(encoding="utf-8-sig"))
                 self.assertIn('<div id="root"></div>', resource["text"])
                 self.assertLess(len(resource["text"].encode("utf-8")), 1_048_576)
-                self.assertNotRegex(resource["text"], r"https?://[A-Za-z0-9]")
+                repo = "https://github.com/YiZhuang90/agentic-latex-studio"
+                urls = set(re.findall(r"""https?://[^\s"'`<>]+""", resource["text"]))
+                self.assertLessEqual(urls, {repo, repo + "/pulls", repo + "/issues/new", repo + "/compare"})
+                self.assertIn(repo, urls)
                 definitions = {tool["name"]: tool for tool in replies[4]["result"]["tools"]}
                 self.assertEqual(len(definitions), 21)
                 self.assertEqual(definitions["latex_studio_app_project"]["_meta"]["ui"]["visibility"], ["app"])
@@ -4088,6 +4120,7 @@ class IntegrationTests(TemporaryCase):
                 self.assertEqual(opened["available_tex_files"], [str(main)])
                 self.assertIsNone(opened["active_doc"])
                 self.assertIn("text_layer", replies[6]["result"]["structuredContent"])
+                self.assertEqual(replies[6]["result"]["structuredContent"]["backend_api_version"], 2)
                 self.assertTrue(replies[7]["result"]["isError"])
                 self.assertTrue(replies[8]["result"]["isError"])
                 html.write_text("<!doctype html><title>Updated UI</title>", encoding="utf-8")
@@ -4114,7 +4147,7 @@ class IntegrationTests(TemporaryCase):
             first = studio.state(since_seq=studio.seq)
             path.write_text("edited source", encoding="utf-8")
             second = studio.state(since_seq=studio.seq)
-        self.assertEqual(first, {"changed": False, "state_seq": studio.seq, "stale_source": False,
+        self.assertEqual(first, {"backend_api_version": 2, "changed": False, "state_seq": studio.seq, "stale_source": False,
                                  "build_in_progress": False, "checkpoints_seq": 0,
                                  "checkpoint_head_id": None, "checkpoint_count": 0})
         self.assertTrue(second["stale_source"])

@@ -1,9 +1,10 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
-import { Activity, AlertCircle, Atom, BookOpen, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Copy, Download, Eye, FileText, FolderArchive, FolderOpen, FolderPlus, GitCompare, History, ImagePlus, Layers, Link2, ListTree, Maximize, MessageSquare, MessageSquarePlus, Minus, Package, PencilLine, Plus, Quote, RefreshCw, Scan, Search, Sigma, Sparkles, StickyNote, X, Zap } from "lucide-react";
+import { Activity, AlertCircle, Atom, BookOpen, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Copy, Download, Eye, FileText, FolderArchive, FolderOpen, FolderPlus, GitCompare, History, ImagePlus, Layers, Link2, ListTree, Maximize, MessageSquare, MessageSquarePlus, Minus, Package, PencilLine, Plus, Quote, RefreshCw, Scan, Search, Settings, Sigma, Sparkles, StickyNote, X, Zap } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { z } from "zod/v4";
 import { PdfPageSurface } from "./components/PdfPageSurface";
+import { SettingsDialog } from "./components/SettingsDialog";
 import { Alert } from "./components/ui/alert";
 import { Badge } from "./components/ui/badge";
 import { Button } from "./components/ui/button";
@@ -22,9 +23,10 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./comp
 import type { AgentFixItem, AgyProjectItem, Anchor, Annotation, BBox, CheckpointEntry, CheckpointListResponse, ExportMode, ExportResponse, FixDiagnosticsResponse, Focus, InsertAnchor, InsertKind, LocalReplacementItem, ParagraphEditAnchor, PdfLineMetric, ProjectListResponse, Projection, ProofreadCategory, ProofreadResponse, Rect, RenderedFigure, RenderedRemark, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, TurboEditFrameResponse, WarningItem, Word } from "./lib/contracts";
 import { createTranslator, loadLang, saveLang, SUPERPOWER_DESC_EN, type Lang } from "./lib/i18n";
 import { CitationEditor, VisualMathEditor } from "./lib/mathEdit";
-import { CrossRefEditor, InPlaceParagraphEditor, matchTurboProse, ProseFormatPill, turboCursorAt, turboProseDelta, turboProseText, type PdfCaret, type StageAEdit, type TurboCursor } from "./lib/proseEdit";
+import { CrossRefEditor, InPlaceParagraphEditor, matchTurboProse, phraseDeletion, phraseFormatEdit, ProseFormatPill, turboCursorAt, turboProseDelta, turboProseText, type PdfCaret, type ProseEditorControls, type StageAEdit, type TurboCursor } from "./lib/proseEdit";
 import { Scheduler } from "./lib/scheduler";
 import { anchorMarkdown, filename, formatOutline, projectLabel, searchPage } from "./lib/selection";
+import { getShortcut } from "./lib/shortcuts";
 import { cn } from "./lib/utils";
 import "./index.css";
 
@@ -112,6 +114,9 @@ const checkpointKinds = {
 } as const satisfies Record<CheckpointEntry["kind"], readonly [string, string]>;
 const emptyWords: Word[] = [];
 const utf8 = new TextEncoder();
+const backendReloadNoticeKey = "latex-studio-backend-reload-v2";
+const toolbarTabActive = "bg-background text-brand shadow-xs ring-1 ring-brand/35";
+const toolbarTabInactive = "text-muted-foreground hover:text-foreground";
 const turboPageKey = (path: string, page: number) => `${path}:${page}`;
 
 type TurboPageFrame = { image: HTMLImageElement; words: Word[] };
@@ -318,6 +323,20 @@ async function copyText(text: string) {
   try {
     await navigator.clipboard.writeText(text);
   } catch {
+    let handled = false;
+    const onCopy = (event: ClipboardEvent) => {
+      if (!event.clipboardData) return;
+      event.clipboardData.setData("text/plain", text);
+      event.preventDefault();
+      handled = true;
+    };
+    document.addEventListener("copy", onCopy, { once: true });
+    try {
+      document.execCommand("copy");
+    } finally {
+      document.removeEventListener("copy", onCopy);
+    }
+    if (handled) return;
     const field = document.createElement("textarea");
     const focused = document.activeElement as HTMLElement | null;
     field.value = text;
@@ -334,15 +353,14 @@ async function copyText(text: string) {
 function Studio() {
   const [lang, setLang] = useState<Lang>(() => loadLang());
   const t = useMemo(() => createTranslator(lang), [lang]);
-  const toggleLang = () => {
-    setLang(prev => {
-      const next: Lang = prev === "zh" ? "en" : "zh";
-      saveLang(next);
-      return next;
-    });
+  const changeLang = (next: Lang) => {
+    saveLang(next);
+    setLang(next);
   };
   const [state, setState] = useState<StudioState>();
   const latest = useRef<StudioState | undefined>(undefined);
+  const backendReloadNotified = useRef(false);
+  const [showBackendReload, setShowBackendReload] = useState(false);
   const [ready, setReady] = useState(false);
   const [capabilities, setCapabilities] = useState({ message: false, context: false, links: false });
   const [feedback, setFeedback] = useState<{ text: string; error?: boolean; warning?: boolean; history?: boolean }>();
@@ -352,6 +370,8 @@ function Studio() {
   const browseSeq = useRef(0);
   const [compileMenuOpen, setCompileMenuOpen] = useState(false);
   const [dialog, setDialog] = useState<"open_project" | "create_project" | "path" | "diff" | "export">();
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const settingsReturnFocus = useRef<HTMLElement | null>(null);
   const [exportMode, setExportMode] = useState<ExportMode>("pdf");
   const [exportOutPath, setExportOutPath] = useState("");
   const [exportPdfStripNotes, setExportPdfStripNotes] = useState(false);
@@ -411,6 +431,7 @@ function Studio() {
     initialStageAActions?: StageAEdit[];
   }>();
   const [inPlaceSync, setInPlaceSync] = useState<"idle" | "saving" | "synced" | "error">("idle");
+  const proseEditor = useRef<ProseEditorControls>(null);
   const [inPlaceRenderedSeq, setInPlaceRenderedSeq] = useState(0);
   const inPlaceSeq = useRef(0);
   const inPlaceLiveRef = useRef<{ file: string; span: [number, number]; sha: string; tex: string } | null>(null);
@@ -496,6 +517,8 @@ function Studio() {
   const motionTimer = useRef<number | undefined>(undefined);
   const viewport = useRef<HTMLDivElement>(null);
   const searchField = useRef<HTMLInputElement>(null);
+  const searchReturnFocus = useRef<HTMLElement | null>(null);
+  const keyboardHandler = useRef<(event: KeyboardEvent) => void>(() => {});
   const [grounded, setGrounded] = useState<{
     id: number;
     status: "resolving" | "ready" | "error";
@@ -585,6 +608,19 @@ function Studio() {
   function publish(next: StudioState) {
     const prev = latest.current;
     if (prev && next.state_seq < prev.state_seq) return;
+    if ((next.backend_api_version ?? 1) >= 2) {
+      setShowBackendReload(false);
+    } else if (!backendReloadNotified.current) {
+      backendReloadNotified.current = true;
+      let alreadyShown = false;
+      try {
+        alreadyShown = sessionStorage.getItem(backendReloadNoticeKey) === "1";
+        if (!alreadyShown) sessionStorage.setItem(backendReloadNoticeKey, "1");
+      } catch {
+        // Some embedded views disallow storage. The live view still shows the notice only once.
+      }
+      setShowBackendReload(!alreadyShown);
+    }
     const prevBuildId = prev?.active_doc?.build_id;
     const nextBuildId = next.active_doc?.build_id;
     if (prev?.active_doc?.tex_path !== next.active_doc?.tex_path ||
@@ -743,8 +779,8 @@ function Studio() {
   }, []);
 
   useLayoutEffect(() => {
-    activity.current = { dialog: !!dialog || !!restorePreview, grounded: !!grounded };
-  }, [dialog, restorePreview, grounded]);
+    activity.current = { dialog: !!dialog || !!restorePreview || settingsOpen, grounded: !!grounded };
+  }, [dialog, restorePreview, settingsOpen, grounded]);
 
   const historyPath = doc?.tex_path;
   const historyData = history?.path === historyPath ? history?.data : undefined;
@@ -990,12 +1026,17 @@ function Studio() {
 
   const matches = useMemo(() => {
     const normalized = query.trim().replace(/\s+/g, " ").toLowerCase();
-    if (!normalized || !searchOpen) return [];
-    return (state?.text_layer ?? []).flatMap((words, i) =>
-      searchPage(words, normalized).map(rects => ({ page: i + 1, rects })));
-  }, [state?.text_layer, query, searchOpen]);
+    if (!normalized || !searchOpen || !doc?.build_id) return [];
+    return Array.from({ length: count }, (_, index) => {
+      const target = index + 1;
+      const frame = turboEnabled ? turboFrames[turboPageKey(doc.tex_path, target)] : undefined;
+      return searchPage(frame?.words ?? state?.text_layer?.[index] ?? emptyWords, normalized)
+        .map(rects => ({ page: target, rects }));
+    }).flat();
+  }, [state?.text_layer, doc?.tex_path, doc?.build_id, count, turboEnabled, turboFrames, query, searchOpen]);
 
   const selectedMatch = matches.length ? Math.min(match, matches.length - 1) : 0;
+  const activeMatch = matches[selectedMatch];
 
   const searchOverlays = useMemo(() => {
     const byPage = new Map<number, Rect[]>();
@@ -1008,29 +1049,32 @@ function Studio() {
   }, [matches]);
 
   function stepMatch(offset: number) {
-    if (!matches.length || !doc?.build_id) return;
-    const index = (selectedMatch + offset + matches.length) % matches.length;
-    setMatch(index);
-    const target = matches[index];
-    highlight(doc.build_id, target.page, target.rects);
+    if (matches.length) setMatch((selectedMatch + offset + matches.length) % matches.length);
   }
 
-  useEffect(() => {
-    setMatch(0);
-    if (matches.length && doc?.build_id) highlight(doc.build_id, matches[0].page, matches[0].rects);
-  }, [query, searchOpen]);
+  const matchRect = activeMatch?.rects[0];
+  useLayoutEffect(() => {
+    if (activeMatch && matchRect) goTo(activeMatch.page, matchRect);
+  }, [query, selectedMatch, activeMatch?.page, matchRect?.[0], matchRect?.[1], matchRect?.[2], matchRect?.[3]]);
 
-  useEffect(() => {
-    function shortcut(event: KeyboardEvent) {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f" && !activity.current.dialog && !activity.current.grounded) {
-        event.preventDefault();
-        setSearchOpen(true);
-        requestAnimationFrame(() => searchField.current?.select());
-      }
+  function openFind() {
+    if (!searchOpen) {
+      searchReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      setMatch(0);
+      setSearchOpen(true);
     }
-    window.addEventListener("keydown", shortcut);
-    return () => window.removeEventListener("keydown", shortcut);
-  }, []);
+    requestAnimationFrame(() => {
+      searchField.current?.focus();
+      searchField.current?.select();
+    });
+  }
+
+  function closeFind() {
+    setSearchOpen(false);
+    const previous = searchReturnFocus.current;
+    if (previous?.isConnected && previous !== document.body) previous.focus({ preventScroll: true });
+    else viewport.current?.querySelector<HTMLElement>(`[data-page="${page}"]`)?.focus({ preventScroll: true });
+  }
 
   async function run(prefix: string, work: () => Promise<void>) {
     if (operation.current) return;
@@ -1041,8 +1085,12 @@ function Studio() {
     finally { operation.current = false; setWorking(false); }
   }
 
-  function compile(args: Record<string, unknown>) {
+  function compile(args: Record<string, unknown>, saving = false) {
     void run("编译失败", async () => {
+      if (saving) {
+        await inPlaceChain.current;
+        clearTurboPreview();
+      }
       const workspace = selectedDoc.current.workspace;
       const result = await scheduler.call<{ status?: string; tex_path?: string; doc_mode?: "normal" | "diff" }>(
         tool.compile, { ...args, ...(workspace && { workspace_dir: workspace }) });
@@ -1056,9 +1104,12 @@ function Studio() {
         const firstErr = latest.current?.diagnostics?.first_error?.message;
         setFeedback({ text: firstErr ? `编译报错：${firstErr}` : "编译失败，可打开诊断面板查看日志。", error: true });
       } else if (latest.current?.active_doc) {
-        setFeedback({ text: `编译完成（${((latest.current.active_doc.timing_ms ?? 0) / 1000).toFixed(1)}s）` });
+        const seconds = ((latest.current.active_doc.timing_ms ?? 0) / 1000).toFixed(1);
+        setFeedback({ text: saving && isCompilingState(latest.current) ? t("正在保存并编译…")
+          : t(`编译完成（${seconds}s）`, `Compiled (${seconds}s)`) });
       }
     });
+    if (saving) setFeedback({ text: t("正在保存并编译…") });
   }
 
   function showOpenProject() {
@@ -1224,11 +1275,11 @@ function Studio() {
     });
   }
 
-  function compileCurrent(clean = false) {
-    if (!doc) return;
-    clearTurboPreview();
+  function compileCurrent(clean = false, saving = false) {
+    if (!doc || operation.current) return;
+    if (!saving) clearTurboPreview();
     compile(doc.doc_mode === "diff" ? { tex_path: doc.tex_path, doc_mode: "diff", full_clean: clean, recompile: true }
-      : { tex_path: doc.tex_path, full_clean: clean, recompile: true });
+      : { tex_path: doc.tex_path, full_clean: clean, recompile: true }, saving);
   }
 
   async function jumpSource(anchor: Anchor) {
@@ -1290,6 +1341,7 @@ function Studio() {
   function selectPdf(target: number, selection: Selection) {
     const build = doc?.build_id;
     if (!build || !doc || operation.current) return;
+    ctxMenuSeq.current++;
     const [x, y, width, height] = selection.rect;
     if (selection.jump) {
       setLoadingSelection(true);
@@ -1535,22 +1587,6 @@ function Studio() {
       }
     });
   }
-
-  useEffect(() => {
-    function shortcut(event: KeyboardEvent) {
-      const key = event.key.toLowerCase();
-      if (event.defaultPrevented || event.isComposing || event.altKey ||
-          !(event.ctrlKey || event.metaKey) || (key !== "z" && key !== "y")) return;
-      const target = event.target instanceof HTMLElement ? event.target : null;
-      const stageA = !!target?.matches("[data-stage-a-caret]");
-      if (!stageA && target?.closest("input, textarea, [role=dialog] [contenteditable]")) return;
-      if (!latest.current?.active_doc) return;
-      event.preventDefault();
-      applyHistory(key === "y" || event.shiftKey ? "redo" : "undo", stageA);
-    }
-    window.addEventListener("keydown", shortcut);
-    return () => window.removeEventListener("keydown", shortcut);
-  }, [page, base, zoom, inPlacePara, interactionMode, lang]);
 
   async function persistTurboFallback(document: string, page: number, file: string, span: [number, number], sha: string,
                                       original: string, replacement: string) {
@@ -2313,9 +2349,9 @@ function Studio() {
     });
   }
 
-  function openInsertKind(kind: "cite" | "ref" | "formula" | "figure" | "remark") {
-    if (!ctxMenu?.anchor) return;
-    const { page: p, x_bp, y_bp, anchor } = ctxMenu;
+  function showInsert(kind: NonNullable<typeof insertPopup>["kind"], point: {
+    page: number; x_bp: number; y_bp: number;
+  }, anchor: InsertAnchor) {
     setCtxMenu(undefined);
     setGrounded(undefined);
     setActiveRemark(undefined);
@@ -2331,11 +2367,84 @@ function Studio() {
       setInsertFigCaption("");
       setInsertFigLabel(firstFig ? autoFigLabel(firstFig) : "fig:");
     }
-    setInsertPopup({ kind, page: p, x_bp, y_bp, anchor });
+    setInsertPopup({ kind, ...point, anchor });
+  }
+
+  function openInsertKind(kind: NonNullable<typeof insertPopup>["kind"]) {
+    if (ctxMenu?.anchor) {
+      const { page, x_bp, y_bp, anchor } = ctxMenu;
+      showInsert(kind, { page, x_bp, y_bp }, anchor);
+    }
+  }
+
+  async function insertAtProse(kind: "cite" | "formula", fromEditor: boolean) {
+    if (!doc?.build_id || operation.current) return;
+    if (ctxMenu?.anchor && !fromEditor) {
+      openInsertKind(kind);
+      return;
+    }
+    const caret = fromEditor ? proseEditor.current?.caret() : undefined;
+    const editor = caret ? inPlacePara : undefined;
+    const selected = grounded?.document === doc.tex_path && !grounded.selection.box && grounded.selection.text
+      ? grounded : undefined;
+    const [x, y, w, h] = selected?.selection.anchorRect ?? selected?.selection.rect ?? [0, 0, 0, 0];
+    const point = caret && editor ? { page: editor.page, x_bp: caret.x_bp, y_bp: caret.y_bp }
+      : selected ? { page: selected.page, x_bp: x + w / 2, y_bp: y + h / 2 } : undefined;
+    if (!point) {
+      setFeedback({ text: t("请先点击正文或选中文本。") });
+      return;
+    }
+
+    const draft = editor && turboDraft.current?.id === editor.id ? turboDraft.current : null;
+    let offset: number | undefined;
+    let tex: string | undefined;
+    if (editor && caret) {
+      if ("pdfCaret" in caret) {
+        const pdfCaret = caret.pdfCaret;
+        tex = draft?.desired ?? editor.anchor.tex_snippet;
+        const cursor = draft && sameCaret(draft.caret, pdfCaret) ? draft.cursor : undefined;
+        offset = cursor?.offset;
+        if (offset === undefined && (!draft || draft.visualTex === tex)) {
+          offset = matchTurboProse(tex, editor.anchor.pdf_lines ?? [], editor.anchor.prefix_text, true, true)
+            .find(match => sameCaret(match.caret, pdfCaret))?.cursor.offset;
+        }
+      } else {
+        ({ offset, tex } = caret);
+      }
+      proseEditor.current?.flush();
+    }
+    const requestId = ++ctxMenuSeq.current;
+    try {
+      await turboChain.current;
+      await inPlaceChain.current;
+      const active = latest.current?.active_doc;
+      if (ctxMenuSeq.current !== requestId || active?.tex_path !== doc.tex_path || active.doc_mode !== doc.doc_mode ||
+          (editor && inPlaceSeq.current !== editor.id) || (selected && !editor && lookupSeq.current !== selected.id)) return;
+      const live = inPlaceLiveRef.current;
+      const eol = editor?.anchor.line_ending ?? "\n";
+      const normalize = (source: string) => source.replace(/\r\n?|\n/g, eol);
+      const exact = editor && live?.sha && live.file === editor.anchor.file && tex !== undefined && offset !== undefined &&
+        normalize(tex) === normalize(live.tex) ? {
+          file: live.file,
+          source_sha256: live.sha,
+          inline_char_offset: live.span[0] + Array.from(normalize(tex.slice(0, offset))).length,
+        } : {};
+      const anchor = await scheduler.call<InsertAnchor>(tool.action, {
+        action: "resolve_insert_anchor", tex_path: doc.tex_path, build_id: active.build_id ?? doc.build_id,
+        ...point, ...exact, ...(selected && !editor ? { selected_text: selected.selection.text } : {}),
+      });
+      if (ctxMenuSeq.current !== requestId || latest.current?.active_doc?.tex_path !== doc.tex_path ||
+          activity.current.dialog || (editor && inPlaceSeq.current !== editor.id) ||
+          (selected && !editor && lookupSeq.current !== selected.id)) return;
+      showInsert(kind, point, anchor);
+    } catch (error) {
+      if (ctxMenuSeq.current === requestId) report(error, t("定位插入位置失败"));
+    }
   }
 
   function handleClickProse(info: { page: number; x_bp: number; y_bp: number; clicked_word: string }) {
     if (!doc?.build_id || working || interactionMode !== "edit") return;
+    ctxMenuSeq.current++;
     setCtxMenu(undefined);
     setInsertPopup(undefined);
     setActiveRemark(undefined);
@@ -2378,6 +2487,8 @@ function Studio() {
 
   function commitInPlacePara(nextTex: string) {
     if (!doc) return;
+    const eol = inPlacePara?.anchor.line_ending ?? "\n";
+    nextTex = nextTex.replace(/\r\n?|\n/g, eol);
     const texPath = doc.tex_path;
     const curShowRemarks = showRemarks;
     const activePage = inPlacePara?.page;
@@ -2401,7 +2512,7 @@ function Studio() {
         const nextSha = typeof res?.source_sha256 === "string" ? res.source_sha256 : live.sha;
         const nextSpan: [number, number] = Array.isArray(res?.edit_span) && res.edit_span.length === 2
           ? [Number(res.edit_span[0]), Number(res.edit_span[1])]
-          : [live.span[0], live.span[0] + nextTex.length];
+          : [live.span[0], live.span[0] + Array.from(nextTex).length];
         inPlaceLiveRef.current = { file: live.file, span: nextSpan, sha: nextSha, tex: nextTex };
         const returnedState = extractStudioState(res);
         if (returnedState) publish(returnedState);
@@ -2451,11 +2562,123 @@ function Studio() {
       line: anchor.line,
       ...(anchor.inline_char_offset !== undefined ? { inline_char_offset: anchor.inline_char_offset } : {}),
       ...(anchor.block_after_line !== undefined ? { block_after_line: anchor.block_after_line } : {}),
+      ...(anchor.source_sha256 ? { source_sha256: anchor.source_sha256 } : {}),
       insert_kind: kind,
       payload,
       show_remarks: enableRemarks ? true : showRemarks,
     }, kind === "remark" ? "已添加备注并高亮显示。" : "已插入并刷新预览。");
   }
+
+  function handleShortcut(event: KeyboardEvent) {
+    const action = getShortcut(event);
+    if (!action || activity.current.dialog) return;
+    const target = event.target instanceof Element ? event.target : null;
+    const stageA = !!target?.closest("[data-stage-a-caret]");
+    const stageB = !!target?.closest("[data-stage-b-prose]");
+    const prose = stageA || stageB;
+    const nativeEditor = target?.closest("input, textarea, select, [contenteditable]:not([contenteditable=false]), [role=combobox]");
+    const emptyAnnotation = target instanceof HTMLTextAreaElement && target.id === "annotation" && !target.value &&
+      (action === "copy" || action === "cut" || action === "bold" || action === "italic" || action === "underline" ||
+       action === "citation" || action === "formula");
+    if (!prose && nativeEditor && !emptyAnnotation && !(action === "find" && target === searchField.current)) return;
+
+    if (action === "settings") {
+      event.preventDefault();
+      if (!event.repeat) {
+        proseEditor.current?.flush();
+        settingsReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        setSettingsOpen(true);
+      }
+      return;
+    }
+    if (action === "save") {
+      event.preventDefault();
+      if (!event.repeat && !operation.current && doc) {
+        proseEditor.current?.flush();
+        compileCurrent(true, true);
+      }
+      return;
+    }
+    if (action === "citation" || action === "formula") {
+      event.preventDefault();
+      if (!event.repeat) {
+        if (doc?.build_id) void insertAtProse(action === "citation" ? "cite" : "formula", prose);
+        else setFeedback({ text: t("请先点击正文或选中文本。") });
+      }
+      return;
+    }
+    if (action === "find") {
+      if (!doc?.build_id) return;
+      event.preventDefault();
+      if (!event.repeat) {
+        if (searchOpen) closeFind();
+        else openFind();
+      }
+      return;
+    }
+    if (action === "export") {
+      event.preventDefault();
+      if (!event.repeat && doc && !unavailable) {
+        proseEditor.current?.flush();
+        showExportDialog();
+      }
+      return;
+    }
+    if (action === "zoomIn" || action === "zoomOut" || action === "zoomReset") {
+      event.preventDefault();
+      if (count) changeZoom(action === "zoomReset" ? 1 : zoom + (action === "zoomIn" ? 0.15 : -0.15));
+      return;
+    }
+    if (action === "undo" || action === "redo") {
+      if (!doc) return;
+      event.preventDefault();
+      if (!event.repeat) {
+        if (stageB) proseEditor.current?.flush();
+        applyHistory(action, stageA);
+      }
+      return;
+    }
+    if (stageB) {
+      // The browser handles clipboard operations and emits input for a native cut.
+      if (action !== "copy" && action !== "cut") {
+        event.preventDefault();
+        if (!event.repeat) proseEditor.current?.format(action);
+      }
+      return;
+    }
+    const nativeSelection = window.getSelection();
+    if ((action === "copy" || action === "cut") && nativeSelection && !nativeSelection.isCollapsed) return;
+    if (!grounded || grounded.document !== doc?.tex_path || grounded.selection.box || !grounded.selection.text) return;
+    if (action !== "copy" && (interactionMode === "box" || doc.doc_mode !== "normal" || operation.current)) return;
+    event.preventDefault();
+    if (event.repeat) return;
+
+    const current = grounded;
+    void (async () => {
+      const text = current.selection.text;
+      if (action === "copy") {
+        await copyText(text);
+        setFeedback({ text: t("已复制选中文本。", "Copied selection.") });
+        return;
+      }
+      const anchor = current.anchor ?? await pendingLookup.current;
+      if (lookupSeq.current !== current.id || !anchor || !(anchor.direct_editable ?? anchor.editable) ||
+          anchor.is_math || anchor.is_citation || anchor.is_cross_ref) return;
+      const edit = action === "cut" ? phraseDeletion(anchor) : phraseFormatEdit(anchor, action, true);
+      if (!edit) return;
+      if (action === "cut") await copyText(text);
+      if (lookupSeq.current === current.id && !operation.current) {
+        saveDirectEdit({ ...current, anchor }, edit.replacement, edit.overrideSpan, edit.overrideOriginal);
+      }
+    })().catch(error => report(error, t("复制失败")));
+  }
+
+  useLayoutEffect(() => { keyboardHandler.current = handleShortcut; });
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => keyboardHandler.current(event);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   function makeSyntheticAnchor(a: InsertAnchor, kind: "cite" | "ref" | "inline_math" | "display_math"): Anchor {
     const base: Anchor = {
@@ -2673,20 +2896,22 @@ function Studio() {
             <Popover open={compileMenuOpen} onOpenChange={setCompileMenuOpen}>
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <PopoverTrigger asChild>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className={cn(
-                        "h-8 w-8 shrink-0 rounded-md text-muted-foreground hover:bg-accent/70 hover:text-foreground [&_svg]:size-4",
-                        (building || compileMenuOpen) && "bg-accent text-foreground"
-                      )}
-                      disabled={!doc || unavailable || building}
-                      aria-label={building ? t("正在编译…") : t("重新编译")}
-                    >
-                      <RefreshCw className={cn("h-4 w-4", building && "animate-spin text-foreground")} strokeWidth={1.75} />
-                    </Button>
-                  </PopoverTrigger>
+                  <span className="inline-flex">
+                    <PopoverTrigger asChild>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className={cn(
+                          "h-8 w-8 shrink-0 rounded-md text-muted-foreground hover:bg-accent/70 hover:text-foreground [&_svg]:size-4",
+                          (building || compileMenuOpen) && "bg-accent text-foreground"
+                        )}
+                        disabled={!doc || unavailable || building}
+                        aria-label={building ? t("正在编译…") : t("重新编译")}
+                      >
+                        <RefreshCw className={cn("h-4 w-4", building && "animate-spin text-foreground")} strokeWidth={1.75} />
+                      </Button>
+                    </PopoverTrigger>
+                  </span>
                 </TooltipTrigger>
                 <TooltipContent side="bottom">{building ? t("正在后台编译…") : t("重新编译")}</TooltipContent>
               </Tooltip>
@@ -2717,19 +2942,27 @@ function Studio() {
             <TabsList aria-label={t("文档视图", "Document View")}>
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <TabsTrigger value="normal" aria-label={t("预览")} className="h-7 w-7 px-0" disabled={!doc || unavailable || building}>
-                    <Eye className="h-4 w-4" strokeWidth={1.75} />
-                  </TabsTrigger>
+                  <span className="inline-flex">
+                    <TabsTrigger value="normal" aria-label={t("预览")}
+                      className={cn("h-7 w-7 px-0", doc?.doc_mode !== "diff" ? toolbarTabActive : toolbarTabInactive)}
+                      disabled={!doc || unavailable || building}>
+                      <Eye className="h-4 w-4" strokeWidth={1.75} />
+                    </TabsTrigger>
+                  </span>
                 </TooltipTrigger>
                 <TooltipContent side="bottom">{t("预览")}</TooltipContent>
               </Tooltip>
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <TabsTrigger value="diff" aria-label={t("对比")} className="h-7 w-7 px-0" disabled={!doc || unavailable || building} onClick={() => {
-                    if (doc?.doc_mode === "diff") { setComparison(""); setFeedback(undefined); setDialog("diff"); }
-                  }}>
-                    <GitCompare className="h-4 w-4" strokeWidth={1.75} />
-                  </TabsTrigger>
+                  <span className="inline-flex">
+                    <TabsTrigger value="diff" aria-label={t("对比")}
+                      className={cn("h-7 w-7 px-0", doc?.doc_mode === "diff" ? toolbarTabActive : toolbarTabInactive)}
+                      disabled={!doc || unavailable || building} onClick={() => {
+                        if (doc?.doc_mode === "diff") { setComparison(""); setFeedback(undefined); setDialog("diff"); }
+                      }}>
+                      <GitCompare className="h-4 w-4" strokeWidth={1.75} />
+                    </TabsTrigger>
+                  </span>
                 </TooltipTrigger>
                 <TooltipContent side="bottom">{t("对比")}</TooltipContent>
               </Tooltip>
@@ -2774,13 +3007,15 @@ function Studio() {
               ] as const).map(([modeKey, label, ModeIcon]) => (
                 <Tooltip key={modeKey}>
                   <TooltipTrigger asChild>
-                    <TabsTrigger
-                      value={modeKey}
-                      aria-label={t(label)}
-                      className="h-7 w-7 px-0 data-[state=active]:text-brand data-[state=active]:ring-1 data-[state=active]:ring-brand/35"
-                    >
-                      <ModeIcon className="h-4 w-4 shrink-0" strokeWidth={1.75} />
-                    </TabsTrigger>
+                    <span className="inline-flex">
+                      <TabsTrigger
+                        value={modeKey}
+                        aria-label={t(label)}
+                        className={cn("h-7 w-7 px-0", interactionMode === modeKey ? toolbarTabActive : toolbarTabInactive)}
+                      >
+                        <ModeIcon className="h-4 w-4 shrink-0" strokeWidth={1.75} />
+                      </TabsTrigger>
+                    </span>
                   </TooltipTrigger>
                   <TooltipContent side="bottom">{t(label)}</TooltipContent>
                 </Tooltip>
@@ -2799,10 +3034,7 @@ function Studio() {
                   "h-8 w-8 shrink-0 rounded-md text-muted-foreground hover:bg-accent/70 hover:text-foreground [&_svg]:size-4",
                   searchOpen && "bg-accent text-foreground"
                 )}
-                onClick={() => {
-                  setSearchOpen(!searchOpen);
-                  if (!searchOpen) requestAnimationFrame(() => searchField.current?.focus());
-                }}
+                onClick={searchOpen ? closeFind : openFind}
               >
                 <Search className="h-4 w-4" strokeWidth={1.75} />
               </Button>
@@ -2810,22 +3042,8 @@ function Studio() {
             <TooltipContent side="bottom">{t("文内搜索")}</TooltipContent>
           </Tooltip>
 
-          {/* Zone 4: Language & Export Actions */}
+          {/* Export and settings */}
           <div className="ml-auto flex shrink-0 items-center gap-1">
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  aria-label={lang === "zh" ? "Switch to English" : "切换为中文"}
-                  className="h-8 shrink-0 rounded-md px-1.5 text-[11px] font-medium text-muted-foreground hover:bg-accent/70 hover:text-foreground"
-                  onClick={toggleLang}
-                >
-                  {lang === "zh" ? "EN" : "中"}
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent side="bottom">{lang === "zh" ? "Switch to English" : "切换为中文"}</TooltipContent>
-            </Tooltip>
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
@@ -2841,9 +3059,30 @@ function Studio() {
               </TooltipTrigger>
               <TooltipContent side="bottom">{t("导出论文")}</TooltipContent>
             </Tooltip>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button variant="ghost" size="icon" aria-label={t("设置")} aria-haspopup="dialog"
+                  className="text-muted-foreground hover:text-foreground [&_svg]:size-4" onClick={event => {
+                    settingsReturnFocus.current = event.currentTarget;
+                    setSettingsOpen(true);
+                  }}>
+                  <Settings strokeWidth={1.75} />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">{t("设置 (Ctrl+,)")}</TooltipContent>
+            </Tooltip>
           </div>
         </div>
       </header>
+
+      {showBackendReload && (
+        <Alert variant="warning" className="mx-3 mt-2 flex shrink-0 items-center gap-2">
+          <AlertCircle aria-hidden className="size-4 shrink-0" />
+          <p className="flex-1">{t("检测到后端服务需要重载。请在 Plugins Manager 中关闭并重新开启 latex-studio 插件，以启用 Turbo 撤销及其他新功能。")}</p>
+          <Button type="button" size="icon" variant="ghost" className="size-7 shrink-0" aria-label={t("关闭")}
+            onClick={() => setShowBackendReload(false)}><X className="size-4" /></Button>
+        </Alert>
+      )}
 
       <div ref={bodyFrame} className="flex min-h-0 flex-1 flex-col min-[850px]:flex-row">
         <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
@@ -2908,18 +3147,26 @@ function Studio() {
               </div>
             </div>
           )}
-          {searchOpen && <form role="search" className="ui-pop-in absolute top-2.5 right-3 z-20 flex flex-wrap items-center gap-1 rounded-lg border border-border bg-popover/96 p-1.5 shadow-md backdrop-blur-md" onSubmit={event => {
+          {searchOpen && <form role="search" className="ui-pop-in absolute top-2.5 right-3 z-20 flex max-w-[calc(100%-1.5rem)] items-center gap-0.5 rounded-full border border-border bg-popover p-1 shadow-md" onSubmit={event => {
             event.preventDefault();
             stepMatch(1);
           }} onKeyDown={event => {
-            if (event.key === "Escape") setSearchOpen(false);
-            if (event.key === "Enter" && event.shiftKey) { event.preventDefault(); stepMatch(-1); }
+            if (event.nativeEvent.isComposing) return;
+            if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              closeFind();
+            }
+            if (event.target === searchField.current && event.key === "Enter") {
+              event.preventDefault();
+              stepMatch(event.shiftKey ? -1 : 1);
+            }
           }}>
-            <Input ref={searchField} className="h-7 w-44 text-xs sm:w-52" aria-label={t("搜索 PDF 文本…")} placeholder={t("搜索 PDF 文本…")} value={query} onChange={event => setQuery(event.target.value)} />
-            <span className="px-1 text-xs tabular-nums text-muted-foreground" aria-live="polite">{matches.length ? `${selectedMatch + 1}/${matches.length}` : query.trim() ? t("无匹配") : ""}</span>
+            <Input ref={searchField} className="h-7 w-44 min-w-0 rounded-full px-2.5 text-xs sm:w-52" aria-label={t("搜索 PDF 文本…")} placeholder={t("搜索 PDF 文本…")} value={query} onChange={event => { setQuery(event.target.value); setMatch(0); }} />
+            <span className="shrink-0 px-1 text-xs tabular-nums text-muted-foreground" aria-live="polite">{matches.length ? `${selectedMatch + 1}/${matches.length}` : query.trim() ? t("无匹配") : ""}</span>
             {icon(t("上一处匹配"), <ChevronLeft />, () => stepMatch(-1), !matches.length, undefined, true)}
             {icon(t("下一处匹配"), <ChevronRight />, () => stepMatch(1), !matches.length, undefined, true)}
-            {icon(t("关闭查找"), <X />, () => setSearchOpen(false), false, undefined, true)}
+            {icon(t("关闭查找"), <X />, closeFind, false, undefined, true)}
           </form>}
           <main ref={viewport} onScroll={onScroll} aria-label="PDF 预览" className="min-h-0 min-w-0 flex-1 overflow-auto bg-background">
             {!doc?.build_id || !Array.isArray(doc.page_sizes_bp) ? <div className="grid min-h-full place-items-center px-5 py-6">
@@ -3083,6 +3330,7 @@ function Studio() {
                 words={state?.text_layer?.[index] ?? emptyWords} boxMode={boxMode} directEditMode={interactionMode === "edit"} interactive={!working}
                 inWindow={pageDistance <= 2} isCurrent={pageDistance === 0} pageDistance={pageDistance}
                 matches={searchOverlays.get(target) ?? []}
+                activeMatch={activeMatch?.page === target ? activeMatch.rects : undefined}
                 annotations={pending.flatMap(entry => entry.page === target && entry.build_id === doc.build_id ? entry.rects_bp ?? [] : [])}
                 remarks={pageRemarks}
                 activeRemarkId={pageActiveRemark?.id}
@@ -3235,15 +3483,11 @@ function Studio() {
                             <ProseFormatPill
                               key={currentAnchor.id}
                               anchor={anchor}
-                              selectionText={selection.text}
                               disabled={working}
                               lang={lang}
                               onSave={({ replacement, overrideSpan, overrideOriginal }) =>
                                 saveDirectEdit(currentAnchor, replacement, overrideSpan, overrideOriginal)}
                               onTypeReplace={char => typeReplaceFromSelection(currentAnchor, char)}
-                              onCopy={text => {
-                                void copyText(text).then(() => setFeedback({ text: t("已复制选中文本。", "Copied selection.") }));
-                              }}
                               onDismiss={() => {
                                 lookupSeq.current++;
                                 prefetchedParaRef.current = null;
@@ -3621,6 +3865,7 @@ function Studio() {
                   <InPlaceParagraphEditor
                     key={pageInPlace.id}
                     anchor={pageInPlace.anchor}
+                    controls={proseEditor}
                     pageSize={size}
                     pageWidthPx={base * zoom}
                     disabled={working}
@@ -3674,17 +3919,22 @@ function Studio() {
                     setSuperpowersOpen(open);
                   }}>
                     <Tooltip>
-                      <PopoverTrigger asChild><TooltipTrigger asChild>
-                        <button
-                          type="button"
-                          aria-label="Superpowers"
-                          aria-pressed={superpowersOpen}
-                          disabled={superpowersDisabled}
-                          className="inline-flex size-9 cursor-pointer items-center justify-center rounded-full bg-gradient-to-br from-emerald-400 via-teal-400 to-cyan-400 text-zinc-950 shadow-lg shadow-emerald-500/25 ring-1 ring-emerald-200/70 transition-all duration-150 hover:scale-105 hover:brightness-105 active:scale-95 focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-45"
-                        >
-                          <Atom className="size-4.5" strokeWidth={2} />
-                        </button>
-                      </TooltipTrigger></PopoverTrigger>
+                      <TooltipTrigger asChild>
+                        <span className="inline-flex">
+                          <PopoverTrigger asChild>
+                            <button
+                              type="button"
+                              aria-label="Superpowers"
+                              aria-pressed={superpowersOpen}
+                              disabled={superpowersDisabled}
+                              className={cn("inline-flex size-9 cursor-pointer items-center justify-center rounded-full bg-gradient-to-br from-emerald-400 via-teal-400 to-cyan-400 text-zinc-950 shadow-lg shadow-emerald-500/25 transition-all duration-150 hover:scale-105 hover:brightness-105 active:scale-95 focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-45",
+                                superpowersOpen ? "ring-2 ring-brand" : "ring-1 ring-emerald-200/70")}
+                            >
+                              <Atom className="size-4.5" strokeWidth={2} />
+                            </button>
+                          </PopoverTrigger>
+                        </span>
+                      </TooltipTrigger>
                       <TooltipContent side="top">Superpowers</TooltipContent>
                     </Tooltip>
                     <PopoverContent side="top" align="start" collisionPadding={10} className="w-[min(21rem,calc(100vw-1.5rem))] space-y-3 p-3 text-xs">
@@ -4256,6 +4506,16 @@ function Studio() {
           </aside>
         </>}
       </div>
+
+      <SettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen} lang={lang} onLangChange={changeLang}
+        turboAvailable={turboAvailable} pageCount={count} copyText={copyText}
+        onCloseAutoFocus={event => {
+          event.preventDefault();
+          const previous = settingsReturnFocus.current;
+          if (previous?.isConnected && document.activeElement === document.body) {
+            previous.focus({ preventScroll: true });
+          }
+        }} />
 
       <Dialog open={!!restorePreview} onOpenChange={open => { if (!open && !operation.current) setRestorePreview(undefined); }}>
         <DialogContent>

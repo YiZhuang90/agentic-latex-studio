@@ -28,8 +28,15 @@ export default defineConfig({
           app.source = app.source.replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, script =>
             script.replace(/(https?):\/\/(?=(?:(?:www\.w3\.org|json-schema\.org|react\.dev)\/|\[\$\{|\*\.example\.com))/g, "$1:\\x2f\\x2f")
           ).replace(/(\/\*! tailwindcss[^*]*?) \| https:\/\/tailwindcss\.com( \*\/)/g, "$1$2");
-          if (/https?:\/\/|(?:src|href)\s*=\s*["']\s*\/\/|url\(\s*["']?\s*\/\//i.test(app.source)) {
+          const withoutFeedbackLinks = app.source.replace(
+            /https:\/\/github\.com\/YiZhuang90\/agentic-latex-studio(?:\/(?:issues\/new|pulls|compare))?(?=["'`])/g, ""
+          );
+          if (/https?:\/\/|(?:src|href)\s*=\s*["']\s*\/\/|url\(\s*["']?\s*\/\//i.test(withoutFeedbackLinks)
+              || /<(?:script|link|img)\b[^>]*\s(?:src|href)\s*=/i.test(app.source)) {
             this.error("External URL in standalone app.html");
+          }
+          if (new TextEncoder().encode(app.source).length >= 1_048_576) {
+            this.error("Standalone app.html must be smaller than 1 MiB");
           }
         },
       },

@@ -13,11 +13,12 @@ export function DialogTitle({ className, ...props }: ComponentProps<typeof Radix
 export function DialogDescription({ className, ...props }: ComponentProps<typeof Radix.Description>) {
   return <Radix.Description className={cn("text-xs leading-5 text-muted-foreground", className)} {...props} />;
 }
-export function DialogContent({ children, className, ...props }: ComponentProps<typeof Radix.Content>) {
+export function DialogContent({ children, className, closeLabel = "关闭", ...props }: ComponentProps<typeof Radix.Content> & { closeLabel?: string }) {
   return (
     <Radix.Portal>
       <Radix.Overlay className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[1px]" />
       <Radix.Content
+        data-studio-modal=""
         className={cn(
           "ui-pop-in fixed top-1/2 left-1/2 z-50 grid w-[min(28rem,calc(100%-2rem))] -translate-1/2 gap-4 rounded-xl border border-border bg-popover p-4 text-foreground shadow-lg",
           className
@@ -26,7 +27,7 @@ export function DialogContent({ children, className, ...props }: ComponentProps<
       >
         {children}
         <Radix.Close asChild>
-          <Button variant="ghost" size="icon" className="absolute top-2.5 right-2.5 size-7 text-muted-foreground hover:text-foreground" aria-label="关闭">
+          <Button variant="ghost" size="icon" className="absolute top-2.5 right-2.5 size-7 text-muted-foreground hover:text-foreground" aria-label={closeLabel}>
             <X className="size-4" strokeWidth={1.75} />
           </Button>
         </Radix.Close>

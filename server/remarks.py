@@ -664,6 +664,10 @@ def resolve_insert_anchor_info(
     selected_text: str,
     project_root: Path,
     main_tex_path: Path,
+    *,
+    caret_file: str | None = None,
+    caret_offset: int | None = None,
+    source_sha256: str | None = None,
 ) -> dict:
     """Resolve right-click PDF coordinates to a source-free insertion anchor."""
     inv = snapshot.inverse(page, x_bp, y_bp, None, selected_text or "")
@@ -671,7 +675,16 @@ def resolve_insert_anchor_info(
     main_path = Path(main_tex_path).resolve()
 
     raw_file = Path(inv["file"]).resolve()
-    if not raw_file.is_relative_to(root) or not raw_file.is_file():
+    if caret_file is not None:
+        target_file = Path(caret_file).resolve()
+        if (
+            not target_file.is_relative_to(root)
+            or not target_file.is_file()
+            or target_file.suffix.lower() not in (".tex", ".ltx")
+            or not is_content_source(target_file)
+        ):
+            raise ValueError("只能向项目内的 LaTeX 源码文件插入内容")
+    elif not raw_file.is_relative_to(root) or not raw_file.is_file():
         # Notes/diff temp source -> map cleanly back to the real main_tex_path
         target_file = main_path
     else:
@@ -684,11 +697,20 @@ def resolve_insert_anchor_info(
     if lines:
         line = min(line, len(lines))
 
-    # Inline offset: prefer phrase_span end when valid inside target_file
     inline_offset = None
+    if caret_file is not None:
+        if not source_sha256 or hashlib.sha256(raw).hexdigest() != source_sha256:
+            raise ValueError("源码文件已在外部发生变动，请重新定位插入位置")
+        if caret_offset is None or not 0 <= caret_offset <= len(full_text):
+            raise ValueError("插入位置超出源码范围")
+        inline_offset = caret_offset
+        line = min(max(1, len(lines)), 1 + len(re.findall(r"\r\n?|\n", full_text[:inline_offset])))
+
+    # Inline offset: prefer phrase_span end when valid inside target_file
     p_span = inv.get("phrase_span") or inv.get("edit_span")
     if (
-        raw_file == target_file
+        inline_offset is None
+        and raw_file == target_file
         and isinstance(p_span, list)
         and len(p_span) == 2
         and 0 <= p_span[1] <= len(full_text)
@@ -724,6 +746,7 @@ def resolve_insert_anchor_info(
         "line": line,
         "anchor_preview": anchor_preview,
         "inline_char_offset": inline_offset,
+        **({"source_sha256": source_sha256} if caret_file is not None else {}),
         "block_after_line": block_after_line,
         "available_cites": inv.get("available_cites") or [],
         "available_labels": inv.get("available_labels") or [],

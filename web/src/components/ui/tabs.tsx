@@ -61,7 +61,7 @@ export function TabsTrigger({ className, ...props }: ComponentProps<typeof Radix
   return (
     <Radix.Trigger
       className={cn(
-        "relative z-10 inline-flex h-7 items-center justify-center gap-1 rounded px-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-45 data-[state=active]:text-foreground",
+        "relative z-10 inline-flex h-7 items-center justify-center gap-1 rounded px-2 text-xs font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-45",
         className
       )}
       {...props}

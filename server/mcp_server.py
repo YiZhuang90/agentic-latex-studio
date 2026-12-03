@@ -1095,7 +1095,8 @@ class Studio:
                     record.last_attempted["normal"] = sig
                     trigger_initial = mounted
                     busy = True
-            state = {"changed": since_seq != self.seq or include_text_layer or bool(trigger_auto) or bool(trigger_initial),
+            state = {"backend_api_version": 2,
+                     "changed": since_seq != self.seq or include_text_layer or bool(trigger_auto) or bool(trigger_initial),
                      "state_seq": self.seq, "stale_source": stale, "build_in_progress": busy}
             if path:
                 checkpoint_status = self.checkpoints.status(path)
@@ -2491,9 +2492,13 @@ class Studio:
                     snapshot = self.snapshot_for(path, "notes" if use_notes else "normal")
                 if snapshot is None:
                     raise ValueError("当前文档尚无可用 PDF 快照")
-            anchor = resolve_insert_anchor_info(
-                snapshot, int(page), float(x_bp), float(y_bp), selected_text or "", project_root, path
-            )
+            with self._turbo_lock:
+                if file is not None:
+                    self._flush_turbo_writes(path)
+                anchor = resolve_insert_anchor_info(
+                    snapshot, int(page), float(x_bp), float(y_bp), selected_text or "", project_root, path,
+                    caret_file=file, caret_offset=inline_char_offset, source_sha256=source_sha256,
+                )
             return "已解析插入锚点", anchor
 
         if action == "resolve_paragraph_edit":
@@ -2554,6 +2559,8 @@ class Studio:
             }
             with self.build_submission, self._turbo_lock:
                 self._flush_turbo_writes(path)
+                if source_sha256 is not None and hashlib.sha256(read(target)).hexdigest() != source_sha256:
+                    raise ValueError("源码文件已在外部发生变动，请重新定位插入位置")
                 self.checkpoints.record(path, (target, path), origin="auto")
                 with self._capture_disk_edit(path, (target, path), page):
                     insert_at_anchor_in_tex(
