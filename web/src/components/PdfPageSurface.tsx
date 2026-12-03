@@ -15,6 +15,12 @@ import {
   type SelectionRibbon,
   type TextHit,
 } from "../lib/selection";
+import { ViewportSafe } from "../lib/safeViewport";
+
+/** A typing frame: a horizontal strip of the page in 72-DPI page points. */
+export type TurboStrip = { image: HTMLImageElement; band: [number, number]; pageHeightBp: number };
+/** A Turbo page: its last full frame and the typing strips drawn over it since. */
+export type TurboPageFrame = { image: HTMLImageElement; strips: TurboStrip[]; words?: Word[] };
 
 interface Props {
   build: string;
@@ -27,7 +33,7 @@ interface Props {
   viewport: RefObject<HTMLDivElement | null>;
   scheduler: Scheduler;
   words: Word[];
-  turboFrame?: { image: HTMLImageElement; words: Word[] };
+  turboFrame?: TurboPageFrame;
   boxMode: boolean;
   directEditMode?: boolean;
   interactive: boolean;
@@ -204,6 +210,17 @@ function paint(canvas: HTMLCanvasElement | null, image: HTMLImageElement | undef
   context?.drawImage(image, 0, 0);
 }
 
+function paintStrips(canvas: HTMLCanvasElement | null, strips: TurboStrip[]) {
+  const context = strips.length ? canvas?.getContext("2d") : null;
+  if (!canvas || !context) return;
+  for (const { image, band: [y0, y1], pageHeightBp } of strips) {
+    // Snap to whole rows so the strip edge does not blend into the page below it.
+    const top = Math.round(y0 / pageHeightBp * canvas.height);
+    const bottom = Math.round(y1 / pageHeightBp * canvas.height);
+    if (bottom > top) context.drawImage(image, 0, top, canvas.width, bottom - top);
+  }
+}
+
 interface ActiveTextDrag {
   id: number;
   startClient: [number, number];
@@ -369,10 +386,22 @@ export function PdfPageSurface({
   }, []);
 
   const activeTile = shouldRender && !liveTurbo && tile?.build === build && tile.zoom === zoom ? tile : undefined;
+  const turboStrips = liveTurbo?.strips;
+  const painted = useRef<{ node: HTMLCanvasElement | null; image?: HTMLImageElement; strips: number }>({ node: null, strips: 0 });
   useLayoutEffect(() => {
-    paint(canvas.current, image);
+    const node = canvas.current;
+    const strips = turboStrips ?? [];
+    const done = painted.current;
+    if (node && image && done.node === node && done.image === image && done.strips <= strips.length) {
+      // A typing strip only replaces its own rows; the rest of the page stays on the canvas.
+      paintStrips(node, strips.slice(done.strips));
+    } else {
+      paint(node, image);
+      if (image) paintStrips(node, strips);
+    }
+    painted.current = { node, image, strips: strips.length };
     figCropRef.current = null;
-  }, [shouldRender, image]);
+  }, [shouldRender, image, turboStrips]);
   useLayoutEffect(() => {
     if (!shouldRender || liveTurbo || bitmap?.fingerprint !== fingerprint) return;
     const key = `${build}:${fingerprint}`;
@@ -733,7 +762,8 @@ export function PdfPageSurface({
       onPointerLeave={() => { if (!textDrag.current && overText) setOverText(false); }}
       onLostPointerCapture={() => { drag.current = null; setBox(null); cancelTextDrag(); }}
     >
-      {shouldRender && <canvas ref={canvas} className="pointer-events-none absolute inset-0 size-full" aria-hidden />}
+      {shouldRender && <canvas ref={canvas} className="pointer-events-none absolute inset-0 size-full" aria-hidden
+        data-turbo-strips={liveTurbo ? liveTurbo.strips.length : undefined} />}
       {activeTile && <canvas ref={tileCanvas} className="pointer-events-none absolute" style={position(activeTile.clip, size)} aria-hidden />}
       {!image && <div className="pointer-events-none absolute inset-0 grid place-items-center text-muted-foreground">
         {failed ? (lang === "en" ? "Failed to load page" : "页面加载失败") : shouldRender ? (lang === "en" ? "Loading page…" : "正在加载页面…") : (lang === "en" ? `Page ${page}` : `第 ${page} 页`)}
@@ -898,19 +928,19 @@ export function PdfPageSurface({
                 />
               ))}
               {activeDrag && (
-                <div className="pointer-events-none absolute -top-7 left-1/2 -translate-x-1/2 rounded-md border border-brand/50 bg-popover/96 px-2 py-0.5 font-mono text-[11px] font-medium whitespace-nowrap tabular-nums text-brand shadow-md">
+                <ViewportSafe position={activeDrag.ratio} className="pointer-events-none absolute -top-7 left-1/2 -translate-x-1/2 rounded-md border border-brand/50 bg-popover/96 px-2 py-0.5 font-mono text-[11px] font-medium whitespace-nowrap tabular-nums text-brand shadow-md">
                   {activeDrag.ratio >= 0.995 ? `1.00${unit}` : `${activeDrag.ratio.toFixed(2)}${unit}`} ({Math.round(activeDrag.ratio * 100)}%)
-                </div>
+                </ViewportSafe>
               )}
               {activePending && (
-                <div className={
+                <ViewportSafe position={frame.join()} className={
                   showLivePixelResize
                     ? "pointer-events-none absolute top-1.5 right-1.5 flex items-center gap-1 rounded-full border border-brand/35 bg-popover/92 px-2 py-0.5 text-[10px] font-medium whitespace-nowrap text-brand shadow-xs"
                     : "pointer-events-none absolute -top-7 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-brand/45 bg-popover/96 px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap tabular-nums text-brand shadow-md"
                 }>
                   <span className="size-1.5 animate-pulse rounded-full bg-brand" />
                   <span>{activePending.replacing ? (lang === "en" ? "Replacing…" : "替换中…") : (lang === "en" ? "Syncing…" : "同步中…")}</span>
-                </div>
+                </ViewportSafe>
               )}
             </div>
           </>

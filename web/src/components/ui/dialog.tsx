@@ -20,7 +20,7 @@ export function DialogContent({ children, className, closeLabel = "关闭", ...p
       <Radix.Content
         data-studio-modal=""
         className={cn(
-          "ui-pop-in fixed top-1/2 left-1/2 z-50 grid w-[min(28rem,calc(100%-2rem))] -translate-1/2 gap-4 rounded-xl border border-border bg-popover p-4 text-foreground shadow-lg",
+          "ui-pop-in fixed top-1/2 left-1/2 z-50 grid max-h-[calc(100vh-48px)] w-[min(28rem,calc(100%-48px))] max-w-[calc(100vw-48px)] -translate-1/2 gap-4 overflow-y-auto rounded-xl border border-border bg-popover p-4 text-foreground shadow-lg",
           className
         )}
         {...props}

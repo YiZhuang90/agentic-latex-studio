@@ -2,6 +2,7 @@ import * as Radix from "@radix-ui/react-select";
 import { Check, ChevronDown, ChevronUp } from "lucide-react";
 import type { ComponentProps } from "react";
 import { cn } from "../../lib/utils";
+import { SAFE_MARGIN_PX } from "../../lib/safeViewport";
 
 export const Select = Radix.Root;
 export const SelectValue = Radix.Value;
@@ -19,14 +20,15 @@ export function SelectTrigger({ className, children, ...props }: ComponentProps<
     </Radix.Trigger>
   );
 }
-export function SelectContent({ className, children, ...props }: ComponentProps<typeof Radix.Content>) {
+export function SelectContent({ className, children, collisionPadding = SAFE_MARGIN_PX, ...props }: ComponentProps<typeof Radix.Content>) {
   return (
     <Radix.Portal>
       <Radix.Content
         position="popper"
         sideOffset={4}
+        collisionPadding={collisionPadding}
         className={cn(
-          "ui-pop-in z-50 max-h-[var(--radix-select-content-available-height)] min-w-[var(--radix-select-trigger-width)] max-w-[calc(100vw-2rem)] rounded-lg border border-border bg-popover p-1 text-foreground shadow-md",
+          "ui-pop-in z-50 max-h-[var(--radix-select-content-available-height)] min-w-[var(--radix-select-trigger-width)] max-w-[calc(100vw-48px)] rounded-lg border border-border bg-popover p-1 text-foreground shadow-md",
           className
         )}
         {...props}

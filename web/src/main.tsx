@@ -3,7 +3,8 @@ import { Activity, AlertCircle, Atom, BookOpen, Check, CheckCircle2, ChevronDown
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { z } from "zod/v4";
-import { PdfPageSurface } from "./components/PdfPageSurface";
+import { PdfPageSurface, type TurboPageFrame } from "./components/PdfPageSurface";
+import { SAFE_MARGIN_PX, useViewportSafe } from "./lib/safeViewport";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { Alert } from "./components/ui/alert";
 import { Badge } from "./components/ui/badge";
@@ -119,7 +120,14 @@ const toolbarTabActive = "bg-background text-brand shadow-xs ring-1 ring-brand/3
 const toolbarTabInactive = "text-muted-foreground hover:text-foreground";
 const turboPageKey = (path: string, page: number) => `${path}:${page}`;
 
-type TurboPageFrame = { image: HTMLImageElement; words: Word[] };
+// Typing frames skip text, render at 108 DPI, and crop to the edited band once the page shows a Turbo base.
+// 250 ms after the last keystroke a 144 DPI full-page frame with text_lines settles the page.
+const TURBO_TYPING_DPI = 108;
+const TURBO_SETTLE_DPI = 144;
+const TURBO_SETTLE_MS = 250;
+const TURBO_BAND_PAD_BP = 48;
+const TURBO_MAX_STRIPS = 48;
+type TurboRequestMode = "typing" | "settle" | "edit";
 type TurboDraft = {
   id: number;
   document: string;
@@ -136,10 +144,17 @@ type TurboDraft = {
   visualTex: string;
   seq: number;
   queued: boolean;
+  /** Ordinal of the latest Stage A edit in `desired`; the editor echoes edits above the painted ordinal. */
+  edits: number;
+  /** The page shows a fast typing frame that a full 144 DPI frame with text_lines must replace. */
+  unsettled?: boolean;
+  settleWhenIdle?: boolean;
+  settling?: boolean;
+  settleTimer?: number;
   discrete?: boolean;
   failed?: boolean;
   fallback?: { caret: PdfCaret; actions: StageAEdit[] };
-  preview?: { tex: string; frame: TurboEditFrameResponse };
+  preview?: { tex: string; frame: TurboEditFrameResponse; edits: number };
 };
 
 function turboByteDelta(before: string, after: string, byteStart: number) {
@@ -428,6 +443,8 @@ function Studio() {
     initialDirtyFromTex?: string;
     autoCloseOnRender?: boolean;
     turboCaret?: PdfCaret;
+    turboPainted?: number;
+    turboGeometry?: number;
     initialStageAActions?: StageAEdit[];
   }>();
   const [inPlaceSync, setInPlaceSync] = useState<"idle" | "saving" | "synced" | "error">("idle");
@@ -442,8 +459,13 @@ function Studio() {
   const turboPageSeq = useRef(new Map<string, number>());
   const turboDraft = useRef<TurboDraft | null>(null);
   const turboSelection = useRef<{ id: number; text: string } | null>(null);
+  const turboEditOrdinal = useRef(0);
   const historyPending = useRef(0);
   const [turboFrames, setTurboFrames] = useState<Record<string, TurboPageFrame>>({});
+  const turboFramesRef = useRef(turboFrames);
+  turboFramesRef.current = turboFrames;
+  const findBarRef = useRef<HTMLFormElement>(null);
+  const ctxMenuRef = useRef<HTMLDivElement>(null);
   const prefetchedParaRef = useRef<{
     reqId: number;
     promise: Promise<ParagraphEditAnchor | null>;
@@ -496,6 +518,8 @@ function Studio() {
   const [checkpointLabel, setCheckpointLabel] = useState("");
   const [restorePreview, setRestorePreview] = useState<{ path: string; preview: RestorePreview }>();
   const [searchOpen, setSearchOpen] = useState(false);
+  useViewportSafe(findBarRef, searchOpen);
+  useViewportSafe(ctxMenuRef, ctxMenu);
   const [superpowersOpen, setSuperpowersOpen] = useState(false);
   const [claim, setClaim] = useState("");
   const [targetJournal, setTargetJournal] = useState("");
@@ -1368,7 +1392,7 @@ function Studio() {
     window.getSelection()?.removeAllRanges();
     prefetchedParaRef.current = null;
     if (interactionMode === "edit" && !selection.box && selection.text) {
-      turboDraft.current = null;
+      leaveTurboDraft();
       inPlaceSeq.current++;
       inPlacePendingRenderRef.current = null;
       setInPlacePara(undefined);
@@ -1484,6 +1508,7 @@ function Studio() {
   }
 
   function clearTurboPreview() {
+    window.clearTimeout(turboDraft.current?.settleTimer);
     turboPageSeq.current.clear();
     setTurboFrames(prev => Object.keys(prev).length ? {} : prev);
     const draft = turboDraft.current;
@@ -1503,37 +1528,57 @@ function Studio() {
   }
 
   async function requestTurbo(document: string, page: number, file: string, sha: string,
-                              edit: Record<string, unknown>, typing = false): Promise<TurboEditFrameResponse> {
+                              edit: Record<string, unknown>, mode: TurboRequestMode = "edit",
+                              band?: [number, number]): Promise<TurboEditFrameResponse> {
     const started = performance.now();
+    // Version 3 backends accept the fast typing options; older ones keep full frames with text.
+    const current = (latest.current?.backend_api_version ?? 1) >= 3;
+    const fast = mode === "typing" && current;
     let frame: TurboEditFrameResponse;
     try {
       frame = await scheduler.call<TurboEditFrameResponse>(tool.action, {
-        action: "turbo_edit_frame", tex_path: document, file, page, source_sha256: sha, include_text: true, typing, ...edit,
+        action: "turbo_edit_frame", tex_path: document, file, page, source_sha256: sha, typing: mode === "typing",
+        include_text: !fast, ...(current ? { dpi: fast ? TURBO_TYPING_DPI : TURBO_SETTLE_DPI } : {}),
+        ...(fast && band ? { clip_band_bp: band } : {}), ...edit,
       });
     } catch (error) {
       frame = { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
-    traceTurbo(frame.ok ? "turbo" : "fallback", frame.ok ? (typing ? "typing" : "format or replace")
+    traceTurbo(frame.ok ? "turbo" : "fallback", frame.ok
+      ? mode === "typing" ? (frame.band_bp ? "typing band" : "typing") : mode === "settle" ? "settle" : "format or replace"
       : frame.error ?? "engine unavailable", frame.elapsed_ms, started, page);
     return frame;
   }
 
+  /** Decode and show a Turbo frame. A band frame is drawn over the page's last Turbo frame. */
   async function presentTurbo(document: string, page: number, seq: number, frame: TurboEditFrameResponse,
                               onPaint?: () => void) {
     const key = turboPageKey(document, page);
-    if (!frame.png_b64 || turboPageSeq.current.get(key) !== seq) return;
+    if (!frame.png_b64 || turboPageSeq.current.get(key) !== seq) return false;
     const image = new Image();
     image.src = `data:image/png;base64,${frame.png_b64}`;
     try {
       await image.decode();
       const active = latest.current?.active_doc;
-      if (active?.tex_path !== document || active.doc_mode !== "normal" || active.show_remarks || turboPageSeq.current.get(key) !== seq) return;
-      const words = turboWords(frame.text_lines ?? []);
-      setTurboFrames(prev => turboPageSeq.current.get(key) === seq
-        ? { ...prev, [key]: { image, words } } : prev);
+      if (active?.tex_path !== document || active.doc_mode !== "normal" || active.show_remarks || turboPageSeq.current.get(key) !== seq) return false;
+      const band = frame.band_bp && frame.page_height_bp ? frame.band_bp : undefined;
+      const base = turboFramesRef.current[key];
+      // A strip needs a Turbo base below it; the idle settle frame repaints the page otherwise.
+      if (band && !base) return false;
+      const words = frame.text_lines ? turboWords(frame.text_lines) : base?.words;
+      setTurboFrames(prev => {
+        if (turboPageSeq.current.get(key) !== seq) return prev;
+        const previous = prev[key];
+        if (!band) return { ...prev, [key]: { image, strips: [], words } };
+        if (!previous) return prev;
+        return { ...prev, [key]: { ...previous, words,
+          strips: [...previous.strips, { image, band, pageHeightBp: frame.page_height_bp! }] } };
+      });
       onPaint?.();
+      return true;
     } catch (error) {
       report(error, t("读取预览失败", "Could not decode preview"));
+      return false;
     }
   }
 
@@ -1619,19 +1664,23 @@ function Studio() {
       id, document, page, anchor, caret, matches, visualTex: anchor.tex_snippet,
       span: Array.isArray(anchor.edit_span) ? anchor.edit_span : [anchor.edit_span.start, anchor.edit_span.end],
       byteStart: anchor.byte_span[0], sha: anchor.source_sha256, sent: anchor.tex_snippet, desired: anchor.tex_snippet,
-      seq: 0, queued: false,
+      seq: 0, queued: false, edits: turboEditOrdinal.current,
     };
     draft.cursor = matches.find(match => sameCaret(match.caret, caret))?.cursor;
     return draft;
   }
 
-  function refreshTurboCaret(draft: TurboDraft, lines: PdfLineMetric[], tex: string) {
+  /**
+   * Record that a frame for `tex` (Stage A edits up to `edits`) is on the page. With text_lines it also
+   * moves the caret and paragraph geometry; typing frames without text keep the last geometry.
+   */
+  function refreshTurboCaret(draft: TurboDraft, lines: PdfLineMetric[] | undefined, tex: string, edits: number) {
     if (turboDraft.current !== draft || !draft.cursor || draft.desired !== tex || draft.fallback) return;
     const [x0, y0, x1, y1] = draft.anchor.paragraph_box_bp;
     const margin = Math.max(40, draft.anchor.line_height_bp * 4);
-    const nearby = lines.filter(line => line.x0_bp >= x0 - margin && line.x0_bp < x1 &&
+    const nearby = (lines ?? []).filter(line => line.x0_bp >= x0 - margin && line.x0_bp < x1 &&
       line.x1_bp > x0 && line.y1_bp >= y0 - margin && line.y0_bp <= y1 + margin);
-    const matches = matchTurboProse(tex, nearby, draft.anchor.prefix_text);
+    const matches = lines ? matchTurboProse(tex, nearby, draft.anchor.prefix_text) : [];
     const cursor = draft.cursor;
     const closest = matches.reduce<(typeof matches)[number] | undefined>((best, match) => {
       if (match.cursor.start !== cursor.start || match.cursor.end !== cursor.end) return best;
@@ -1654,7 +1703,63 @@ function Studio() {
     draft.anchor = { ...draft.anchor, tex_snippet: tex, edit_span: draft.span, source_sha256: draft.sha,
       byte_span: [draft.byteStart, draft.byteStart + utf8.encode(tex).length] };
     inPlaceLiveRef.current = { file: draft.anchor.file, span: draft.span, sha: draft.sha, tex };
-    setInPlacePara(prev => prev?.id === draft.id ? { ...prev, anchor: draft.anchor, turboCaret: draft.caret } : prev);
+    // The editor drops its optimistic echo for painted edits in this same render as the canvas paint.
+    setInPlacePara(prev => prev?.id === draft.id ? { ...prev, anchor: draft.anchor, turboCaret: draft.caret,
+      turboPainted: edits, ...(closest ? { turboGeometry: edits } : {}) } : prev);
+  }
+
+  /** The edited paragraph plus padding, once the page shows a Turbo frame that a strip can update. */
+  function turboTypingBand(draft: TurboDraft): [number, number] | undefined {
+    const base = turboFramesRef.current[turboPageKey(draft.document, draft.page)];
+    if (!base || base.strips.length >= TURBO_MAX_STRIPS) return undefined;
+    const [, y0, , y1] = draft.anchor.paragraph_box_bp;
+    return [Math.max(0, y0 - TURBO_BAND_PAD_BP), y1 + TURBO_BAND_PAD_BP];
+  }
+
+  function scheduleTurboSettle(draft: TurboDraft) {
+    window.clearTimeout(draft.settleTimer);
+    draft.settleTimer = window.setTimeout(() => settleTurboDraft(draft), TURBO_SETTLE_MS);
+  }
+
+  /** After typing pauses, replace fast typing frames with a 144 DPI page and fresh text_lines. */
+  function settleTurboDraft(draft: TurboDraft) {
+    window.clearTimeout(draft.settleTimer);
+    if (draft.failed || draft.fallback) return;
+    if (draft.queued || draft.settling) {
+      draft.settleWhenIdle = true;
+      return;
+    }
+    if (!draft.unsettled || draft.sent !== draft.desired) return;
+    const { document, page, sha, edits } = draft;
+    const tex = draft.sent;
+    // A draft the user has left must not cancel frames that a newer draft queued for the same page.
+    if (turboDraft.current === draft) draft.seq = markTurboEdit(document, page);
+    const seq = turboDraft.current === draft ? draft.seq : turboPageSeq.current.get(turboPageKey(document, page));
+    if (seq === undefined) return;
+    draft.settling = true;
+    queueTurbo(async () => {
+      try {
+        if (draft.failed || draft.desired !== tex || draft.sha !== sha) return;
+        const frame = await requestTurbo(document, page, draft.anchor.file, sha,
+          { byte_offset: draft.byteStart, delete_len: 0, insert_text: "" }, "settle");
+        if (!frame.ok) {
+          // The typing frames stay; drop the optimistic echo instead of leaving it on the page.
+          if (turboDraft.current === draft) {
+            setInPlacePara(prev => prev?.id === draft.id ? { ...prev, turboPainted: edits, turboGeometry: edits } : prev);
+          }
+          return;
+        }
+        if (await presentTurbo(document, page, seq, frame, () => refreshTurboCaret(draft, frame.text_lines, tex, edits))) {
+          draft.unsettled = false;
+        }
+      } finally {
+        draft.settling = false;
+        if (draft.settleWhenIdle && !draft.queued) {
+          draft.settleWhenIdle = false;
+          settleTurboDraft(draft);
+        }
+      }
+    });
   }
 
   function pumpTurboDraft(draft: TurboDraft) {
@@ -1665,9 +1770,13 @@ function Studio() {
       try {
         while (draft.sent !== draft.desired) {
           const tex = draft.desired;
+          const edits = draft.edits;
           const edit = turboByteDelta(draft.sent, tex, draft.byteStart);
-          const frame = await requestTurbo(draft.document, draft.page, file, draft.sha, edit, !draft.discrete);
+          const mode = draft.discrete ? "edit" : "typing";
+          const frame = await requestTurbo(draft.document, draft.page, file, draft.sha, edit, mode,
+            mode === "typing" ? turboTypingBand(draft) : undefined);
           draft.discrete = false;
+          if (frame.ok) draft.unsettled = !frame.text_lines || !!frame.band_bp || (frame.dpi ?? TURBO_SETTLE_DPI) < TURBO_SETTLE_DPI;
           if (frame.ok || frame.edit_applied) {
             draft.sent = tex;
             draft.sha = frame.source_sha256 ?? draft.sha;
@@ -1689,16 +1798,20 @@ function Studio() {
           if (turboDraft.current === draft) {
             inPlaceLiveRef.current = { file, span: draft.span, sha: draft.sha, tex };
           }
-          draft.preview = { tex, frame };
+          draft.preview = { tex, frame, edits };
         }
       } finally {
         draft.queued = false;
       }
       if (!draft.failed && draft.preview && draft.preview.tex === draft.desired) {
-        const { tex, frame } = draft.preview;
-        presentTurbo(draft.document, draft.page, draft.seq, frame, () => refreshTurboCaret(draft, frame.text_lines ?? [], tex));
+        const { tex, frame, edits } = draft.preview;
+        presentTurbo(draft.document, draft.page, draft.seq, frame, () => refreshTurboCaret(draft, frame.text_lines, tex, edits));
       } else if (turboPageSeq.current.get(turboPageKey(draft.document, draft.page)) === draft.seq) {
         turboPageSeq.current.delete(turboPageKey(draft.document, draft.page));
+      }
+      if (draft.settleWhenIdle) {
+        draft.settleWhenIdle = false;
+        settleTurboDraft(draft);
       }
       if (draft.fallback && turboDraft.current === draft) {
         const { caret, actions } = draft.fallback;
@@ -1734,12 +1847,27 @@ function Studio() {
     }
     draft.cursor = edit.cursor;
     draft.caret = caret;
-    if (edit.tex !== draft.desired) {
-      draft.desired = edit.tex;
-      draft.seq = markTurboEdit(draft.document, draft.page);
-      pumpTurboDraft(draft);
-    }
-    return true;
+    if (edit.tex === draft.desired) return true;
+    draft.desired = edit.tex;
+    draft.edits = ++turboEditOrdinal.current;
+    draft.seq = markTurboEdit(draft.document, draft.page);
+    pumpTurboDraft(draft);
+    scheduleTurboSettle(draft);
+    // The editor echoes this edit until a frame with this ordinal is painted.
+    return draft.edits;
+  }
+
+  /** Drop the active draft; a page it left at typing quality settles right away. */
+  function leaveTurboDraft() {
+    const left = turboDraft.current;
+    turboDraft.current = null;
+    if (left) settleTurboDraft(left);
+  }
+
+  /** Stage A asks for fresh geometry now, e.g. before moving the caret after a typing burst. */
+  function settleStageA(id: number) {
+    const draft = turboDraft.current;
+    if (draft?.id === id) settleTurboDraft(draft);
   }
 
   function saveDirectEdit(
@@ -2451,7 +2579,7 @@ function Studio() {
     setGrounded(undefined);
     setSelectedFigureId(undefined);
     const reqId = ++inPlaceSeq.current;
-    turboDraft.current = null;
+    leaveTurboDraft();
     if (turboEnabled) setInPlacePara(undefined);
     void turboChain.current.then(() => inPlaceChain.current).then(() => scheduler.call<ParagraphEditAnchor>(tool.action, {
       action: "resolve_paragraph_edit",
@@ -3120,7 +3248,7 @@ function Studio() {
                       <span className="truncate">{noticeSummary}</span>
                     </button>
                   </PopoverTrigger>
-                  <PopoverContent side="bottom" align="center" collisionPadding={10} className="w-72 space-y-2.5 p-3 text-xs">
+                  <PopoverContent side="bottom" align="center" className="w-72 space-y-2.5 p-3 text-xs">
                     <div className="flex items-center justify-between gap-2">
                       <span className={cn("font-semibold", isErrorNotice ? "text-destructive" : isWarningNotice ? "text-warning" : agentNote ? "text-primary" : "text-foreground")}>
                         {isErrorNotice ? t("操作 / 定位报错") : isWarningNotice ? t("编译提示") : agentNote ? t("Agent 定位说明") : t("状态提示")}
@@ -3147,7 +3275,7 @@ function Studio() {
               </div>
             </div>
           )}
-          {searchOpen && <form role="search" className="ui-pop-in absolute top-2.5 right-3 z-20 flex max-w-[calc(100%-1.5rem)] items-center gap-0.5 rounded-full border border-border bg-popover p-1 shadow-md" onSubmit={event => {
+          {searchOpen && <form ref={findBarRef} role="search" className="ui-pop-in absolute top-3 right-6 z-20 flex max-w-[calc(100%-48px)] items-center gap-0.5 rounded-full border border-border bg-popover p-1 shadow-md" onSubmit={event => {
             event.preventDefault();
             stepMatch(1);
           }} onKeyDown={event => {
@@ -3412,7 +3540,6 @@ function Studio() {
                       <PopoverContent
                         side={isProseFormatPill ? "top" : undefined}
                         align={isProseFormatPill ? "center" : "start"}
-                        collisionPadding={8}
                         aria-label={isProseFormatPill ? t("文本样式", "Text formatting") : "PDF 选区"}
                         onOpenAutoFocus={event => {
                           event.preventDefault();
@@ -3435,13 +3562,13 @@ function Studio() {
                               ? status === "resolving"
                                 ? "w-auto min-w-36 p-1.5"
                                 : isMathEdit
-                                  ? "w-[min(28rem,calc(100vw-1.5rem))] p-2"
+                                  ? "w-[min(28rem,calc(100vw-48px))] p-2"
                                   : isCitationEdit
-                                    ? "w-[min(23rem,calc(100vw-1.5rem))] p-2.5"
+                                    ? "w-[min(23rem,calc(100vw-48px))] p-2.5"
                                     : isCrossRefEdit
-                                      ? "w-[min(25rem,calc(100vw-1.5rem))] p-2.5"
+                                      ? "w-[min(25rem,calc(100vw-48px))] p-2.5"
                                       : "w-auto max-w-64 p-2"
-                              : "w-[min(21rem,calc(100vw-1.5rem))] space-y-2.5"
+                              : "w-[min(21rem,calc(100vw-48px))] space-y-2.5"
                           )
                         )}>
                         {editing ? (
@@ -3594,7 +3721,7 @@ function Studio() {
                     <Popover open onOpenChange={open => { if (!open && !operation.current) setActiveRemark(undefined); }}>
                       <PopoverAnchor data-pdf-control="" className="pointer-events-none absolute"
                         style={{ left: `${x0 / size[0] * 100}%`, top: `${y0 / size[1] * 100}%`, width: `${Math.max(8, x1 - x0) / size[0] * 100}%`, height: `${Math.max(8, y1 - y0) / size[1] * 100}%` }} />
-                      <PopoverContent align="start" collisionPadding={10} aria-label={t("文内备注")} className="w-80 space-y-2.5 p-3 text-xs">
+                      <PopoverContent align="start" aria-label={t("文内备注")} className="w-80 space-y-2.5 p-3 text-xs">
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-medium text-violet-700 dark:text-violet-300">{t("文内备注")}</span>
                           <Button size="icon" variant="ghost" className="size-6" aria-label={t("关闭查找", "Close")} onClick={() => setActiveRemark(undefined)}><X className="size-3.5" /></Button>
@@ -3634,7 +3761,7 @@ function Studio() {
                   <Popover open onOpenChange={open => { if (!open && !operation.current) setInsertPopup(undefined); }}>
                     <PopoverAnchor data-pdf-control="" className="pointer-events-none absolute"
                       style={{ left: `${pageInsert.x_bp / size[0] * 100}%`, top: `${pageInsert.y_bp / size[1] * 100}%`, width: 2, height: 2 }} />
-                    <PopoverContent align="start" collisionPadding={10} aria-label={t("确认插入")} className="w-[min(25rem,calc(100vw-1.5rem))] max-h-[var(--radix-popover-content-available-height)] overflow-auto space-y-2.5 p-3 text-xs">
+                    <PopoverContent align="start" aria-label={t("确认插入")} className="w-[min(25rem,calc(100vw-48px))] max-h-[var(--radix-popover-content-available-height)] overflow-auto space-y-2.5 p-3 text-xs">
                       <div className="flex items-center justify-between gap-2">
                         <span className="truncate font-medium text-foreground">
                           {pageInsert.kind === "cite" ? t("插入引文")
@@ -3822,7 +3949,7 @@ function Studio() {
                             {t("替换图片")}
                           </button>
                         </PopoverTrigger>
-                        <PopoverContent side="bottom" align="center" collisionPadding={10} className="w-64 space-y-2 p-2.5 text-xs">
+                        <PopoverContent side="bottom" align="center" className="w-64 space-y-2 p-2.5 text-xs">
                           <div className="flex items-center justify-between gap-2">
                             <span className="font-medium text-foreground">{t("替换图像")}</span>
                             <Button type="button" size="sm" variant="outline" className="h-6 px-2 text-[11px]" disabled={working || importingFig}
@@ -3878,8 +4005,11 @@ function Studio() {
                     initialStageAActions={pageInPlace.initialStageAActions}
                     autoCloseOnRender={pageInPlace.autoCloseOnRender}
                     turboCaret={pageInPlace.turboCaret}
+                    turboPainted={pageInPlace.turboPainted}
+                    turboGeometry={pageInPlace.turboGeometry}
                     onStageAEdit={turboEnabled && turboDraft.current?.id === pageInPlace.id
                       ? (action, caret) => editStageA(pageInPlace.id, action, caret) : undefined}
+                    onStageASettle={() => settleStageA(pageInPlace.id)}
                     onCommit={commitInPlacePara}
                     onClose={() => {
                       const live = turboDraft.current;
@@ -3937,7 +4067,7 @@ function Studio() {
                       </TooltipTrigger>
                       <TooltipContent side="top">Superpowers</TooltipContent>
                     </Tooltip>
-                    <PopoverContent side="top" align="start" collisionPadding={10} className="w-[min(21rem,calc(100vw-1.5rem))] space-y-3 p-3 text-xs">
+                    <PopoverContent side="top" align="start" className="w-[min(21rem,calc(100vw-48px))] space-y-3 p-3 text-xs">
                       <div className="flex items-center justify-between">
                         {superpowerTip("checkup_all", <h2 className="w-fit cursor-default font-medium">{t("深度体检")}</h2>)}
                         {superpowerTip("checkup_all", (
@@ -4547,8 +4677,8 @@ function Studio() {
       }}>
         <DialogContent
           className={cn(
-            dialog === "open_project" && "w-[min(32rem,calc(100%-2rem))] max-h-[calc(100vh-2rem)] overflow-y-auto gap-3",
-            dialog === "export" && "w-[min(460px,calc(100%-2rem))] max-h-[calc(100vh-2rem)] overflow-y-auto gap-3"
+            dialog === "open_project" && "w-[min(32rem,calc(100%-48px))] max-h-[calc(100vh-48px)] overflow-y-auto gap-3",
+            dialog === "export" && "w-[min(460px,calc(100%-48px))] max-h-[calc(100vh-48px)] overflow-y-auto gap-3"
           )}
           onOpenAutoFocus={event => {
             if (dialog === "open_project" || dialog === "create_project" || dialog === "export") return;
@@ -4998,12 +5128,13 @@ function Studio() {
         const readyToInsert = ctxMenu.status === "ready" && !!ctxMenu.anchor && !working;
         return (
           <div
+            ref={ctxMenuRef}
             data-pdf-ctxmenu=""
             role="menu"
             aria-label={t("插入工具栏", "Insert toolbar")}
             style={{
-              left: Math.max(8, Math.min(ctxMenu.clientX, window.innerWidth - barW)),
-              top: Math.max(8, Math.min(ctxMenu.clientY, window.innerHeight - 52)),
+              left: Math.max(SAFE_MARGIN_PX, Math.min(ctxMenu.clientX, window.innerWidth - barW - SAFE_MARGIN_PX)),
+              top: Math.max(SAFE_MARGIN_PX, Math.min(ctxMenu.clientY, window.innerHeight - 44 - SAFE_MARGIN_PX)),
             }}
             className="ui-pop-in fixed z-50 flex items-center gap-0.5 rounded-xl border border-border bg-popover/95 px-1.5 py-1 shadow-lg backdrop-blur-md"
             onContextMenu={e => e.preventDefault()}

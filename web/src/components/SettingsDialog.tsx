@@ -57,7 +57,7 @@ export function SettingsDialog({ open, onOpenChange, lang, onLangChange, turboAv
       if (!next) setCopyStatus("idle");
       onOpenChange(next);
     }}>
-      <DialogContent aria-describedby={undefined} closeLabel={t("关闭")} onCloseAutoFocus={onCloseAutoFocus} className="h-[460px] max-h-[calc(100%-2rem)] w-[calc(100%-2rem)] max-w-[680px] grid-rows-[auto_minmax(0,1fr)] gap-0 overflow-hidden p-0">
+      <DialogContent aria-describedby={undefined} closeLabel={t("关闭")} onCloseAutoFocus={onCloseAutoFocus} className="h-[460px] max-h-[calc(100%-48px)] w-[calc(100%-48px)] max-w-[min(680px,calc(100vw-48px))] grid-rows-[auto_minmax(0,1fr)] gap-0 overflow-hidden p-0">
         <DialogTitle className="border-b border-border px-5 py-3">{t("设置")}</DialogTitle>
         <Tabs orientation="vertical" value={section} onValueChange={setSection}
           className="grid min-h-0 grid-cols-[minmax(0,104px)_minmax(0,1fr)] sm:grid-cols-[172px_minmax(0,1fr)]">

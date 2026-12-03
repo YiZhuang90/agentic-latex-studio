@@ -581,16 +581,29 @@ class Studio:
         return bool(session and session.active)
 
     def _lookup_preview(self, main, snapshot, page):
-        with self._turbo_lock, self.lock:
-            pending = {path: write.content for path, write in self._turbo_writes.items()
-                       if write.main == main and read(path) == write.expected}
-            record = self.documents.get(main)
-            if not record or record.show_remarks or snapshot.build_id != record.snapshots.get("normal"):
-                return pending, None
-            preview = record.turbo_previews.get(page)
-            if preview and preview[0] == snapshot.build_id and not self.stale(main, "normal"):
-                return pending, preview[1]
-            return pending, None
+        with self._turbo_lock:
+            with self.lock:
+                pending = {path: write.content for path, write in self._turbo_writes.items()
+                           if write.main == main and read(path) == write.expected}
+                record = self.documents.get(main)
+                if not record or record.show_remarks or snapshot.build_id != record.snapshots.get("normal"):
+                    return pending, None
+                preview = record.turbo_previews.get(page)
+                if not preview or preview[0] != snapshot.build_id or self.stale(main, "normal"):
+                    return pending, None
+                if preview[1] is not None:
+                    return pending, preview[1]
+            # The last frame skipped text extraction while typing. The Turbo lock keeps the engine
+            # at that frame's source, so its geometry can still be read here.
+            session = self._turbo_sessions.get(main)
+            try:
+                lines = normalize_text_lines(session.extract_page_text(page)["lines"]) if session else None
+            except (TurboError, ValueError):
+                lines = None
+            with self.lock:
+                if lines is not None and record.turbo_previews.get(page) is preview:
+                    record.turbo_previews[page] = (preview[0], lines)
+            return pending, lines
 
     def _record_edit(self, main, changes, page, *, typing=False):
         changes = {path: (before, after) for path, (before, after) in changes.items() if before != after}
@@ -709,17 +722,22 @@ class Studio:
                 self.seq += 1
         return session
 
-    def _render_turbo_frame(self, main, session, page, dpi, started, build_id, include_text=True):
-        png, _ = session.render_page_png(page, dpi)
+    def _render_turbo_frame(self, main, session, page, dpi, started, build_id, include_text=True, clip_band_bp=None):
+        frame = session.render_page(page, dpi, include_text=include_text, clip_band_bp=clip_band_bp)
         page_count = session.frame_page_count(page)
-        lines = normalize_text_lines(session.extract_page_text(page)["lines"])
+        lines = normalize_text_lines(frame["lines"]) if include_text else None
         with self.lock:
             record = self.documents[main]
+            # None marks geometry that a typing frame skipped; a click lookup extracts it on demand.
             record.turbo_previews[page] = (build_id, lines)
             counts = self._history_state(record)
-        return {"ok": True, "turbo": True, "page": page, "png_b64": base64.b64encode(png).decode("ascii"),
+        timing = {"render_ms": round(frame["render_ms"], 3)}
+        if include_text:
+            timing["text_ms"] = round(frame["text_ms"], 3)
+        return {"ok": True, "turbo": True, "page": page, "png_b64": base64.b64encode(frame["png"]).decode("ascii"),
+                "dpi": dpi, "band_bp": frame["band_bp"], "page_height_bp": frame["page_height_bp"],
                 "page_count": page_count, "turbo_revision": self._turbo_revision, **counts,
-                **({"text_lines": lines} if include_text else {}),
+                **({"text_lines": lines} if include_text else {}), **timing,
                 "elapsed_ms": round((time.perf_counter() - started) * 1000, 3)}
 
     def _restore_history(self, main, root, action, page, dpi, doc_mode):
@@ -822,13 +840,18 @@ class Studio:
             temporary.unlink(missing_ok=True)
 
     def _turbo_edit_frame(self, tex_path, page, byte_offset, delete_len, insert_text, dpi, include_text,
-                          char_span=None, file=None, source_sha256=None, typing=False):
+                          char_span=None, file=None, source_sha256=None, typing=False, clip_band_bp=None):
         if not is_turbo_available():
             return {"ok": False, "turbo_available": False, "turbo_active": False, "fallback": "pdflatex"}
         if (type(page) is not int or not 1 <= page < 2**31 or type(dpi) is not int or not 1 <= dpi <= 1200 or
                 not isinstance(insert_text, str) or
                 (char_span is None and (type(byte_offset) is not int or type(delete_len) is not int))):
             raise ValueError("Turbo needs a valid page, DPI, edit range and insert_text")
+        if clip_band_bp is not None and not (
+                isinstance(clip_band_bp, (list, tuple)) and len(clip_band_bp) == 2
+                and all(type(value) in (int, float) and math.isfinite(value) for value in clip_band_bp)
+                and 0 <= clip_band_bp[0] < clip_band_bp[1]):
+            raise ValueError("Turbo clip_band_bp must be [y0, y1] page points with 0 <= y0 < y1")
         started = time.perf_counter()
         document = self.current_path(tex_path)
         root = (find_project_root(document) or document.parent).resolve()
@@ -905,8 +928,8 @@ class Studio:
                 accepted = True
                 metadata = {"source_sha256": hashlib.sha256(updated).hexdigest(), "byte_len": len(updated),
                             "delta_bytes": len(updated) - len(live), "turbo_revision": self._turbo_revision}
-                return {**self._render_turbo_frame(main, session, page, dpi, started, build_id, include_text),
-                        **metadata}
+                return {**self._render_turbo_frame(main, session, page, dpi, started, build_id, include_text,
+                                                   clip_band_bp), **metadata}
             except TurboError as exc:
                 return {"ok": False, "turbo_available": True, "turbo_active": self._turbo_active(main),
                         "fallback": "pdflatex", "edit_applied": accepted, "error": str(exc), **metadata,
@@ -1095,7 +1118,7 @@ class Studio:
                     record.last_attempted["normal"] = sig
                     trigger_initial = mounted
                     busy = True
-            state = {"backend_api_version": 2,
+            state = {"backend_api_version": 3,
                      "changed": since_seq != self.seq or include_text_layer or bool(trigger_auto) or bool(trigger_initial),
                      "state_seq": self.seq, "stale_source": stale, "build_in_progress": busy}
             if path:
@@ -2352,6 +2375,7 @@ class Studio:
         "insert_text": STRING,
         "dpi": prop("integer", minimum=1, maximum=1200),
         "include_text": prop("boolean"),
+        "clip_band_bp": prop("array", minItems=2, maxItems=2, items=prop("number", minimum=0)),
         "typing": prop("boolean"),
         "doc_mode": choice("normal", "diff"),
     }, ("action",), app=True)
@@ -2379,7 +2403,8 @@ class Studio:
         delete_len=None,
         insert_text=None,
         dpi=144,
-        include_text=False,
+        include_text=True,
+        clip_band_bp=None,
         char_span=None,
         source_sha256=None,
         typing=False,
@@ -2408,7 +2433,7 @@ class Studio:
             return "TeXpresso Turbo preparation", {"turbo_available": available, "turbo_active": active}
         if action == "turbo_edit_frame":
             frame = self._turbo_edit_frame(tex_path, page, byte_offset, delete_len, insert_text, dpi, include_text,
-                                           char_span, file, source_sha256, typing)
+                                           char_span, file, source_sha256, typing, clip_band_bp)
             return ("TeXpresso Turbo frame" if frame["ok"] else "TeXpresso Turbo frame unavailable"), frame
         path = self.current_path(tex_path)
         project_root = (find_project_root(path) or path.parent).resolve()

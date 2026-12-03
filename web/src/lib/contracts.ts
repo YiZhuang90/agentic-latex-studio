@@ -364,7 +364,13 @@ export interface TurboEditFrameResponse {
   redo_count?: number;
   page?: number;
   png_b64?: string;
+  dpi?: number;
+  /** The [y0, y1] page-point strip in png_b64, or null for a whole page. */
+  band_bp?: [number, number] | null;
+  page_height_bp?: number;
   elapsed_ms?: number;
+  render_ms?: number;
+  text_ms?: number;
   page_count?: number;
   text_lines?: PdfLineMetric[];
   source_sha256?: string;

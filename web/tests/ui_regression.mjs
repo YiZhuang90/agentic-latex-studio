@@ -50,13 +50,15 @@ after(async () => {
   }
 });
 
-function mockMcp({ apiVersion, theme = "light" }) {
+// `turbo` serves Turbo frames that the test releases one at a time; `paragraph` makes a click open Stage A.
+function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45, 88, 58], paragraph }) {
   let seq = 1;
   let mode = "normal";
   let word = "Sample";
   const directEdits = [];
   const insertLookups = [];
   const insertions = [];
+  const turboRequests = [];
   const unexpected = [];
   const buildId = () => `build-${seq}`;
   const state = (changed = true) => ({
@@ -67,13 +69,14 @@ function mockMcp({ apiVersion, theme = "light" }) {
     build_in_progress: false,
     workspace_dir: "C:/ui-regression",
     available_tex_files: [texPath],
+    ...(turbo ? { turbo_available: true } : {}),
     active_doc: {
       tex_path: texPath, doc_mode: mode, build_id: buildId(), page_count: 1,
       page_sizes_bp: [[300, 400]], page_fps: [buildId()], timing_ms: 15,
     },
     diagnostics: null,
     focus_target: null,
-    text_layer: [[[40, 45, 88, 58, word]]],
+    text_layer: [[[...wordBox, word]]],
   });
   const ok = structuredContent => ({ result: { content: [], structuredContent } });
   const error = text => ({ result: { content: [{ type: "text", text }], isError: true } });
@@ -97,7 +100,14 @@ function mockMcp({ apiVersion, theme = "light" }) {
         case "latex_studio_app_checkpoints": return ok({ entries: [] });
         case "latex_studio_app_proofread": return ok({ status: "idle" });
         case "latex_studio_app_action":
-          if (args.action === "resolve_paragraph_edit") return ok({ direct_editable: false });
+          if (args.action === "resolve_paragraph_edit") return ok(paragraph ?? { direct_editable: false });
+          if (args.action === "turbo_prepare" && turbo) return ok({ turbo_available: true, turbo_active: true });
+          if (args.action === "turbo_edit_frame" && turbo) {
+            return new Promise(resolve => turboRequests.push({ args, release: frame => resolve(ok({
+              ok: true, turbo: true, page: args.page, png_b64: pixel.split(",")[1], page_count: 1, band_bp: null,
+              page_height_bp: 400, dpi: args.dpi ?? 144, source_sha256: `sha-${turboRequests.length}`, ...frame,
+            })) }));
+          }
           if (args.action === "resolve_insert_anchor") {
             insertLookups.push(args);
             if ((apiVersion ?? 1) < 2 && "selected_text" in args) {
@@ -132,11 +142,11 @@ function mockMcp({ apiVersion, theme = "light" }) {
     return error(`Unexpected mock request: ${label}`);
   }
 
-  return { reply, directEdits, insertLookups, insertions, unexpected };
+  return { reply, directEdits, insertLookups, insertions, turboRequests, unexpected };
 }
 
 async function withStudio(options, run) {
-  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  const page = await browser.newPage({ viewport: options.viewport ?? { width: 1280, height: 900 } });
   page.setDefaultTimeout(5_000);
   const mock = mockMcp(options);
   const external = [];
@@ -219,15 +229,18 @@ for (const theme of ["light", "dark"]) {
   });
 }
 
-async function selectSample(page, app) {
-  await tab(app, "直接改").click();
+async function pagePoint(app) {
   const bounds = await app.getByLabel("第 1 页", { exact: true }).boundingBox();
   assert.ok(bounds, "PDF page is visible");
-  const x = bp => bounds.x + bounds.width * bp / 300;
-  const y = bounds.y + bounds.height * 51 / 400;
-  await page.mouse.move(x(41), y);
+  return (x_bp, y_bp) => [bounds.x + bounds.width * x_bp / 300, bounds.y + bounds.height * y_bp / 400];
+}
+
+async function selectSample(page, app, from = 41, to = 87) {
+  await tab(app, "直接改").click();
+  const point = await pagePoint(app);
+  await page.mouse.move(...point(from, 51));
   await page.mouse.down();
-  await page.mouse.move(x(87), y, { steps: 5 });
+  await page.mouse.move(...point(to, 51), { steps: 5 });
   await page.mouse.up();
   await app.getByRole("toolbar", { name: "文本样式" }).waitFor();
 }
@@ -319,5 +332,136 @@ test("Settings tabs, feedback links, and keyboard shortcuts", async () => {
     assert.equal(await findButton.getAttribute("aria-pressed"), "true");
     await find.getByRole("button", { name: "关闭查找" }).click();
     await find.waitFor({ state: "hidden" });
+  });
+});
+
+async function waitUntil(check, message, timeout = 5_000) {
+  const deadline = Date.now() + timeout;
+  while (!(await check())) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${message}`);
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+
+async function assertInsideViewport(page, locator, label) {
+  await page.waitForTimeout(220); // Let the 180 ms pop-in scale settle before measuring.
+  const box = await locator.boundingBox();
+  assert.ok(box, `${label} is visible`);
+  const { width, height } = page.viewportSize();
+  const gaps = { left: box.x, top: box.y, right: width - box.x - box.width, bottom: height - box.y - box.height };
+  for (const [edge, gap] of Object.entries(gaps)) {
+    assert.ok(gap >= 20, `${label} is ${gap.toFixed(1)} px from the ${edge} viewport edge`);
+  }
+  return box;
+}
+
+function stageAParagraph({ tex, box, chars = Array.from(tex) }) {
+  const [x0, y0, , y1] = box;
+  const xs = chars.reduce((list, _, i) => [...list, x0 + (i + 1) * 8], [x0]);
+  return {
+    direct_editable: true, file: texPath, line: 1, source_sha256: "sha-0", edit_span: [100, 100 + Array.from(tex).length],
+    byte_span: [100, 100 + new TextEncoder().encode(tex).length], tex_snippet: tex, paragraph_box_bp: [x0, y0, xs.at(-1), y1],
+    pdf_lines: [{ text: chars.join(""), x0_bp: x0, x1_bp: xs.at(-1), y0_bp: y0, y1_bp: y1, baseline_y_bp: y1 - 3,
+      width_bp: xs.at(-1) - x0, char_xs_bp: xs }],
+    clicked_line_index: 0, clicked_char_in_line: chars.length, first_baseline_y_bp: y1 - 3, font_size_bp: 10,
+    line_height_bp: 12, line_count: 1, first_line_indent_bp: 0, caret_text_offset: chars.length,
+  };
+}
+
+test("popovers, bars, and dialogs keep 24 px from every viewport edge", async () => {
+  const box = [236, 45, 290, 58];
+  const paragraph = stageAParagraph({ tex: "Sample $x^2$", box, chars: Array.from("Sample x2") });
+  await withStudio({ apiVersion: 3, wordBox: box, paragraph, viewport: { width: 760, height: 620 } }, async ({ page, app }) => {
+    // The inline formula popover opens at a word near the right edge of the page.
+    await selectSample(page, app, 237, 289);
+    await page.keyboard.press("Control+Shift+M");
+    const insert = app.getByRole("dialog", { name: "确认插入" });
+    const formula = await assertInsideViewport(page, insert, "inline formula popover");
+    const [wordRight] = (await pagePoint(app))(290, 51);
+    assert.ok(wordRight + formula.width > 760 - 24, "the formula popover needed the collision shift");
+    await page.keyboard.press("Escape");
+    await insert.waitFor({ state: "hidden" });
+
+    // The Stage B chip editor is positioned by hand from the paragraph's left edge.
+    const point = await pagePoint(app);
+    await page.mouse.click(...point(260, 51));
+    const stageA = app.getByRole("textbox", { name: "原位光标输入" });
+    await stageA.waitFor({ state: "attached" });
+    await stageA.press("z");
+    await app.locator('[data-stage-b-prose] [data-atom-kind="math"]').click();
+    await assertInsideViewport(page, app.locator("[data-chip-editor]"), "inline formula chip editor");
+    await page.keyboard.press("Escape");
+
+    // Client points on the visible page: the middle, then just inside the bottom-right corner.
+    for (const [x, y, label] of [[150, 300, "insert toolbar"], [730, 540, "insert toolbar at the viewport corner"]]) {
+      await page.mouse.click(x, y, { button: "right" });
+      await assertInsideViewport(page, app.getByRole("menu", { name: "插入工具栏" }), label);
+      await page.keyboard.press("Escape");
+    }
+
+    await page.keyboard.press("Control+f");
+    await assertInsideViewport(page, app.getByRole("search"), "find bar");
+    await page.keyboard.press("Escape");
+    await app.getByRole("button", { name: "设置", exact: true }).click();
+    await assertInsideViewport(page, app.getByRole("dialog", { name: "设置", exact: true }), "Settings dialog");
+  });
+});
+
+test("Turbo typing sends fast band frames, echoes at 0 ms, and settles at 144 DPI", async () => {
+  const paragraph = stageAParagraph({ tex: "Sample", box: [40, 45, 88, 58] });
+  await withStudio({ apiVersion: 3, turbo: true, paragraph }, async ({ page, app, mock }) => {
+    await tab(app, "直接改").click();
+    const point = await pagePoint(app);
+    await page.mouse.click(...point(64, 51));
+    const input = app.getByRole("textbox", { name: "原位光标输入" });
+    await input.waitFor({ state: "attached" });
+    const caret = app.locator("[data-stage-a-caret-visual]");
+    const echo = app.locator("[data-turbo-echo]");
+    const canvas = app.locator("canvas[data-turbo-strips]");
+    const caretX = async () => Number((await caret.evaluate(node => node.style.transform)).match(/translate3d\(([-\d.]+)px/)[1]);
+    assert.equal(await caret.evaluate(node => node.style.transition), "none", "the first placement snaps");
+    const start = await caretX();
+
+    // First keystroke: no Turbo base yet, so a full 108 DPI page without text.
+    await input.press("a");
+    assert.equal(await echo.getAttribute("data-turbo-echo"), "a", "the echo is up before the server replies");
+    assert.match(await caret.evaluate(node => node.style.transition), /transform 55ms cubic-bezier\(0\.22, 1, 0\.36, 1\)/);
+    const echoed = await caretX();
+    assert.ok(echoed > start + 2, `the caret advanced by the measured glyph (${start} -> ${echoed})`);
+    await waitUntil(() => mock.turboRequests.length === 1, "the first typing frame");
+    const first = mock.turboRequests[0].args;
+    assert.deepEqual([first.include_text, first.dpi, first.typing, first.insert_text, first.byte_offset], [false, 108, true, "a", 106]);
+    assert.ok(!("clip_band_bp" in first), "no strip without a Turbo base");
+    mock.turboRequests[0].release({});
+    await echo.waitFor({ state: "detached" });
+    await canvas.waitFor();
+    assert.equal(await canvas.getAttribute("data-turbo-strips"), "0");
+    assert.equal(await caretX(), echoed, "the caret keeps its optimistic advance until geometry arrives");
+
+    // Next keystroke: a 108 DPI strip around the paragraph, composited without a full repaint.
+    await input.press("b");
+    assert.equal(await echo.getAttribute("data-turbo-echo"), "b");
+    await waitUntil(() => mock.turboRequests.length === 2, "the band frame");
+    const second = mock.turboRequests[1].args;
+    assert.deepEqual([second.clip_band_bp, second.include_text, second.dpi], [[0, 106], false, 108]);
+    mock.turboRequests[1].release({ band_bp: [0, 106], dpi: 108 });
+    await echo.waitFor({ state: "detached" });
+    await waitUntil(async () => await canvas.getAttribute("data-turbo-strips") === "1", "the composited strip");
+    assert.ok(await caretX() > echoed + 2);
+
+    // 250 ms after the last keystroke the page settles at 144 DPI with fresh text_lines.
+    await waitUntil(() => mock.turboRequests.length === 3, "the idle settle frame", 2_000);
+    const settle = mock.turboRequests[2].args;
+    assert.deepEqual([settle.include_text, settle.dpi, settle.typing], [true, 144, false]);
+    assert.deepEqual([settle.byte_offset, settle.delete_len, settle.insert_text], [100, 0, ""]);
+    assert.ok(!("clip_band_bp" in settle));
+    const xs = [40, 48, 56, 64, 72, 80, 88, 95, 103];
+    mock.turboRequests[2].release({ text_lines: [{ text: "Sampleab", x0_bp: 40, x1_bp: 103, y0_bp: 45, y1_bp: 58,
+      baseline_y_bp: 55, width_bp: 63, char_xs_bp: xs }] });
+    await waitUntil(async () => await canvas.getAttribute("data-turbo-strips") === "0", "the full settle repaint");
+    const scale = (await app.getByLabel("第 1 页", { exact: true }).boundingBox()).width / 300;
+    await waitUntil(async () => Math.abs(await caretX() - (103 * scale - 1)) < 0.5, "the caret on the real glyph edge");
+    assert.equal(await echo.count(), 0);
+    assert.equal(mock.turboRequests.length, 3, "no frames after the settle");
   });
 });

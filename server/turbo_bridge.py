@@ -4,18 +4,22 @@ import base64
 from collections import deque
 from functools import cache
 import hashlib
+import inspect
 import json
+import math
 import os
 from pathlib import Path
 import posixpath
 from queue import Empty, Queue
 import re
+import struct
 import subprocess
 import tarfile
 import tempfile
 from threading import Lock, RLock, Thread
 import time
 from uuid import uuid4
+import zlib
 
 from server.compiler import file_stamp
 from server.synctex_engine import pdf_line_metric
@@ -34,24 +38,74 @@ mkdir -p /tmp/als_turbo
 mkdir -m 700 -- "$1"
 tar --no-same-owner -xf - -C "$1"
 '''
+# TeXpresso's typesetting workers outlive the relay if wsl.exe dies. Every engine process runs in
+# the session's private directory, so its working directory identifies what to stop.
+_REAP = '''for proc in /proc/[0-9]*; do
+  case "$(readlink "$proc/cwd" 2>/dev/null)" in
+    "$1"|"$1 (deleted)") kill -KILL "${proc#/proc/}" 2>/dev/null || true ;;
+  esac
+done
+'''
 # The Linux side reads the generated files and streams them on the existing pipe.
 # This avoids a new wsl.exe process or a round trip through the WSL UNC mount per frame.
-_RELAY = '''import os, signal, subprocess, sys
+# The relay also owns TeXpresso's stdin so that a relay-only (als-band Y0 Y1) line can crop
+# the next page dump to a horizontal strip before it crosses the VM boundary.
+_RELAY_HEAD = """import os, signal, struct, subprocess, sys, zlib
 from pathlib import Path
+from threading import Thread
 
+"""
+_RELAY_MAIN = r'''
 root, main = Path(sys.argv[1]), Path(sys.argv[2])
 install = Path.home() / ".local/share/agentic-latex-studio"
 env = dict(os.environ, SDL_VIDEODRIVER="dummy", PATH=f"{install / 'bin'}:{os.environ['PATH']}")
 process = subprocess.Popen([install / "texpresso/build/texpresso", "-tectonic", "-stream",
                             "-headless", "-I", root, root / main],
-                           cwd=root, env=env, stdout=subprocess.PIPE, start_new_session=True)
+                           cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                           start_new_session=True)
+band = []
+
+
+def forward():
+    try:
+        for line in sys.stdin.buffer:
+            if line.startswith(b"(als-band "):
+                try:
+                    band[:] = [int(value) for value in line[10:].strip().rstrip(b")").split()]
+                except ValueError:
+                    band.clear()
+                continue
+            process.stdin.write(line)
+            process.stdin.flush()
+    except OSError:
+        pass
+    finally:
+        try:
+            process.stdin.close()
+        except OSError:
+            pass
+
+
+Thread(target=forward, daemon=True).start()
 out = sys.stdout.buffer
 try:
     for line in process.stdout:
+        # Windows sends one request at a time, so a band always belongs to the next dump reply.
+        crop = band[:] if line.startswith((b"DONE-DUMP ", b"ERROR-DUMP ")) else []
+        if crop:
+            band.clear()
         if line.startswith((b"DONE-DUMP ", b"DONE-TEXT ")):
             name = ".frame.png" if line.startswith(b"DONE-DUMP ") else ".text.json"
             data = (root / name).read_bytes()
-            out.write(line + f"DATA {len(data)}\\n".encode())
+            meta = b""
+            if len(crop) == 2:
+                try:
+                    cropped = crop_png_band(data, *crop)
+                except Exception:
+                    cropped = None
+                if cropped:
+                    data, meta = cropped[0], b" %d %d %d" % cropped[1:]
+            out.write(line + b"DATA %d%s\n" % (len(data), meta))
             out.write(data)
         else:
             out.write(line)
@@ -64,6 +118,53 @@ finally:
             pass
         process.wait()
 '''
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+def crop_png_band(png, y0, y1, level=1):
+    """Return rows [y0, y1) of an 8-bit PNG as (png, y0, y1, full_height), or None.
+
+    MuPDF writes every row with filter type 0, so a band needs no unfiltering: inflate up to y1,
+    keep the rows, and deflate them again at a fast level. This runs inside WSL with only the
+    standard library, so it must not use names outside struct and zlib.
+    """
+    if png[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    header, chunks, pos = None, [], 8
+    while pos + 12 <= len(png):
+        size, kind = struct.unpack(">I4s", png[pos:pos + 8])
+        if kind == b"IHDR":
+            header = png[pos + 8:pos + 8 + size]
+        elif kind == b"IDAT":
+            chunks.append(png[pos + 8:pos + 8 + size])
+        elif kind == b"IEND":
+            break
+        pos += size + 12
+    if header is None or len(header) != 13:
+        return None
+    width, height, depth, color, _, _, interlace = struct.unpack(">IIBBBBB", header)
+    channels = {0: 1, 2: 3, 4: 2, 6: 4}.get(color)
+    y0, y1 = max(0, min(y0, height)), max(0, min(y1, height))
+    if depth != 8 or interlace or channels is None or y1 <= y0 or (y0 == 0 and y1 == height):
+        return None
+    stride = width * channels + 1
+    try:
+        rows = zlib.decompressobj().decompress(b"".join(chunks), y1 * stride)[y0 * stride:]
+    except zlib.error:
+        return None
+    # None and Sub filters never read the row above, so the first kept row can stand alone.
+    if len(rows) != (y1 - y0) * stride or rows[0] > 1:
+        return None
+
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+    ihdr = struct.pack(">IIBBBBB", width, y1 - y0, 8, color, 0, 0, 0)
+    band = png[:8] + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(rows, level)) + chunk(b"IEND", b"")
+    return band, y0, y1, height
+
+
+_RELAY = _RELAY_HEAD + inspect.getsource(crop_png_band) + _RELAY_MAIN
 
 
 class TurboError(RuntimeError):
@@ -186,16 +287,18 @@ def _relay_output(stream, replies, progress, log, log_lock):
             if line.startswith(b"PAGES-READY "):
                 progress.append(int(line.split()[1]))
             elif line.startswith((b"DONE-", b"ERROR-")):
-                data = None
+                data = band = None
                 if line.startswith((b"DONE-DUMP ", b"DONE-TEXT ")):
+                    # DATA <size> [<band y0> <band y1> <page height>], the band in output pixels.
                     header = stream.readline().split()
-                    if len(header) != 2 or header[0] != b"DATA":
+                    if len(header) not in (2, 5) or header[0] != b"DATA":
                         raise ValueError("Missing Turbo payload header")
                     size = int(header[1])
+                    band = tuple(int(value) for value in header[2:]) or None
                     data = stream.read(size)
                     if len(data) != size:
                         raise EOFError("Incomplete Turbo payload")
-                replies.put((line, data))
+                replies.put((line, data, band))
             elif line.startswith((b"(append log ", b"(truncate log ")):
                 op, _, raw_offset, *rest = line.rstrip(b"\n").split(b" ", 3)
                 with log_lock:
@@ -334,18 +437,19 @@ class TurboSession:
             try:
                 if not self.active:
                     self._stop()
+                    self._reap()
                     self._start()
                 self._send(b"".join(self._pending) + command)
                 self._pending.clear()
                 reply = self._replies.get(timeout=_TIMEOUT)
                 if reply is None:
                     raise _Disconnected("TeXpresso exited while generating a preview")
-                line, data = reply
+                line, data, band = reply
                 if line.startswith(b"ERROR-" + kind + b" "):
                     raise TurboError(line.decode("utf-8", errors="replace").strip())
                 if not line.startswith(b"DONE-" + kind + b" "):
                     raise _Disconnected("Unexpected TeXpresso response")
-                return line.split(), data
+                return line.split(), data, band
             except (Empty, OSError, _Disconnected) as exc:
                 self._stop()
                 if attempt:
@@ -417,28 +521,59 @@ class TurboSession:
         with self._lock:
             self._tex_stamps[path] = file_stamp(path)
 
-    def render_page_png(self, page_1idx: int, dpi: int = 144) -> tuple[bytes, float]:
+    def render_page(self, page_1idx: int, dpi: int = 144, *, include_text: bool = True,
+                    clip_band_bp=None) -> dict:
+        """Render a page, optionally as a horizontal strip and without its text geometry.
+
+        clip_band_bp is (y0, y1) in 72-DPI page points. The result's band_bp names the strip that
+        came back, or is None when the relay returned the whole page.
+        """
         page = _page_index(page_1idx)
         if type(dpi) is not int or not 1 <= dpi <= 1200:
             raise ValueError("Turbo DPI must be an integer between 1 and 1200")
+        command = _command("dump-page", page, dpi, f"{self._remote}/.frame.png")
+        if clip_band_bp is not None:
+            try:
+                y0, y1 = (float(value) for value in clip_band_bp)
+            except (TypeError, ValueError):
+                raise ValueError("Turbo clip band must be two page coordinates") from None
+            if not (math.isfinite(y0) and math.isfinite(y1) and 0 <= y0 < y1):
+                raise ValueError("Turbo clip band must satisfy 0 <= y0 < y1")
+            scale = dpi / 72
+            command = _command("als-band", math.floor(y0 * scale), min(_MAX_INT, math.ceil(y1 * scale))) + command
         started = time.perf_counter()
         with self._lock:
-            reply, data = self._request(_command("dump-page", page, dpi, f"{self._remote}/.frame.png"), b"DUMP")
-            if int(reply[1]) != page or int(reply[2]) != len(data) or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            reply, data, band = self._request(command, b"DUMP")
+            if (int(reply[1]) != page or len(data) < 24 or not data.startswith(_PNG_SIGNATURE)
+                    or (band is None and int(reply[2]) != len(data))):
                 raise TurboError("TeXpresso returned an invalid PNG frame")
-        return data, (time.perf_counter() - started) * 1000
+            rendered = time.perf_counter()
+            text = self._page_text(page) if include_text else None
+        height = band[2] if band else int.from_bytes(data[20:24], "big")
+        frame = {"png": data, "dpi": dpi, "band_bp": [band[0] * 72 / dpi, band[1] * 72 / dpi] if band else None,
+                 "page_height_bp": height * 72 / dpi, "render_ms": (rendered - started) * 1000}
+        if text is not None:
+            frame.update(lines=text["lines"], text_ms=(time.perf_counter() - rendered) * 1000)
+        return frame
+
+    def render_page_png(self, page_1idx: int, dpi: int = 144) -> tuple[bytes, float]:
+        frame = self.render_page(page_1idx, dpi, include_text=False)
+        return frame["png"], frame["render_ms"]
+
+    def _page_text(self, page):
+        reply, data, _ = self._request(_command("dump-text", page, f"{self._remote}/.text.json"), b"TEXT")
+        if int(reply[1]) != page:
+            raise TurboError("TeXpresso returned text for a different page")
+        return json.loads(data)
 
     def extract_page_text(self, page_1idx: int) -> dict:
         page = _page_index(page_1idx)
         with self._lock:
-            reply, data = self._request(_command("dump-text", page, f"{self._remote}/.text.json"), b"TEXT")
-            if int(reply[1]) != page:
-                raise TurboError("TeXpresso returned text for a different page")
-            return json.loads(data)
+            return self._page_text(page)
 
     def page_count(self) -> int:
         with self._lock:
-            reply, _ = self._request(_command("page-count"), b"PAGES")
+            reply, _, _ = self._request(_command("page-count"), b"PAGES")
             return int(reply[1])
 
     def frame_page_count(self, page: int) -> int:
@@ -467,14 +602,17 @@ class TurboSession:
         process.stdout.close()
         process.stderr.close()
 
+    def _reap(self, then=""):
+        try:
+            subprocess.run((*_WSL, "sh", "-c", _REAP + then, "reap", self._remote), capture_output=True,
+                           timeout=5, creationflags=_NO_WINDOW)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
     def close(self):
         with self._lock:
             if self._closed:
                 return
             self._closed = True
             self._stop()
-            try:
-                subprocess.run((*_WSL, "rm", "-rf", "--", self._remote), capture_output=True,
-                               timeout=5, creationflags=_NO_WINDOW)
-            except (OSError, subprocess.SubprocessError):
-                pass
+            self._reap('rm -rf -- "$1"\n')

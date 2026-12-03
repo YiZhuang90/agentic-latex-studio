@@ -1,5 +1,6 @@
 """Backend regressions and real stdio/worker integration tests."""
 import base64
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
@@ -7,18 +8,22 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+from queue import Queue
 import random
 import re
 import shutil
+import statistics
+import struct
 import subprocess
 import sys
 import tempfile
-from threading import Event
+from threading import Event, Lock, RLock
 import time
 from types import SimpleNamespace
 import unicodedata
 import unittest
 from unittest.mock import patch
+import zlib
 
 import pymupdf as fitz
 from PIL import Image
@@ -35,7 +40,7 @@ from server.superpowers import draft_markers, parse_tex_macros
 from server.renderer import Renderer
 from server.render_worker import encode
 from server.synctex_engine import SyncIndex, locate_text
-from server.turbo_bridge import TurboSession, is_turbo_available
+from server.turbo_bridge import _RELAY, TurboSession, _relay_output, crop_png_band, is_turbo_available
 from server.win_proc import Cancelled, run_tool
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,6 +51,40 @@ class TemporaryCase(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name).resolve()
+
+
+def serve_render_page(bridge):
+    """Answer a mocked TurboSession.render_page from its mocked PNG and text methods."""
+    def render_page(page, dpi=144, *, include_text=True, clip_band_bp=None):
+        png, elapsed = bridge.render_page_png(page, dpi)
+        frame = {"png": png, "dpi": dpi, "band_bp": list(clip_band_bp) if clip_band_bp else None,
+                 "page_height_bp": 792.0, "render_ms": elapsed}
+        if include_text:
+            frame.update(lines=bridge.extract_page_text(page)["lines"], text_ms=0.5)
+        return frame
+
+    bridge.render_page.side_effect = render_page
+    return bridge
+
+
+def puff_fingerprint(root):
+    hashes = {}
+    for path in root.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            with path.open("rb") as stream:
+                hashes[path.relative_to(root)] = hashlib.file_digest(stream, "sha256").digest()
+    return hashes
+
+
+def png_rows(rows, filters=None):
+    """Encode 8-bit grayscale rows the way MuPDF does: one filter byte per row, then deflate."""
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+    raw = b"".join(bytes([0 if filters is None else filters[y]]) + bytes(row) for y, row in enumerate(rows))
+    header = struct.pack(">IIBBBBB", len(rows[0]), len(rows), 8, 0, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw))
+            + chunk(b"IEND", b""))
 
 
 class TurboTests(TemporaryCase):
@@ -76,7 +115,7 @@ class TurboTests(TemporaryCase):
         bridge.frame_page_count.return_value = 1
         bridge.extract_page_text.return_value = {"lines": []}
         self.addCleanup(studio.close)
-        return bridge
+        return serve_render_page(bridge)
 
     def test_turbo_writeback_skips_poll_but_external_bytes_rebuild(self):
         source = self.directory / "main.tex"
@@ -302,7 +341,7 @@ class TurboTests(TemporaryCase):
         studio = Studio(self.directory / "studio")
         self.addCleanup(studio.close)
         with patch("server.mcp_server.is_turbo_available", return_value=True), patch("server.mcp_server.TurboSession") as session:
-            bridge = session.return_value
+            bridge = serve_render_page(session.return_value)
             bridge.apply_change.return_value = b"turbo"
             bridge.render_page_png.return_value = b"image", 1.0
             bridge.frame_page_count.return_value = 1
@@ -333,7 +372,7 @@ class TurboTests(TemporaryCase):
             return live
 
         with patch("server.mcp_server.is_turbo_available", return_value=True), patch("server.mcp_server.TurboSession") as session:
-            bridge = session.return_value
+            bridge = serve_render_page(session.return_value)
             bridge.apply_change.side_effect = change
             bridge.render_page_png.return_value = b"image", 1.0
             bridge.frame_page_count.return_value = 1
@@ -375,7 +414,7 @@ class TurboTests(TemporaryCase):
         self.addCleanup(studio.close)
         self.assertEqual(studio.build(source, wait=True)["status"], "ok")
         with patch("server.mcp_server.is_turbo_available", return_value=True), patch("server.mcp_server.TurboSession") as session:
-            bridge = session.return_value
+            bridge = serve_render_page(session.return_value)
             bridge.apply_change.return_value = original.replace(b"Old", b"New")
             bridge.render_page_png.return_value = b"image", 1.0
             bridge.frame_page_count.return_value = 1
@@ -387,6 +426,225 @@ class TurboTests(TemporaryCase):
             studio._flush_turbo_writes(source)
             self.assertEqual(studio.build(source, wait=True)["status"], "ok")
             self.assertEqual(studio.public_doc(source, "normal")["turbo_revision"], frame["turbo_revision"])
+
+    def test_png_band_crop_keeps_exact_rows_and_falls_back(self):
+        rows = [[(x * 7 + y * 13) % 256 for x in range(5)] for y in range(10)]
+        for filters in (None, [1] * 10):
+            png = png_rows(rows, filters)
+            band, y0, y1, height = crop_png_band(png, 3, 7)
+            with Image.open(BytesIO(png)) as full, Image.open(BytesIO(band)) as strip:
+                self.assertEqual(strip.size, (5, 4))
+                self.assertEqual(strip.tobytes(), full.crop((0, 3, 5, 7)).tobytes())
+            self.assertEqual((y0, y1, height), (3, 7, 10))
+        self.assertEqual(crop_png_band(png_rows(rows), 8, 99)[1:], (8, 10, 10))
+        # The relay sends a full frame when the band is empty, the whole page, or needs the row above.
+        self.assertIsNone(crop_png_band(png_rows(rows), 5, 5))
+        self.assertIsNone(crop_png_band(png_rows(rows), 0, 10))
+        self.assertIsNone(crop_png_band(png_rows(rows, [0, 0, 0, 2] + [0] * 6), 3, 7))
+        self.assertIsNotNone(crop_png_band(png_rows(rows, [0, 0, 0, 0, 2] + [0] * 5), 3, 7))
+        self.assertIsNone(crop_png_band(b"not a png", 0, 1))
+
+    def test_relay_script_and_reader_carry_band_metadata(self):
+        compile(_RELAY, "relay", "exec")
+        self.assertIn("def crop_png_band(", _RELAY)
+        self.assertIn('b"(als-band "', _RELAY)
+        replies = Queue()
+        stream = BytesIO(b"DONE-DUMP 0 999 1.0\nDATA 4 10 20 300\nPNG!DONE-TEXT 0 5 1.0\nDATA 2\n{}"
+                         b"ERROR-DUMP 1 export failed\n")
+        _relay_output(stream, replies, deque(maxlen=1), bytearray(), Lock())
+        self.assertEqual(replies.get_nowait(), (b"DONE-DUMP 0 999 1.0\n", b"PNG!", (10, 20, 300)))
+        self.assertEqual(replies.get_nowait(), (b"DONE-TEXT 0 5 1.0\n", b"{}", None))
+        self.assertEqual(replies.get_nowait(), (b"ERROR-DUMP 1 export failed\n", None, None))
+        self.assertIsNone(replies.get_nowait())
+
+    def test_render_page_requests_band_and_skips_text(self):
+        session = object.__new__(TurboSession)
+        session._lock, session._remote = RLock(), "/tmp/als_turbo/test"
+        strip = png_rows([[255] * 4] * 3)
+        full = png_rows([[255] * 4] * 12)
+        replies = [([b"DONE-DUMP", b"1", b"4096", b"1.0"], strip, (75, 78, 12)),
+                   ([b"DONE-DUMP", b"1", str(len(full)).encode(), b"1.0"], full, None),
+                   ([b"DONE-TEXT", b"1", b"0", b"1.0"], b'{"lines": [], "page_width_bp": 8}', None)]
+        with patch.object(TurboSession, "_request", side_effect=replies) as request:
+            fast = session.render_page(2, 108, include_text=False, clip_band_bp=[50, 51.5])
+            settle = session.render_page(2, 144)
+        self.assertEqual(request.call_args_list[0].args, (
+            b'(als-band 75 78)\n(dump-page 1 108 "/tmp/als_turbo/test/.frame.png")\n', b"DUMP"))
+        self.assertEqual(fast["png"], strip)
+        self.assertEqual(fast["band_bp"], [50.0, 52.0])
+        self.assertEqual(fast["page_height_bp"], 8.0)
+        self.assertNotIn("lines", fast)
+        self.assertEqual([call.args[1] for call in request.call_args_list[1:]], [b"DUMP", b"TEXT"])
+        self.assertIsNone(settle["band_bp"])
+        self.assertEqual(settle["page_height_bp"], 6.0)
+        self.assertEqual(settle["lines"], [])
+        self.assertGreaterEqual(settle["text_ms"], 0)
+        for band in ([10, 5], [-1, 5], [0, float("nan")], ["a", 1], [1]):
+            with self.subTest(band=band), self.assertRaises(ValueError):
+                session.render_page(1, clip_band_bp=band)
+
+    def test_typing_frames_skip_text_until_a_click_needs_geometry(self):
+        source = self.directory / "main.tex"
+        original = b"\\documentclass{article}\n\\begin{document}\nOld ordinary prose.\n\\end{document}\n"
+        source.write_bytes(original)
+        studio = Studio(self.directory / "studio")
+        self.addCleanup(studio.close)
+        build = studio.build(source)
+        self.assertEqual(build["status"], "ok", build)
+        bridge = self.mock_turbo(studio, source)
+        text = "Fast ordinary prose."
+        rows = ("Fast ordinary", "prose.")
+        bridge.extract_page_text.return_value = {"lines": [{
+            "text": row, "x0": 120, "x1": 120 + len(row) * 6, "y0": 210 + index * 12, "y1": 220 + index * 12,
+            "baseline_y": 218 + index * 12,
+            "chars": [{"c": ord(char), "x0": 120 + i * 6, "x1": 126 + i * 6} for i, char in enumerate(row)],
+        } for index, row in enumerate(rows)]}
+        arguments = {"action": "turbo_edit_frame", "tex_path": str(source), "page": 1,
+                     "byte_offset": original.index(b"Old"), "delete_len": 3, "insert_text": "Fast",
+                     "dpi": 108, "include_text": False, "clip_band_bp": [162, 268]}
+        rejected = dispatch(studio, "tools/call", {"name": "latex_studio_app_action", "arguments": {
+            **arguments, "clip_band_bp": [268, 162]}})
+        self.assertTrue(rejected.get("isError"), rejected)
+        bridge.apply_change.assert_not_called()
+
+        response = dispatch(studio, "tools/call", {"name": "latex_studio_app_action", "arguments": arguments})
+        self.assertFalse(response.get("isError"), response)
+        frame = response["structuredContent"]
+        studio._turbo_writes[source].timer.cancel()
+        bridge.render_page.assert_called_once_with(1, 108, include_text=False, clip_band_bp=[162, 268])
+        bridge.extract_page_text.assert_not_called()
+        self.assertTrue(frame["ok"], frame)
+        self.assertNotIn("text_lines", frame)
+        self.assertNotIn("text_ms", frame)
+        self.assertEqual((frame["dpi"], frame["band_bp"], frame["page_height_bp"]), (108, [162, 268], 792.0))
+
+        # A click after the burst reads the live geometry once, then reuses it.
+        for _ in range(2):
+            with patch("server.synctex_engine._extract_pdf_lines_fast", side_effect=AssertionError("stale PDF lines")):
+                _, anchor = studio.app_action("resolve_paragraph_edit", tex_path=source, build_id=build["build_id"],
+                                              page=1, x_bp=132, y_bp=227, clicked_word="prose")
+            self.assertTrue(anchor["direct_editable"], anchor)
+            self.assertEqual(anchor["tex_snippet"], text)
+            self.assertEqual([line["text"] for line in anchor["pdf_lines"]], list(rows))
+        bridge.extract_page_text.assert_called_once_with(1)
+
+        settle = studio.app_action("turbo_edit_frame", tex_path=source, page=1, byte_offset=0, delete_len=0,
+                                   insert_text="")[1]
+        self.assertEqual([line["text"] for line in settle["text_lines"]], list(rows))
+        self.assertIsNone(settle["band_bp"])
+        self.assertEqual(settle["dpi"], 144)
+
+    def test_live_turbo_band_matches_full_frame_rows(self):
+        if not is_turbo_available():
+            self.skipTest("Ubuntu WSL2 TeXpresso installation is unavailable")
+        source = self.directory / "band.tex"
+        source.write_text("\\documentclass{article}\n\\begin{document}\n" + "Band crop words. " * 300
+                          + "\n\\end{document}\n", encoding="utf-8")
+        session = TurboSession(self.directory, source)
+        self.addCleanup(session.close)
+        full = session.render_page(1, 108, include_text=False)
+        band = session.render_page(1, 108, include_text=False, clip_band_bp=[150, 260])
+        self.assertIsNone(full["band_bp"])
+        self.assertEqual(band["band_bp"], [150.0, 260.0])
+        self.assertAlmostEqual(band["page_height_bp"], full["page_height_bp"])
+        self.assertLess(len(band["png"]), len(full["png"]) / 2)
+        with Image.open(BytesIO(full["png"])) as page, Image.open(BytesIO(band["png"])) as strip:
+            self.assertEqual(strip.size, (page.width, 165))
+            self.assertEqual(strip.tobytes(), page.crop((0, 225, page.width, 390)).tobytes())
+        settle = session.render_page(1, 144)
+        self.assertIsNone(settle["band_bp"])
+        self.assertIn("Band crop words.", " ".join(line["text"] for line in settle["lines"]))
+
+    def test_live_turbo_crash_recovery_stops_orphaned_engine_workers(self):
+        if not is_turbo_available():
+            self.skipTest("Ubuntu WSL2 TeXpresso installation is unavailable")
+        name = f"reap{os.getpid()}x{time.monotonic_ns()}.tex"
+        source = self.directory / name
+        source.write_text("\\documentclass{article}\n\\begin{document}\nReap test words.\n\\end{document}\n",
+                          encoding="utf-8")
+
+        def engines():
+            listing = subprocess.run(("wsl", "-d", "Ubuntu", "--exec", "ps", "-eo", "args"),
+                                     capture_output=True, text=True, timeout=10).stdout
+            return [line for line in listing.splitlines() if line.endswith(name)]
+
+        session = TurboSession(self.directory, source)
+        self.addCleanup(session.close)
+        session.render_page(1, 72)
+        self.assertTrue(engines())
+        # A dead wsl.exe kills the relay but not TeXpresso's typesetting workers.
+        session._process.kill()
+        session._process.wait(timeout=5)
+        self.assertIsNone(session.render_page(1, 72, include_text=False)["band_bp"])
+        session.close()
+        self.assertEqual(engines(), [])
+
+    def test_live_turbo_puff_fast_typing_frames_benchmark(self):
+        puff = Path(r"D:\Projects\Puff")
+        if not is_turbo_available() or not (puff / "main_v2.tex").is_file():
+            self.skipTest("Ubuntu WSL2 TeXpresso installation or the Puff fixture is unavailable")
+        original = puff_fingerprint(puff)
+        self.addCleanup(lambda: self.assertEqual(puff_fingerprint(puff), original))
+        project = self.directory / "puff"
+        shutil.copytree(puff, project, ignore=shutil.ignore_patterns(".git"))
+        source = project / "main_v2.tex"
+        raw = source.read_bytes()
+        offset = raw.index(b"one transition")
+        studio = Studio(self.directory / "studio")
+        self.addCleanup(studio.close)
+
+        def edit(delete, insert, **options):
+            started = time.perf_counter()
+            result = dispatch(studio, "tools/call", {"name": "latex_studio_app_action", "arguments": {
+                "action": "turbo_edit_frame", "tex_path": str(source), "page": 1, "byte_offset": offset,
+                "delete_len": delete, "insert_text": insert, "typing": True, **options,
+            }})
+            self.assertFalse(result.get("isError"), result)
+            frame = result["structuredContent"]
+            self.assertTrue(frame["ok"], frame)
+            return frame, (time.perf_counter() - started) * 1000
+
+        first, _ = edit(0, "")
+        line = next(line for line in first["text_lines"] if "transition" in line["text"])
+        band = [max(0, line["y0_bp"] - 48), line["y1_bp"] + 48]
+        modes = {"full": {"dpi": 144, "include_text": True},
+                 "fast": {"dpi": 108, "include_text": False, "clip_band_bp": band}}
+        samples = {name: {"server": [], "tool": [], "bytes": []} for name in modes}
+        for _ in range(2):  # Warm both paths before measuring.
+            for options in modes.values():
+                edit(0, "x", **options)
+                edit(1, "", **options)
+        for _ in range(6):
+            for name, options in modes.items():
+                for delete, insert in ((0, "x"), (1, "")):
+                    frame, tool_ms = edit(delete, insert, **options)
+                    samples[name]["server"].append(frame["elapsed_ms"])
+                    samples[name]["tool"].append(tool_ms)
+                    samples[name]["bytes"].append(len(frame["png_b64"]))
+                    if name == "fast":
+                        self.assertNotIn("text_lines", frame)
+                        self.assertEqual(frame["dpi"], 108)
+                        self.assertLessEqual(frame["band_bp"][0], band[0])
+                        self.assertGreaterEqual(frame["band_bp"][1], band[1])
+                        with Image.open(BytesIO(base64.b64decode(frame["png_b64"]))) as strip:
+                            strip.verify()
+                    else:
+                        self.assertIsNone(frame["band_bp"])
+                        self.assertTrue(frame["text_lines"])
+        median = {name: {key: statistics.median(values) for key, values in sample.items()}
+                  for name, sample in samples.items()}
+        self.assertLess(median["fast"]["server"], median["full"]["server"])
+        self.assertLess(median["fast"]["bytes"], median["full"]["bytes"] / 3)
+        settle, _ = edit(0, "")
+        self.assertTrue(settle["text_lines"])
+        self.assertIsNone(settle["band_bp"])
+        studio.close()
+        self.assertEqual(source.read_bytes(), raw)
+        print(f"Turbo Puff typing frames (median of 12 warm edits): full 144 DPI + text "
+              f"{median['full']['server']:.1f} ms server / {median['full']['tool']:.1f} ms tool / "
+              f"{median['full']['bytes'] / 1024:.0f} KiB; fast 108 DPI band, no text "
+              f"{median['fast']['server']:.1f} ms server / {median['fast']['tool']:.1f} ms tool / "
+              f"{median['fast']['bytes'] / 1024:.0f} KiB")
 
     def test_live_turbo_native_font_unicode(self):
         if not is_turbo_available():
@@ -414,17 +672,8 @@ class TurboTests(TemporaryCase):
         puff = Path(r"D:\Projects\Puff")
         if not is_turbo_available() or not (puff / "main_v2.tex").is_file():
             self.skipTest("Ubuntu WSL2 TeXpresso installation or the Puff fixture is unavailable")
-
-        def fingerprint():
-            hashes = {}
-            for path in puff.rglob("*"):
-                if path.is_file() and not path.is_symlink():
-                    with path.open("rb") as stream:
-                        hashes[path.relative_to(puff)] = hashlib.file_digest(stream, "sha256").digest()
-            return hashes
-
-        original = fingerprint()
-        self.addCleanup(lambda: self.assertEqual(fingerprint(), original))
+        original = puff_fingerprint(puff)
+        self.addCleanup(lambda: self.assertEqual(puff_fingerprint(puff), original))
         project = self.directory / "puff"
         shutil.copytree(puff, project, ignore=shutil.ignore_patterns(".git"))
         source = project / "main_v2.tex"
@@ -4120,7 +4369,7 @@ class IntegrationTests(TemporaryCase):
                 self.assertEqual(opened["available_tex_files"], [str(main)])
                 self.assertIsNone(opened["active_doc"])
                 self.assertIn("text_layer", replies[6]["result"]["structuredContent"])
-                self.assertEqual(replies[6]["result"]["structuredContent"]["backend_api_version"], 2)
+                self.assertEqual(replies[6]["result"]["structuredContent"]["backend_api_version"], 3)
                 self.assertTrue(replies[7]["result"]["isError"])
                 self.assertTrue(replies[8]["result"]["isError"])
                 html.write_text("<!doctype html><title>Updated UI</title>", encoding="utf-8")
@@ -4147,7 +4396,7 @@ class IntegrationTests(TemporaryCase):
             first = studio.state(since_seq=studio.seq)
             path.write_text("edited source", encoding="utf-8")
             second = studio.state(since_seq=studio.seq)
-        self.assertEqual(first, {"backend_api_version": 2, "changed": False, "state_seq": studio.seq, "stale_source": False,
+        self.assertEqual(first, {"backend_api_version": 3, "changed": False, "state_seq": studio.seq, "stale_source": False,
                                  "build_in_progress": False, "checkpoints_seq": 0,
                                  "checkpoint_head_id": None, "checkpoint_count": 0})
         self.assertTrue(second["stale_source"])
