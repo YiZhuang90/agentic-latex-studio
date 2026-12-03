@@ -280,6 +280,15 @@ class Renderer:
                     retry_file_op(lambda: shutil.copyfile(aux_src, aux))
                 except OSError:
                     pass
+            for included_aux in aux_src.parent.rglob("*.aux"):
+                if included_aux == aux_src or not included_aux.is_file():
+                    continue
+                dest = directory / "aux" / included_aux.relative_to(aux_src.parent)
+                try:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    retry_file_op(lambda: shutil.copyfile(included_aux, dest))
+                except OSError:
+                    pass
             meta_bytes = json.dumps(
                 {"tex_path": str(resolved_tex), "source_root": str(resolved_root)},
                 ensure_ascii=False,

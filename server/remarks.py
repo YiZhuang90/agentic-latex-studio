@@ -8,7 +8,10 @@ import subprocess
 import sys
 import tempfile
 
-from .synctex_engine import _strip_tex_comment, decode_source, is_content_source
+from .synctex_engine import (
+    _format_available_cites, _format_available_labels, _project_files, _strip_tex_comment,
+    decode_source, is_content_source, parse_bib_database, parse_document_labels,
+)
 from .win_proc import retry_file_op
 
 
@@ -692,6 +695,8 @@ def resolve_insert_anchor_info(
     source_sha256: str | None = None,
     source_overrides=None,
     live_word=None,
+    context_before="",
+    context_after="",
 ) -> dict:
     """Resolve right-click PDF coordinates to a source-free insertion anchor."""
     live = {}
@@ -699,6 +704,8 @@ def resolve_insert_anchor_info(
         live["source_overrides"] = source_overrides
     if live_word is not None:
         live["live_word"] = live_word
+    if context_before or context_after:
+        live.update(context_before=context_before, context_after=context_after)
     inv = snapshot.inverse(page, x_bp, y_bp, None, selected_text or "", **live)
     root = Path(project_root).resolve()
     main_path = Path(main_tex_path).resolve()
@@ -734,10 +741,9 @@ def resolve_insert_anchor_info(
         if caret_offset is None or not 0 <= caret_offset <= len(full_text):
             raise ValueError("插入位置超出源码范围")
         inline_offset = caret_offset
-        line = min(max(1, len(lines)), 1 + len(re.findall(r"\r\n?|\n", full_text[:inline_offset])))
 
     # Inline offset: prefer phrase_span end when valid inside target_file
-    p_span = inv.get("phrase_span") or inv.get("edit_span")
+    p_span = inv.get("phrase_span")
     if (
         inline_offset is None
         and raw_file == target_file
@@ -747,7 +753,9 @@ def resolve_insert_anchor_info(
     ):
         inline_offset = int(p_span[1])
 
-    if inline_offset is None:
+    if inline_offset is not None:
+        line = min(max(1, len(lines)), 1 + len(re.findall(r"\r\n?|\n", full_text[:inline_offset])))
+    else:
         # Compute end of target line (before any inline % comment)
         offsets = [0]
         for ln in full_text.splitlines(keepends=True):
@@ -771,6 +779,14 @@ def resolve_insert_anchor_info(
         preview_src = "…" + preview_src[-20:].lstrip()
     anchor_preview = f"“{preview_src}” 后" if preview_src else "当前段落后"
 
+    project_tex = list(_project_files(root, {".tex", ".ltx"}))
+    index = getattr(snapshot, "index", None)
+    directory = getattr(index, "directory", None)
+    bib_map = parse_bib_database(root, directory, main_tex=main_path, project_tex=project_tex,
+                                 source_overrides=source_overrides)
+    label_map = parse_document_labels(root, directory, main_tex=main_path, project_tex=project_tex,
+                                      source_overrides=source_overrides)
+
     return {
         "file": str(target_file),
         "line": line,
@@ -778,8 +794,8 @@ def resolve_insert_anchor_info(
         "inline_char_offset": inline_offset,
         "source_sha256": hashlib.sha256(raw).hexdigest(),
         "block_after_line": block_after_line,
-        "available_cites": inv.get("available_cites") or [],
-        "available_labels": inv.get("available_labels") or [],
+        "available_cites": _format_available_cites(bib_map, limit=len(bib_map)),
+        "available_labels": _format_available_labels(label_map, limit=len(label_map)),
         "math_macros": inv.get("math_macros") or {},
         "available_figures": list_project_figures(root, main_path),
     }
@@ -868,17 +884,35 @@ def plan_insert_at_anchor(
     raw = overrides[target] if target in overrides else retry_file_op(target.read_bytes)
     text, encoding = decode_source(raw)
     eol = "\r\n" if "\r\n" in text else "\n"
-    trailing_nl = text.endswith("\n")
     lines = text.splitlines()
+
+    # A live caret can be inside a word. Split blocks at its nearest word edge.
+    split = None
+    if insert_kind in ("remark", "display_math") and inline_char_offset is not None and 0 < inline_char_offset < len(text):
+        pos = inline_char_offset
+        start = text.rfind("\n", 0, pos) + 1
+        end = text.find("\n", pos)
+        end = len(text) if end < 0 else end
+        row = text[start:end].rstrip("\r")
+        code_end = start + len(_strip_tex_comment(row).rstrip())
+        if start < pos < code_end:
+            if re.match(r"\w\w", text[pos - 1:pos + 1]):
+                left = re.search(r"\w+$", text[start:pos]).start() + start
+                right = pos + re.match(r"\w+", text[pos:code_end]).end()
+                pos = left if pos - left < right - pos else right
+            if text[start:pos].strip() and text[pos:code_end].strip():
+                split = (text[:pos].rstrip(" \t"), text[pos:].lstrip(" \t"))
 
     if insert_kind == "remark":
         rem_text = payload.get("text", "") if isinstance(payload, dict) else str(payload or "")
         cleaned = " ".join(str(rem_text).splitlines()).strip()
         if not cleaned:
             raise ValueError("请输入备注内容")
+        if split:
+            return {target: eol.join((split[0], f"% {cleaned}", split[1])).encode(encoding)}
         ins_line = max(1, min(len(lines), int(line))) if lines else 1
         lines.insert(ins_line, f"% {cleaned}")
-        updated = eol.join(lines) + (eol if trailing_nl or True else "")
+        updated = eol.join(lines) + eol
         return {target: updated.encode(encoding)}
 
     if insert_kind in ("cite", "ref", "inline_math"):
@@ -917,13 +951,15 @@ def plan_insert_at_anchor(
             body = body[1:-1].strip()
         elif body.startswith(r"\[") and body.endswith(r"\]") and len(body) > 4:
             body = body[2:-2].strip()
-        block_lines = ["", r"\begin{equation}", f"  {body}"]
+        block_lines = [r"\begin{equation}", f"  {body}"]
         if label:
             block_lines.append(f"  \\label{{{label}}}")
-        block_lines.extend([r"\end{equation}", ""])
+        block_lines.append(r"\end{equation}")
+        if split:
+            return {target: eol.join((split[0], *block_lines, split[1])).encode(encoding)}
         ins_after = max(1, min(len(lines), int(block_after_line or line))) if lines else 0
-        lines[ins_after:ins_after] = block_lines
-        updated = eol.join(lines) + (eol if trailing_nl or True else "")
+        lines[ins_after:ins_after] = ["", *block_lines, ""]
+        updated = eol.join(lines) + eol
         return {target: updated.encode(encoding)}
 
     if insert_kind == "figure":
@@ -948,7 +984,7 @@ def plan_insert_at_anchor(
         block_lines.extend([r"\end{figure}", ""])
         ins_after = max(1, min(len(lines), int(block_after_line or line))) if lines else 0
         lines[ins_after:ins_after] = block_lines
-        updated = eol.join(lines) + (eol if trailing_nl or True else "")
+        updated = eol.join(lines) + eol
         if main_path == target:
             return {target: _with_graphicx(updated).encode(encoding)}
         main_raw = overrides[main_path] if main_path in overrides else retry_file_op(main_path.read_bytes)

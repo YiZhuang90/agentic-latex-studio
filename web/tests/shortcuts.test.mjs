@@ -9,7 +9,7 @@ test("every advertised shortcut resolves with Ctrl and Cmd", () => {
       for (const [action, , chords] of rows) {
         for (const chord of chords) {
           const key = chord.at(-1).replace("−", "-");
-          assert.equal(getShortcut({ [mod]: true, key, shiftKey: chord[0] === "Shift" }), action);
+          assert.equal(getShortcut({ [mod]: true, key, shiftKey: chord.includes("Shift"), altKey: chord.includes("Alt") }), action);
         }
       }
     }
@@ -23,6 +23,7 @@ test("modified chords distinguish academic actions from native copy and ignore I
   assert.equal(getShortcut({ ctrlKey: true, key: "u", isComposing: true }), undefined);
   assert.equal(getShortcut({ ctrlKey: true, key: "u", defaultPrevented: true }), undefined);
   assert.equal(getShortcut({ ctrlKey: true, key: "u", altKey: true }), undefined);
+  assert.equal(getShortcut({ ctrlKey: true, key: "0", altKey: true }), "body");
   assert.equal(getShortcut({ key: "u" }), undefined);
 });
 

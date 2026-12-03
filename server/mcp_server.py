@@ -29,7 +29,7 @@ from server.exporter import (
     default_export_path, export_arxiv_zip, export_diff_pdf, export_pdf,
     export_source_zip, normal_build_dir_for, pick_save_path, reveal_in_explorer,
 )
-from server.figures import locate_rendered_figures, scan_includegraphics, update_figure_in_tex
+from server.figures import edit_figure_bytes, locate_rendered_figures, scan_includegraphics
 from server.layout_guard import alert_delta, analyze_layout
 from server.projects import (
     ProjectRegistry, data_dir, detect_active_agy_workspace, find_project_root,
@@ -44,7 +44,9 @@ from server.remarks import (
 )
 from server.renderer import Renderer
 from server.superpowers import TITLES, SuperpowerEngine, manuscript_sources
-from server.synctex_engine import decode_source, is_content_source, resolve_paragraph_edit_anchor, turbo_word_at, utf8_byte_span
+from server.synctex_engine import (
+    _strip_tex_comment, decode_source, is_content_source, resolve_paragraph_edit_anchor, turbo_word_at, utf8_byte_span,
+)
 from server.turbo_bridge import TurboError, TurboSession, is_turbo_available, normalize_text_lines
 from server.win_proc import Cancelled, retry_file_op
 
@@ -716,6 +718,52 @@ class Studio:
             self._turbo_writes[path] = TurboWrite(main, disk, updated, first_revision, timer)
             timer.start()
 
+    def _edit_source(self, main, path):
+        disk = path.read_bytes()
+        pending = self._turbo_writes.get(path)
+        if pending and (pending.main != main or pending.expected != disk):
+            raise ValueError("Source changed on disk. Select the text again.")
+        return disk, pending.content if pending else disk
+
+    def _can_turbo_action(self, record, mode, paths):
+        return (mode == "normal" and record.snapshots.get("normal") and is_turbo_available()
+                and all(path.suffix.lower() == ".tex" for path in paths))
+
+    def _commit_turbo_sources(self, main, root, page, started, disk, live, changes, *, asset=None):
+        record = self.documents[main]
+        session = None
+        synced = []
+        try:
+            for content in changes.values():
+                content.decode("utf-8")
+            session = self._turbo_session(root, main)
+            session.sync_project_tex(self._turbo_writes.keys())
+            self._stage_turbo_asset(session, root, main, asset)
+            for path, content in changes.items():
+                session.sync_full_tex(path.relative_to(root).as_posix(), content)
+                synced.append(path)
+            frame = self._render_turbo_frame(main, session, page, 144, started, record.snapshots["normal"])
+        except (OSError, TurboError, UnicodeDecodeError):
+            for path in synced:
+                try:
+                    session.sync_full_tex(path.relative_to(root).as_posix(), live[path])
+                except TurboError:
+                    break
+            return None
+        self._turbo_revision += 1
+        for path, content in changes.items():
+            self._queue_turbo_write(main, path, disk[path], content)
+        self._record_edit(main, {path: (live[path], content) for path, content in changes.items()}, page)
+        return {**frame, **self._history_state(record), "turbo_revision": self._turbo_revision}
+
+    @staticmethod
+    def _stage_turbo_asset(session, root, main, asset):
+        if asset:
+            for candidate in (main.parent / asset, root / asset):
+                if candidate.resolve().is_relative_to(root) and candidate.is_file():
+                    session.stage_asset(candidate)
+                    break
+
     def _turbo_session(self, root, main):
         session = self._turbo_sessions.get(main)
         if session is None:
@@ -744,51 +792,29 @@ class Studio:
                 **({"text_lines": lines} if include_text else {}), **timing,
                 "elapsed_ms": round((time.perf_counter() - started) * 1000, 3)}
 
-    def _action_turbo_insert(self, main, root, target, page, mode, sha, options):
+    def _action_turbo_insert(self, main, root, target, page, mode, sha, options, show):
         record = self.documents.setdefault(main, Document())
-        if (mode != "normal" or record.show_remarks or target.suffix.lower() != ".tex"
-                or not record.snapshots.get("normal") or not is_turbo_available()):
+        if not self._can_turbo_action(record, mode, (target, main)):
             return None
         started = time.perf_counter()
-        disk = {path: path.read_bytes() for path in (target, main)}
-        live = dict(disk)
-        for path in disk:
-            if pending := self._turbo_writes.get(path):
-                if pending.main != main or pending.expected != disk[path]:
-                    raise ValueError("Source changed before insertion. Select the insertion point again.")
-                live[path] = pending.content
+        disk, live = {}, {}
+        for path in dict.fromkeys((target, main)):
+            disk[path], live[path] = self._edit_source(main, path)
         if sha is not None and hashlib.sha256(live[target]).hexdigest() != sha:
             raise ValueError("源码文件已在外部发生变动，请重新定位插入位置")
         changes = plan_insert_at_anchor(target, main, root, source_overrides=live, **options)
-        try:
-            for content in changes.values():
-                content.decode("utf-8")
-            session = self._turbo_session(root, main)
-            session.sync_project_tex(self._turbo_writes.keys())
-            if options["insert_kind"] == "figure":
-                payload = options["payload"]
-                image = payload.get("path") or payload.get("figure_path") or payload.get("file")
-                for asset in (main.parent / image, root / image):
-                    if asset.resolve().is_relative_to(root) and asset.is_file():
-                        session.stage_asset(asset)
-                        break
-            for path, content in changes.items():
-                session.sync_full_tex(path.relative_to(root).as_posix(), content)
-        except (OSError, TurboError, UnicodeDecodeError):
-            return None
-        self._turbo_revision += 1
-        for path, content in changes.items():
-            self._queue_turbo_write(main, path, disk[path], content)
-        self._record_edit(main, {path: (live[path], content) for path, content in changes.items()}, page)
-        try:
-            frame = self._render_turbo_frame(main, session, page, 144, started, record.snapshots["normal"])
-            return {**frame, "source_sha256": hashlib.sha256(changes[target]).hexdigest()}
-        except TurboError:
-            self._flush_turbo_writes(main)
-            self.build(main, wait=False, use_fmt=True, activate=False, origin="app")
-            return self.state(tex_path=main, override_path=True, include_text_layer=True)
+        payload = options["payload"] if options["insert_kind"] == "figure" else {}
+        asset = payload.get("path") or payload.get("figure_path") or payload.get("file")
+        frame = self._interactive_turbo_sources(main, root, page, started, disk, live, changes, show, asset=asset)
+        return {**frame, "source_sha256": hashlib.sha256(changes[target]).hexdigest()} if frame else None
 
-    def _action_turbo_remarks(self, main, root, page, mode, show, edit=None):
+    def _interactive_turbo_sources(self, main, root, page, started, disk, live, changes, show, *, asset=None):
+        record = self.documents[main]
+        if show or record.show_remarks:
+            return self._action_turbo_remarks(main, root, page, "normal", show, changes=changes, asset=asset)
+        return self._commit_turbo_sources(main, root, page, started, disk, live, changes, asset=asset)
+
+    def _action_turbo_remarks(self, main, root, page, mode, show, edit=None, *, changes=None, asset=None):
         record = self.documents.setdefault(main, Document())
         build_id = record.snapshots.get("normal")
         if mode != "normal" or not build_id or not is_turbo_available():
@@ -799,24 +825,21 @@ class Studio:
                              if path != main and path.is_relative_to(root) and path.suffix.lower() == ".tex"
                              and path.is_file() and is_content_source(path))]
             clean, disk_sources, instrumented, remarks = {}, {}, {}, []
+            changes = dict(changes or {})
             session = None
-            saved = False
+            before = {}
             try:
                 session = self._turbo_session(root, main)
                 session.sync_project_tex(self._turbo_writes.keys())
-                for path in dict.fromkeys([*(paths if show else ()), *record.turbo_notes, *([edit[0]] if edit else [])]):
-                    pending = self._turbo_writes.get(path)
-                    disk = path.read_bytes()
-                    if pending and (pending.main != main or pending.expected != disk):
-                        raise ValueError("Source changed on disk before the Turbo edit could be saved")
-                    disk_sources[path] = disk
-                    clean[path] = pending.content if pending else disk
+                for path in dict.fromkeys([*(paths if show else ()), *record.turbo_notes, *changes, *([edit[0]] if edit else [])]):
+                    disk_sources[path], clean[path] = self._edit_source(main, path)
                 if edit:
                     target, line, new_text = edit
-                    before = clean[target]
-                    updated = edit_remark_bytes(before, line, new_text)
-                    updated.decode("utf-8")
-                    clean[target] = updated
+                    changes[target] = edit_remark_bytes(clean[target], line, new_text)
+                for content in changes.values():
+                    content.decode("utf-8")
+                before = dict(clean)
+                clean.update(changes)
                 if show:
                     for path, raw in reversed(tuple(clean.items())):
                         source, _ = decode_source(raw)
@@ -828,24 +851,21 @@ class Studio:
                             instrumented[path] = note_tex.encode("utf-8")
                         remarks.extend(meta)
                 # Restore sources whose final remark was removed, or when hiding all remarks.
-                for path in record.turbo_notes.keys() | instrumented.keys() | ({target} if edit else set()):
+                self._stage_turbo_asset(session, root, main, asset)
+                for path in record.turbo_notes.keys() | instrumented.keys() | changes.keys():
                     session.sync_full_tex(path.relative_to(root).as_posix(), instrumented.get(path, clean[path]))
-                self._turbo_revision += 1
-                if edit:
-                    self._queue_turbo_write(main, target, disk_sources[target], updated)
-                    self._record_edit(main, {target: (before, updated)}, page)
-                    saved = True
                 frame = self._render_turbo_frame(main, session, page, 144, started, build_id)
+                self._turbo_revision += 1
+                if changes:
+                    for path, updated in changes.items():
+                        self._queue_turbo_write(main, path, disk_sources[path], updated)
+                    self._record_edit(main, {path: (before[path], updated) for path, updated in changes.items()}, page)
             except (OSError, TurboError, UnicodeDecodeError):
-                for path, raw in clean.items():
-                    if session and path.is_file():
-                        session.sync_full_tex(path.relative_to(root).as_posix(), raw)
-                record.turbo_notes = {}
-                record.turbo_remarks = False
-                if saved:
-                    record.show_remarks = show
-                    self.build(main, wait=False, use_fmt=True, show_remarks=show, activate=False, origin="app")
-                    return self.state(tex_path=main, override_path=True, include_text_layer=True)
+                for path, raw in before.items():
+                    try:
+                        session.sync_full_tex(path.relative_to(root).as_posix(), record.turbo_notes.get(path, raw))
+                    except TurboError:
+                        break
                 return None
             located = locate_turbo_remarks(frame["text_lines"], remarks, page)
             with self.lock:
@@ -858,7 +878,8 @@ class Studio:
                 record.remarks_count = len(remarks) if show else self._count_remarks(main)
                 record.rendered_remarks = [r for r in record.rendered_remarks if r["page"] != page] + located if show else []
                 self.seq += 1
-            return {**frame, "show_remarks": show, "rendered_remarks": record.rendered_remarks,
+            return {**frame, **self._history_state(record), "turbo_revision": self._turbo_revision,
+                    "show_remarks": show, "rendered_remarks": record.rendered_remarks,
                     "remarks_count": record.remarks_count, "state_seq": self.seq,
                     "elapsed_ms": round((time.perf_counter() - started) * 1000, 3)}
 
@@ -1147,8 +1168,15 @@ class Studio:
             except Exception:
                 record.rendered_figures[effective_mode] = []
         rendered_figs = list(record.rendered_figures.get(effective_mode, ())) if effective_mode in ("normal", "notes") else []
+        pending = self._turbo_writes.get(path)
+        raw = read(path)
+        source, _ = decode_source(pending.content if pending and pending.expected == raw else raw)
+        preamble = "\n".join(map(_strip_tex_comment, source.splitlines()))
+        document_class = re.search(r"\\documentclass\s*(?:\[([^\]]*)\]\s*)?\{\s*([^\s{}]+)\s*\}", preamble)
         return {
-            "tex_path": str(path), "doc_mode": mode,
+            "tex_path": str(path), "doc_mode": mode, "document_class": document_class[2] if document_class else "",
+            "document_class_options": [option.strip() for option in document_class[1].split(",")]
+            if document_class and document_class[1] else [],
             "normal_build_id": record.snapshots.get("normal") if self.snapshot_for(path, "normal") else None,
             "diff_build_id": record.snapshots.get("diff") if self.snapshot_for(path, "diff") else None,
             "build_id": snapshot.build_id if snapshot else None,
@@ -2021,19 +2049,19 @@ class Studio:
         "tex_path": STRING, "target_file": STRING, "source_sha256": STRING,
         "edit_span": prop("array", minItems=2, maxItems=2, items=prop("integer", minimum=0)),
         "original_snippet": STRING, "replacement": STRING,
-        "show_remarks": prop("boolean"), "page": INDEX,
+        "show_remarks": prop("boolean"), "page": INDEX, "doc_mode": choice("normal", "diff"),
     }, ("tex_path", "target_file", "source_sha256", "edit_span", "original_snippet", "replacement"), app=True)
     def direct_edit(self, tex_path, target_file, source_sha256, edit_span, original_snippet, replacement,
-                    show_remarks=None, page=None):
+                    show_remarks=None, page=None, doc_mode=None):
         started = time.perf_counter()
         main_path = self.current_path(tex_path)
+        root = (find_project_root(main_path) or main_path.parent).resolve()
         with self.build_submission, self._turbo_lock:
-            self._flush_turbo_writes(main_path)
             file_path = Path(target_file).resolve()
             if (not file_path.is_relative_to(main_path.parent.resolve()) or not file_path.is_file()
                     or file_path.suffix.lower() not in (".tex", ".ltx", ".bib") or not is_content_source(file_path)):
                 raise ValueError("只能直接修改主文档目录内的 LaTeX 源码文件")
-            raw = file_path.read_bytes()
+            disk, raw = self._edit_source(main_path, file_path)
             if hashlib.sha256(raw).hexdigest() != source_sha256:
                 raise ValueError("源码文件已在外部发生变动，请重新选中后再修改")
             decoded, encoding = decode_source(raw)
@@ -2062,7 +2090,7 @@ class Studio:
                 preamble_delta = len(new_decoded) - before_len
             elif r"\sout{" in normalized or r"\textcolor{" in normalized or r"\color{" in normalized:
                 try:
-                    main_raw = main_path.read_bytes()
+                    main_disk, main_raw = self._edit_source(main_path, main_path)
                     main_decoded, main_enc = decode_source(main_raw)
                     updated_main_decoded, preamble_changed = _ensure_preamble_packages(main_decoded, normalized)
                     if preamble_changed:
@@ -2074,8 +2102,23 @@ class Studio:
             except UnicodeEncodeError as exc:
                 raise ValueError("替换文本包含源码编码无法保存的字符") from exc
             with self.lock:
-                record = self.documents.get(main_path)
-                dependencies = tuple(record.dependencies.get("normal", ())) if record else ()
+                record = self.documents.setdefault(main_path, Document())
+                dependencies = tuple(record.dependencies.get("normal", ()))
+                want_rem = record.show_remarks if show_remarks is None else bool(show_remarks)
+                mode = doc_mode or (self.mode if self.active == main_path else "normal")
+            new_start = start + preamble_delta
+            metadata = {"source_sha256": hashlib.sha256(updated).hexdigest(),
+                        "edit_span": [new_start, new_start + len(normalized)]}
+            if self._can_turbo_action(record, mode, (file_path, main_path)):
+                disk_sources, live, changes = {file_path: disk}, {file_path: raw}, {file_path: updated}
+                if main_preamble_update:
+                    disk_sources[main_path] = main_disk
+                    live[main_path], changes[main_path] = main_preamble_update
+                frame = self._interactive_turbo_sources(main_path, root, page or 1, started, disk_sources,
+                                                        live, changes, want_rem)
+                if frame is not None:
+                    return "已保存修改并更新 PDF", {**frame, **metadata}
+            self._flush_turbo_writes(main_path)
             checkpoint_files = (*dependencies, file_path, *((main_path,) if main_preamble_update else ()))
             self.checkpoints.record(main_path, checkpoint_files, origin="auto")
             edit_files = (file_path, main_path) if main_preamble_update else (file_path,)
@@ -2096,9 +2139,7 @@ class Studio:
         else:
             self.build(main_path, origin="app", note="直接改稿", wait=False)
         doc_payload = self.public_doc(main_path, "normal")
-        new_start = start + preamble_delta
-        doc_payload["source_sha256"] = hashlib.sha256(updated).hexdigest()
-        doc_payload["edit_span"] = [new_start, new_start + len(normalized)]
+        doc_payload.update(metadata)
         doc_payload["state"] = self.state(tex_path=main_path, override_path=True, include_text_layer=True)
         doc_payload["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 3)
         return "已保存修改并更新 PDF", doc_payload
@@ -2495,6 +2536,8 @@ class Studio:
         "y_bp": NUMBER,
         "selected_text": STRING,
         "clicked_word": STRING,
+        "context_before": STRING,
+        "context_after": STRING,
         "inline_char_offset": prop("integer", minimum=0),
         "block_after_line": prop("integer", minimum=1),
         "insert_kind": choice("cite", "ref", "inline_math", "display_math", "figure", "remark"),
@@ -2527,6 +2570,8 @@ class Studio:
         y_bp=None,
         selected_text="",
         clicked_word="",
+        context_before="",
+        context_after="",
         inline_char_offset=None,
         block_after_line=None,
         insert_kind=None,
@@ -2549,7 +2594,7 @@ class Studio:
             status = {"turbo_available": available, "turbo_active": available and self._turbo_active(path)}
             if error := self._turbo_write_errors.get(path):
                 status["source_write_error"] = error
-            return "TeXpresso Turbo status", status
+            return "Instant Engine status", status
         if action == "turbo_prepare":
             available = is_turbo_available()
             active = False
@@ -2563,11 +2608,11 @@ class Studio:
                         active = session.active
                     except TurboError:
                         pass  # The edit request can still start or reconnect the engine.
-            return "TeXpresso Turbo preparation", {"turbo_available": available, "turbo_active": active}
+            return "Instant Engine preparation", {"turbo_available": available, "turbo_active": active}
         if action == "turbo_edit_frame":
             frame = self._turbo_edit_frame(tex_path, page, byte_offset, delete_len, insert_text, dpi, include_text,
                                            char_span, file, source_sha256, typing, clip_band_bp, flush_source)
-            return ("TeXpresso Turbo frame" if frame["ok"] else "TeXpresso Turbo frame unavailable"), frame
+            return ("Instant Engine frame" if frame["ok"] else "Instant Engine frame unavailable"), frame
         path = self.current_path(tex_path)
         project_root = (find_project_root(path) or path.parent).resolve()
         mode = doc_mode or (self.mode if path == self.active else "normal")
@@ -2654,10 +2699,11 @@ class Studio:
             with self._turbo_lock:
                 pending, live_lines = self._lookup_preview(path, snapshot, page)
                 anchor = resolve_insert_anchor_info(
-                    snapshot, int(page), float(x_bp), float(y_bp), selected_text or "", project_root, path,
+                    snapshot, int(page), float(x_bp), float(y_bp), selected_text or clicked_word, project_root, path,
                     caret_file=file, caret_offset=inline_char_offset, source_sha256=source_sha256,
                     source_overrides=pending,
                     live_word=turbo_word_at(live_lines, x_bp, y_bp) if live_lines is not None else None,
+                    context_before=context_before, context_after=context_after,
                 )
             return "已解析插入锚点", anchor
 
@@ -2691,13 +2737,40 @@ class Studio:
             if line is None:
                 raise ValueError("调整图像必须提供 line")
             target = Path(file).resolve() if file else path
-            if not target.is_relative_to(project_root) or not target.is_file():
+            if (not target.is_relative_to(project_root) or not target.is_file()
+                    or target.suffix.lower() not in (".tex", ".ltx") or not is_content_source(target)):
                 raise ValueError("只能修改项目内的 LaTeX 源码图像")
             with self.build_submission, self._turbo_lock:
+                started = time.perf_counter()
+                record = self.documents.setdefault(path, Document())
+                want_rem = record.show_remarks if show_remarks is None else bool(show_remarks)
+                disk, live = self._edit_source(path, target)
+                updated = edit_figure_bytes(live, line, new_width_ratio=new_width_ratio, new_path=new_path)
+                if self._can_turbo_action(record, mode, (target, path)):
+                    frame = self._interactive_turbo_sources(path, project_root, page or 1, started, {target: disk},
+                                                            {target: live}, {target: updated}, want_rem,
+                                                            asset=new_path.strip() if new_path else None)
+                    if frame is not None:
+                        with self.lock:
+                            for figures in record.rendered_figures.values():
+                                for figure in figures:
+                                    if Path(figure["file"]) != target or figure["line"] != line:
+                                        continue
+                                    if new_path and new_path.strip():
+                                        figure["path"] = new_path.strip()
+                                    if new_width_ratio is not None:
+                                        ratio = round(max(0.15, min(1.0, new_width_ratio)), 2)
+                                        x0, y0, x1, y1 = figure["box_bp"]
+                                        scale = ratio / figure["current_ratio"]
+                                        extra = (x1 - x0) * (scale - 1) / 2
+                                        figure.update(current_ratio=ratio, width_value=ratio,
+                                                      box_bp=[x0 - extra, y0, x1 + extra, y0 + (y1 - y0) * scale])
+                            frame["rendered_figures"] = list(record.rendered_figures.get("normal", []))
+                        return "图像已更新", frame
                 self._flush_turbo_writes(path)
                 self.checkpoints.record(path, (target,), origin="auto")
                 with self._capture_disk_edit(path, (target,), page):
-                    update_figure_in_tex(target, int(line), new_width_ratio=new_width_ratio, new_path=new_path)
+                    self._replace_edit_bytes(target, live, updated)
                 self.checkpoints.record(path, (target,), origin="app", label="调整图像尺寸或路径")
             with self.lock:
                 record = self.documents.setdefault(path, Document())
@@ -2720,10 +2793,11 @@ class Studio:
             options = dict(line=int(line), insert_kind=insert_kind, payload=payload,
                            inline_char_offset=inline_char_offset, block_after_line=block_after_line)
             with self.build_submission, self._turbo_lock:
-                if not show_remarks and insert_kind != "remark":
-                    frame = self._action_turbo_insert(path, project_root, target, page or 1, mode, source_sha256, options)
-                    if frame is not None:
-                        return f"已插入{labels.get(insert_kind, '内容')}", frame
+                record = self.documents.setdefault(path, Document())
+                want_rem = (record.show_remarks or insert_kind == "remark") if show_remarks is None else show_remarks
+                frame = self._action_turbo_insert(path, project_root, target, page or 1, mode, source_sha256, options, want_rem)
+                if frame is not None:
+                    return f"已插入{labels.get(insert_kind, '内容')}", frame
                 self._flush_turbo_writes(path)
                 if source_sha256 is not None and hashlib.sha256(read(target)).hexdigest() != source_sha256:
                     raise ValueError("源码文件已在外部发生变动，请重新定位插入位置")

@@ -1,3 +1,6 @@
+export const headingLevels = ["body", "h1", "h2", "h3"] as const;
+export type HeadingLevel = (typeof headingLevels)[number];
+
 export const shortcutGroups = [
   ["编辑与格式", [
     ["undo", "撤销", [["Z"]]],
@@ -5,6 +8,10 @@ export const shortcutGroups = [
     ["bold", "加粗", [["B"]]],
     ["italic", "斜体", [["I"]]],
     ["underline", "下划线", [["U"]]],
+    ["body", "正文", [["Alt", "0"]]],
+    ["h1", "H1", [["Alt", "1"]]],
+    ["h2", "H2", [["Alt", "2"]]],
+    ["h3", "H3", [["Alt", "3"]]],
     ["cut", "剪切", [["X"]]],
     ["copy", "复制", [["C"]]],
   ]],
@@ -36,8 +43,9 @@ type ShortcutEvent = Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "shiftK
 
 export function getShortcut(event: ShortcutEvent): Shortcut | undefined {
   const mod = event.ctrlKey || event.metaKey;
-  if (!mod || event.defaultPrevented || event.altKey || event.isComposing) return;
+  if (!mod || event.defaultPrevented || event.isComposing) return;
   const key = event.key === "-" ? "−" : event.key.toUpperCase();
+  if (event.altKey) return event.shiftKey ? undefined : shortcuts.get(`Alt+${key}`);
   // Shift produces the Plus character on many layouts. The numpad sends it directly.
   const chord = event.shiftKey && key !== "+" && key !== "=" ? `Shift+${key}` : key;
   return shortcuts.get(chord);

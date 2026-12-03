@@ -19,12 +19,23 @@ export function saveLang(lang: Lang): void {
 }
 
 const EN_MAP: Record<string, string> = {
-  "检测到后端服务需要重载。请在 Plugins Manager 中关闭并重新开启 latex-studio 插件，以启用 Turbo 撤销及其他新功能。":
-    "The backend needs to reload. Turn the latex-studio plugin off and back on in Plugins Manager to enable Turbo undo and the other new features.",
+  "检测到后端服务需要重载。请在 Plugins Manager 中关闭并重新开启 latex-studio 插件，以启用极速实时引擎的撤销及其他新功能。":
+    "The backend needs to reload. Turn the latex-studio plugin off and back on in Plugins Manager to enable Instant Engine undo and the other new features.",
   "设置": "Settings",
   "设置 (Ctrl+,)": "Settings (Ctrl+,)",
   "关闭": "Close",
   "通用": "General",
+  "目标期刊": "Target Journal",
+  "当前稿件模板检测": "Detected Manuscript Class",
+  "目标期刊模板检索": "Search Journal Templates",
+  "未检测到文档类": "No document class detected",
+  "没有匹配的期刊模板": "No matching journal templates",
+  "请求 AI 适配此模板": "Ask Agent to Adapt Template",
+  "已发送给 Agent": "Sent to Agent",
+  "已复制模板要求": "Template specification copied",
+  "单栏": "Single column",
+  "双栏": "Two columns",
+  "依模板选项而定": "Depends on template options",
   "快捷键": "Shortcuts",
   "反馈与关于": "Feedback & About",
   "界面语言": "Interface Language",
@@ -41,6 +52,7 @@ const EN_MAP: Record<string, string> = {
   "加粗": "Bold",
   "斜体": "Italic",
   "下划线": "Underline",
+  "正文": "Body",
   "剪切": "Cut",
   "保存并编译": "Save & Compile",
   "在 PDF 中查找": "Find in PDF",
@@ -61,7 +73,7 @@ const EN_MAP: Record<string, string> = {
   "复制失败": "Copy failed",
   // Header & navigation
   "选择项目 .tex 文件": "Select project .tex file",
-  "Turbo 实时引擎已启用": "Turbo live engine active",
+  "极速实时引擎": "Instant Engine",
   "已撤销": "Undone",
   "已重做": "Redone",
   "没有可撤销的记录": "Nothing to undo",
@@ -139,7 +151,6 @@ const EN_MAP: Record<string, string> = {
   "符号一致": "Symbols",
   "量纲一致": "Dimensions",
   "投稿门禁": "Submission Gate",
-  "目标期刊": "Target Journal",
   "如 JFM Rapids、PRL、Nature（可留空）": "e.g. JFM Rapids, PRL, Nature (optional)",
   "运行投稿前门禁核查": "Run Submission Gate",
   "引文检索与核验": "Citations & Verification",

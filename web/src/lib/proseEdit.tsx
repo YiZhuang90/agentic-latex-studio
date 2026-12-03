@@ -15,6 +15,7 @@ import { Input } from "../components/ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../components/ui/tooltip";
 import type { Anchor, CiteOption, LabelCategory, LabelOption, ParagraphEditAnchor, PdfLineMetric, RefItem, Size } from "./contracts";
 import type { Lang } from "./i18n";
+import { headingLevels, type HeadingLevel } from "./shortcuts";
 import { CitationEditor, renderMathPreviewHtml, VisualMathEditor } from "./mathEdit";
 import { useViewportSafe } from "./safeViewport";
 import { cn } from "./utils";
@@ -85,6 +86,20 @@ interface PhraseStyle {
 
 export type ProseFormat = "bold" | "italic" | "underline";
 type FormatAction = ProseFormat | "strike" | "clear" | { color: string };
+
+const headingCommands = { body: "", h1: "section", h2: "subsection", h3: "subsubsection" } as const;
+
+export function headingEdit(anchor: Anchor, level: HeadingLevel): DirectEditSavePayload | undefined {
+  const command = headingCommands[level];
+  const current = anchor.heading;
+  if (current) {
+    if (command === current.command) return;
+    return { replacement: command ? `\\${command}${current.tex.slice(current.command.length + 1)}` : current.body,
+      overrideSpan: current.span, overrideOriginal: current.tex };
+  }
+  const phrase = anchor.phrase_tex ?? anchor.tex_snippet;
+  if (command && phrase.trim()) return { replacement: phrase.replace(/\S[\s\S]*\S|\S/, text => `\\${command}{${text}}`) };
+}
 
 function applyPhraseStyles(
   inner: string,
@@ -847,8 +862,20 @@ export function ProseFormatPill({
     <div
       role="toolbar"
       aria-label={lang === "en" ? "Text formatting" : "文本样式"}
-      className="flex items-center gap-1"
+      className="flex flex-wrap items-center gap-1"
     >
+      <div role="group" aria-label={lang === "en" ? "Heading level" : "标题级别"} className="inline-flex gap-0.5">
+        {headingLevels.map(level => (
+          <button key={level} type="button" disabled={disabled}
+            aria-pressed={headingCommands[level] === (anchor.heading?.command ?? "")}
+            className={cn(styleBtnCls(headingCommands[level] === (anchor.heading?.command ?? "")), "w-auto px-1")}
+            onMouseDown={event => event.preventDefault()}
+            onClick={() => { const edit = headingEdit(anchor, level); if (edit) onSave(edit); }}>
+            {level === "body" ? (lang === "en" ? "Body" : "正文") : level.toUpperCase()}
+          </button>
+        ))}
+      </div>
+      <span aria-hidden className="mx-0.5 h-3.5 w-px bg-border/80" />
       <div className="inline-flex items-center gap-0.5">
         {fmtButtons.map(([act, label, active, Icon]) => (
           <Tooltip key={act}>

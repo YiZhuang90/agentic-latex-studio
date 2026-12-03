@@ -24,7 +24,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./comp
 import type { AgentFixItem, AgyProjectItem, Anchor, Annotation, BBox, CheckpointEntry, CheckpointListResponse, ExportMode, ExportResponse, FixDiagnosticsResponse, Focus, InsertAnchor, InsertKind, LocalReplacementItem, ParagraphEditAnchor, PdfLineMetric, ProjectListResponse, Projection, ProofreadCategory, ProofreadResponse, Rect, RenderedFigure, RenderedRemark, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, TurboEditFrameResponse, WarningItem, Word } from "./lib/contracts";
 import { createTranslator, loadLang, saveLang, SUPERPOWER_DESC_EN, type Lang } from "./lib/i18n";
 import { CitationEditor, VisualMathEditor } from "./lib/mathEdit";
-import { CrossRefEditor, InPlaceParagraphEditor, matchTurboProse, phraseDeletion, phraseFormatEdit, ProseFormatPill, reconcileTurboCaret, turboCursorAt, turboProseDelta, turboProseText, type PdfCaret, type ProseEditorControls, type StageAEdit, type TurboCursor } from "./lib/proseEdit";
+import { CrossRefEditor, headingEdit, InPlaceParagraphEditor, matchTurboProse, phraseDeletion, phraseFormatEdit, ProseFormatPill, reconcileTurboCaret, turboCursorAt, turboProseDelta, turboProseText, type PdfCaret, type ProseEditorControls, type StageAEdit, type TurboCursor } from "./lib/proseEdit";
 import { Scheduler } from "./lib/scheduler";
 import { anchorMarkdown, filename, formatOutline, projectLabel, searchPage } from "./lib/selection";
 import { getShortcut } from "./lib/shortcuts";
@@ -1657,8 +1657,9 @@ function Studio() {
   async function tracedDirectEdit(page: number, reason: string, args: Record<string, unknown>) {
     const started = performance.now();
     try {
-      const result = await scheduler.call<Record<string, unknown>>(tool.directEdit, { page, ...args });
-      traceTurbo("pdflatex", reason, typeof result.elapsed_ms === "number" ? result.elapsed_ms : undefined, started, page);
+      const result = await scheduler.call<TurboEditFrameResponse & Record<string, unknown>>(tool.directEdit, { page, ...args });
+      traceTurbo(result.turbo ? "turbo" : "pdflatex", result.turbo ? "direct edit" : reason, result.elapsed_ms, started, page);
+      if (result.turbo) await presentActionFrame(String(args.tex_path), page, result, false, true);
       return result;
     } catch (error) {
       traceTurbo("pdflatex", error instanceof Error ? error.message : String(error), undefined, started, page);
@@ -1883,7 +1884,7 @@ function Studio() {
       return;
     }
     if (turboEnabled && !anchor.is_math && !anchor.is_citation && !anchor.is_cross_ref && anchor.phrase_byte_span && /\.tex$/i.test(anchor.file)) {
-      const bytes = overrideSpan ? anchor.outer_byte_span : anchor.phrase_byte_span;
+      const bytes = overrideSpan ? (overrideSpan === anchor.style_context?.outer_span ? anchor.outer_byte_span : undefined) : anchor.phrase_byte_span;
       lookupSeq.current++;
       prefetchedParaRef.current = null;
       setGrounded(undefined);
@@ -1965,7 +1966,7 @@ function Studio() {
         }
         const returnedState = extractStudioState(res);
         if (returnedState) publish(returnedState);
-        else await refresh();
+        else if (!res.turbo) await refresh();
         if (mountedPreview && inPlaceSeq.current === previewId) {
           const nextBuildId = returnedState?.active_doc?.build_id ?? latest.current?.active_doc?.build_id ?? null;
           if (nextBuildId && nextBuildId !== fromBuildId) {
@@ -2335,6 +2336,8 @@ function Studio() {
           action: "update_figure",
           file: fig.file,
           line: fig.line,
+          page: fig.page,
+          ...(state?.backend_api_version && state.backend_api_version >= 4 ? { doc_mode: doc.doc_mode } : {}),
           ...(patch.new_width_ratio !== undefined ? { new_width_ratio: patch.new_width_ratio } : {}),
           ...(patch.new_path !== undefined ? { new_path: patch.new_path } : {}),
           show_remarks: showRemarks,
@@ -2354,11 +2357,13 @@ function Studio() {
             setPendingFigureResize(undefined);
           }
         } else {
+          const frame = res as TurboEditFrameResponse;
+          if (frame?.turbo) await presentActionFrame(doc.tex_path, fig.page, frame);
           setPendingFigureResize(undefined);
         }
         setFeedback({
           text: patch.new_path
-            ? "已替换图像并重编。"
+            ? "已替换图像并更新预览。"
             : `已调整图像宽度为 ${Math.round(targetRatio * 100)}%。`,
         });
       } catch (err) {
@@ -2419,17 +2424,17 @@ function Studio() {
       const res = await scheduler.call<TurboEditFrameResponse>(tool.action, { tex_path: doc.tex_path, page, ...(state?.backend_api_version && state.backend_api_version >= 4 ? { doc_mode: doc.doc_mode } : {}), ...args });
       const nextState = extractStudioState(res);
       if (nextState) publish(nextState);
-      else if (res?.turbo) await presentActionFrame(doc.tex_path, page, res);
+      else if (res?.turbo) await presentActionFrame(doc.tex_path, res.page ?? page, res);
       if (okMsg) setFeedback({ text: okMsg });
     });
   }
 
-  async function presentActionFrame(path: string, target: number, frame: TurboEditFrameResponse, paging = false) {
+  async function presentActionFrame(path: string, target: number, frame: TurboEditFrameResponse, paging = false, preserveEditor = false) {
     const current = latest.current;
     const active = current?.active_doc;
     if (!active || active.tex_path !== path || active.doc_mode !== "normal" || (paging && !active.turbo_remarks)) return;
     if (paging && frame.state_seq !== undefined && frame.state_seq < current.state_seq) return;
-    if (!paging) {
+    if (!paging && !preserveEditor) {
       clearTurboPreview();
       setInPlacePara(undefined);
     }
@@ -2438,6 +2443,7 @@ function Studio() {
       undo_count: frame.undo_count, redo_count: frame.redo_count,
       can_undo: !!frame.undo_count, can_redo: !!frame.redo_count,
       show_remarks: show, rendered_remarks: frame.rendered_remarks, remarks_count: frame.remarks_count ?? current.remarks_count,
+      rendered_figures: frame.rendered_figures ?? current.rendered_figures,
       active_doc: { ...active, build_id: frame.build_id ?? active.build_id, show_remarks: show, turbo_remarks: show },
     });
     await presentTurbo(path, target, markTurboEdit(path, target), frame);
@@ -2473,8 +2479,10 @@ function Studio() {
     runActionState("删除备注失败", { action: "delete_remark", file, line, show_remarks: true }, "已删除备注。");
   }
 
-  function openContextMenu(info: { page: number; x_bp: number; y_bp: number; clientX: number; clientY: number }) {
+  function openContextMenu(info: { page: number; x_bp: number; y_bp: number; clientX: number; clientY: number;
+    clicked_word?: string; context_before?: string; context_after?: string }) {
     if (!doc?.build_id || working) return;
+    proseEditor.current?.flush();
     const selectedText = grounded?.selection.text?.trim() || window.getSelection()?.toString().trim() || "";
     const selectedAnchor = grounded && grounded.document === doc.tex_path
       ? { page: grounded.page, selection: grounded.selection, document: grounded.document }
@@ -2485,16 +2493,21 @@ function Studio() {
     setSelectedFigureId(undefined);
     setReplaceFigOpen(false);
     setCtxMenu({ ...info, selectedText, selectedAnchor, status: "resolving" });
-    void scheduler.call<InsertAnchor>(tool.action, {
-      action: "resolve_insert_anchor",
-      tex_path: doc.tex_path,
-      build_id: doc.build_id,
-      page: info.page,
-      x_bp: info.x_bp,
-      y_bp: info.y_bp,
-      ...(selectedText ? { selected_text: selectedText } : {}),
+    void Promise.all([turboChain.current, inPlaceChain.current]).then(() => {
+      const active = latest.current?.active_doc;
+      if (ctxMenuSeq.current !== reqId || active?.tex_path !== doc.tex_path) return;
+      return scheduler.call<InsertAnchor>(tool.action, {
+        action: "resolve_insert_anchor",
+        tex_path: doc.tex_path,
+        build_id: active.build_id ?? doc.build_id,
+        page: info.page,
+        x_bp: info.x_bp,
+        y_bp: info.y_bp,
+        ...(info.clicked_word && { selected_text: info.clicked_word, context_before: info.context_before ?? "",
+          context_after: info.context_after ?? "" }),
+      });
     }).then(anchor => {
-      if (ctxMenuSeq.current !== reqId) return;
+      if (!anchor || ctxMenuSeq.current !== reqId) return;
       setCtxMenu(prev => (prev ? { ...prev, status: "ready", anchor } : prev));
     }).catch(() => {
       if (ctxMenuSeq.current !== reqId) return;
@@ -2582,9 +2595,22 @@ function Studio() {
           source_sha256: live.sha,
           inline_char_offset: live.span[0] + Array.from(normalize(tex.slice(0, offset))).length,
         } : {};
+      const pdfPoint = editor && caret && "pdfCaret" in caret ? caret.pdfCaret : undefined;
+      const line = pdfPoint && editor?.anchor.pdf_lines?.[pdfPoint.lineIdx];
+      const caretHint = line && pdfPoint && !exact.file ? (() => {
+        const chars = Array.from(line.text);
+        const before = chars.slice(0, pdfPoint.charIdx).join("");
+        const after = chars.slice(pdfPoint.charIdx).join("");
+        const left = before.match(/\S+\s*$/)?.[0] ?? "";
+        const right = left && !/\s$/.test(left) ? after.match(/^\S+/)?.[0] ?? "" : "";
+        return { selected_text: (left + right).trim(), context_before: before.slice(0, before.length - left.length),
+          context_after: after.slice(right.length) };
+      })() : {};
       const anchor = await scheduler.call<InsertAnchor>(tool.action, {
         action: "resolve_insert_anchor", tex_path: doc.tex_path, build_id: active.build_id ?? doc.build_id,
-        ...point, ...exact, ...(selected && !editor ? { selected_text: selected.selection.text } : {}),
+        ...point, ...exact, ...caretHint, ...(selected && !editor ? { selected_text: selected.selection.text,
+          ...(selected.selection.contextBefore && { context_before: selected.selection.contextBefore }),
+          ...(selected.selection.contextAfter && { context_after: selected.selection.contextAfter }) } : {}),
       });
       if (ctxMenuSeq.current !== requestId || latest.current?.active_doc?.tex_path !== doc.tex_path ||
           activity.current.dialog || (editor && inPlaceSeq.current !== editor.id) ||
@@ -2682,7 +2708,7 @@ function Studio() {
         inPlaceLiveRef.current = { file: live.file, span: nextSpan, sha: nextSha, tex: nextTex };
         const returnedState = extractStudioState(res);
         if (returnedState) publish(returnedState);
-        else await refresh("poll");
+        else if (!res.turbo) await refresh("poll");
         setInPlaceSync("synced");
       } catch (error) {
         setInPlaceSync("error");
@@ -2726,6 +2752,9 @@ function Studio() {
       action: "insert_at_anchor",
       file: anchor.file,
       line: anchor.line,
+      page: insertPopup.page,
+      x_bp: insertPopup.x_bp,
+      y_bp: insertPopup.y_bp,
       ...(anchor.inline_char_offset !== undefined ? { inline_char_offset: anchor.inline_char_offset } : {}),
       ...(anchor.block_after_line !== undefined ? { block_after_line: anchor.block_after_line } : {}),
       ...(anchor.source_sha256 ? { source_sha256: anchor.source_sha256 } : {}),
@@ -2815,9 +2844,10 @@ function Studio() {
       }
       return;
     }
+    const heading = action === "body" || action === "h1" || action === "h2" || action === "h3";
     if (stageB) {
       // The browser handles clipboard operations and emits input for a native cut.
-      if (action !== "copy" && action !== "cut") {
+      if (!heading && action !== "copy" && action !== "cut") {
         event.preventDefault();
         if (!event.repeat) proseEditor.current?.format(action);
       }
@@ -2844,7 +2874,7 @@ function Studio() {
       if (!anchor || !(anchor.direct_editable ?? anchor.editable)) return;
       const field = anchor.is_math || anchor.is_citation || anchor.is_cross_ref;
       if (field && (action !== "cut" || !anchor.semantic_kind)) return;
-      const edit = action === "cut" ? phraseDeletion(anchor) : phraseFormatEdit(anchor, action, true);
+      const edit = action === "cut" ? phraseDeletion(anchor) : heading ? headingEdit(anchor, action) : phraseFormatEdit(anchor, action, true);
       if (!edit) return;
       if (action === "cut") await copyText(text);
       if (lookupSeq.current === current.id && !operation.current) {
@@ -3084,8 +3114,8 @@ function Studio() {
             }}>
               <SelectTrigger aria-label={t("选择项目 .tex 文件")} className="w-40 min-w-0 flex-1 sm:w-48 sm:flex-none">
                 <SelectValue placeholder={t("选择项目 .tex 文件")} />
-                {turboAvailable && <Zap className="size-3 shrink-0 text-brand" aria-label={t("Turbo 实时引擎已启用")}>
-                  <title>{t("Turbo 实时引擎已启用")}</title>
+                {turboAvailable && <Zap className="size-3 shrink-0 text-brand" aria-label={t("极速实时引擎")}>
+                  <title>{t("极速实时引擎")}</title>
                 </Zap>}
               </SelectTrigger>
               <SelectContent>
@@ -3285,7 +3315,7 @@ function Studio() {
       {showBackendReload && (
         <Alert variant="warning" className="mx-3 mt-2 flex shrink-0 items-center gap-2">
           <AlertCircle aria-hidden className="size-4 shrink-0" />
-          <p className="flex-1">{t("检测到后端服务需要重载。请在 Plugins Manager 中关闭并重新开启 latex-studio 插件，以启用 Turbo 撤销及其他新功能。")}</p>
+          <p className="flex-1">{t("检测到后端服务需要重载。请在 Plugins Manager 中关闭并重新开启 latex-studio 插件，以启用极速实时引擎的撤销及其他新功能。")}</p>
           <Button type="button" size="icon" variant="ghost" className="size-7 shrink-0" aria-label={t("关闭")}
             onClick={() => setShowBackendReload(false)}><X className="size-4" /></Button>
         </Alert>
@@ -4738,7 +4768,19 @@ function Studio() {
       </div>
 
       <SettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen} lang={lang} onLangChange={changeLang}
-        turboAvailable={turboAvailable} pageCount={count} copyText={copyText}
+        turboAvailable={turboAvailable} pageCount={count} documentClass={doc?.document_class}
+        documentClassOptions={doc?.document_class_options} copyText={copyText}
+        askTemplate={async spec => {
+          const text = `Adapt the active LaTeX manuscript to this target template. Verify the venue's instructions, preserve content, citation keys and labels, and compile to check the result.\n${JSON.stringify({ manuscript: doc?.tex_path, documentClass: doc?.document_class, target: spec }, null, 2)}`;
+          if (capabilities.message) {
+            try {
+              const result = await app.sendMessage({ role: "user", content: [{ type: "text", text }] });
+              if (!result.isError) return "sent";
+            } catch { /* The clipboard is available when the host bridge fails. */ }
+          }
+          await copyText(text);
+          return "copied";
+        }}
         onCloseAutoFocus={event => {
           event.preventDefault();
           const previous = settingsReturnFocus.current;

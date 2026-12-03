@@ -9,7 +9,7 @@ import { chromium } from "playwright";
 const bundle = await readFile(new URL("../../dist/app.html", import.meta.url));
 const repository = "https://github.com/YiZhuang90/agentic-latex-studio";
 const texPath = "C:/ui-regression/main.tex";
-const reloadNotice = /后端服务需要重载。.*Plugins Manager.*关闭并重新开启 latex-studio.*Turbo 撤销/;
+const reloadNotice = /后端服务需要重载。.*Plugins Manager.*关闭并重新开启 latex-studio.*极速实时引擎的撤销/;
 const pixel = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a/qQAAAAASUVORK5CYII=";
 
 // Serve the real bundle inside an iframe so the SDK uses its normal postMessage transport.
@@ -52,7 +52,7 @@ after(async () => {
 
 // `turbo` serves Turbo frames that the test releases one at a time; `paragraph` makes a click open Stage A.
 function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45, 88, 58], paragraph, words, field,
-                   actionFrames = false, existingAnnotations = [] }) {
+                   actionFrames = false, existingAnnotations = [], insertAnchor, heading, figures, documentClass, message = false }) {
   let seq = 1;
   let mode = "normal";
   let word = "Sample";
@@ -64,6 +64,8 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
   const lookups = [];
   const annotations = [];
   const remarkActions = [];
+  const messages = [];
+  const figureEdits = [];
   let showRemarks = false;
   let remark = "Check this derivation";
   const buildId = () => `build-${seq}`;
@@ -82,8 +84,9 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
       tex_path: texPath, doc_mode: mode, build_id: buildId(), page_count: 1,
       page_sizes_bp: [[300, 400]], page_fps: [buildId()], timing_ms: 15, show_remarks: showRemarks,
       turbo_remarks: showRemarks && actionFrames,
+      document_class: documentClass,
     },
-    rendered_remarks: marks(), annotations: existingAnnotations,
+    rendered_remarks: marks(), rendered_figures: figures, annotations: existingAnnotations,
     diagnostics: null,
     focus_target: null,
     text_layer: [words ?? [[...wordBox, word]]],
@@ -97,9 +100,13 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
     if (request.method === "ui/initialize") return { result: {
       protocolVersion: request.params.protocolVersion,
       hostInfo: { name: "UI regression host", version: "1.0.0" },
-      hostCapabilities: {},
+      hostCapabilities: message ? { message: {} } : {},
       hostContext: { theme },
     } };
+    if (request.method === "ui/message" && message) {
+      messages.push(request.params.content[0].text);
+      return { result: {} };
+    }
     const { name, arguments: args = {} } = request.params ?? {};
     if (request.method === "tools/call") {
       switch (name) {
@@ -125,13 +132,17 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
             if ((apiVersion ?? 1) < 2 && "selected_text" in args) {
               return { error: { code: -32602, message: "Unknown argument: selected_text" } };
             }
-            return ok({ file: texPath, line: 1, anchor_preview: word });
+            return ok({ file: texPath, line: 1, anchor_preview: word, ...insertAnchor });
           }
           if (args.action === "insert_at_anchor") {
             insertions.push(args);
             if (actionFrames) return ok(actionFrame(args));
             seq++;
             return ok(state());
+          }
+          if (args.action === "update_figure" && actionFrames) {
+            figureEdits.push(args);
+            return ok(actionFrame(args));
           }
           if (actionFrames && ["toggle_remarks", "update_remark", "delete_remark"].includes(args.action)) {
             remarkActions.push(args.action);
@@ -147,6 +158,7 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
             build_id: buildId(), file: texPath, direct_editable: true, source_sha256: "fixture-sha",
             edit_span: [0, word.length], tex_snippet: word, selected_text: word,
             ...(args.semantic_field && field),
+            ...(typeof heading === "function" ? heading(directEdits) : heading),
           });
         case "latex_studio_app_annotations":
           annotations.push(args.annotation);
@@ -154,6 +166,7 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
         case "latex_studio_app_direct_edit":
           directEdits.push(args);
           if ((apiVersion ?? 1) < 2 && "page" in args) return error("Unknown argument: page");
+          if (actionFrames) return ok({ ...actionFrame(args), text_lines: undefined });
           word = args.replacement;
           seq++;
           return ok(state());
@@ -168,7 +181,7 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
     return error(`Unexpected mock request: ${label}`);
   }
 
-  return { reply, directEdits, insertLookups, insertions, turboRequests, unexpected, lookups, annotations, remarkActions };
+  return { reply, directEdits, insertLookups, insertions, turboRequests, unexpected, lookups, annotations, remarkActions, messages, figureEdits };
 }
 
 async function withStudio(options, run) {
@@ -318,6 +331,36 @@ test("smart annotation selects glyphs natively and boxes blank, structural, and 
   });
 });
 
+test("annotate mode selects prose with the soft PDF highlight and skips both margins", async () => {
+  const words = [[15, 45, 26, 58, "97"], [48, 45, 91, 58, "Sample"], [97, 45, 134, 58, "text"],
+    [48, 66, 89, 79, "across"], [95, 66, 122, 79, "lines"], [278, 66, 288, 79, "98"]];
+  await withStudio({ apiVersion: 4, words }, async ({ page, app, mock }) => {
+    await tab(app, "批注").click();
+    const layer = app.locator(".pdf-text-layer");
+    for (const number of ["97", "98"]) {
+      const style = await layer.getByText(number, { exact: true }).evaluate(node => {
+        const style = getComputedStyle(node);
+        return [style.userSelect, style.pointerEvents];
+      });
+      assert.deepEqual(style, ["none", "none"]);
+    }
+    assert.deepEqual(await layer.getByText("Sample", { exact: true }).evaluate(node => {
+      const style = getComputedStyle(node, "::selection");
+      return [style.backgroundColor, style.color];
+    }), ["rgba(16, 185, 129, 0.24)", "rgba(0, 0, 0, 0)"]);
+    const point = await pagePoint(app);
+    await page.mouse.move(...point(49, 51));
+    await page.mouse.down();
+    await page.mouse.move(...point(121, 72), { steps: 10 });
+    const selected = await layer.evaluate(node => node.ownerDocument.getSelection().toString());
+    assert.match(selected, /Sample text\s+across line/);
+    assert.doesNotMatch(selected, /97|98/);
+    await page.mouse.up();
+    await waitUntil(() => mock.lookups.length === 1, "annotate prose lookup");
+    assert.doesNotMatch(mock.lookups[0].selected_text, /97|98/);
+  });
+});
+
 async function selectSample(page, app, from = 41, to = 87) {
   await tab(app, "直接改").click();
   const point = await pagePoint(app);
@@ -413,6 +456,70 @@ test("insert and remark actions paint their Turbo frames without a PDF build", a
   });
 });
 
+test("right-click insertion sends clicked prose context and shows cite and label candidates", async () => {
+  const words = [[40, 45, 88, 58, "Before"], [91, 45, 137, 58, "station"], [140, 45, 180, 58, "later"]];
+  const insertAnchor = { inline_char_offset: 317, source_sha256: "at-click",
+    available_cites: [{ key: "avila2011", label: "Avila et al. (2011)" }],
+    available_labels: [{ key: "fig:setup", category: "fig", number: "1", title: "Setup" }] };
+  await withStudio({ apiVersion: 4, words, insertAnchor }, async ({ page, app, mock }) => {
+    const at = (await pagePoint(app))(110, 51);
+    const dialog = app.getByRole("dialog", { name: "确认插入" });
+    async function open(kind) {
+      await page.mouse.click(...at, { button: "right" });
+      await app.getByRole("menuitem", { name: kind, exact: true }).click();
+      await dialog.waitFor();
+    }
+    await open("引文");
+    await dialog.getByText("Avila et al. (2011)", { exact: true }).waitFor();
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
+    await open("引用");
+    await dialog.getByText("fig:setup", { exact: true }).first().waitFor();
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
+    await open("公式");
+    await dialog.getByRole("button", { name: "独立", exact: true }).click();
+    await dialog.getByRole("textbox", { name: "公式 LaTeX 内容" }).fill("x^2");
+    await dialog.getByRole("button", { name: "确认", exact: true }).click();
+    await waitUntil(() => mock.insertions.length === 1, "display math insertion");
+    assert.deepEqual(mock.insertLookups.map(({ selected_text, context_before, context_after }) =>
+      [selected_text, context_before, context_after]), Array(3).fill(["station", "Before", "later"]));
+    assert.equal(mock.insertions[0].insert_kind, "display_math");
+    assert.equal(mock.insertions[0].inline_char_offset, 317);
+    assert.equal(mock.insertions[0].source_sha256, "at-click");
+    assert.ok(Math.abs(mock.insertions[0].x_bp - 110) < 1);
+  });
+});
+
+test("popover formula edits and committed figure drags paint live frames", async () => {
+  const figures = [{ id: "figure-1", file: texPath, line: 8, path: "plot.png", page: 1,
+    box_bp: [80, 152, 210, 255], current_ratio: 0.8, textwidth_bp: 162.5, width_unit: "\\textwidth" }];
+  const field = { semantic_kind: "math", is_math: true, selected_text: "x=1", rects_bp: [[40, 45, 48, 13]],
+    phrase_tex: "$x=1$", phrase_span: [10, 15], math_delim: ["$", "$"], math_inner: "x=1" };
+  await withStudio({ apiVersion: 4, turbo: true, actionFrames: true, words: [[40, 45, 88, 58, "x=1"]], field, figures },
+    async ({ page, app, mock }) => {
+      const point = await pagePoint(app);
+      const liveCanvas = app.locator('article[data-page="1"] canvas[data-turbo-strips="0"]');
+      await page.mouse.dblclick(...point(62, 51));
+      await app.getByRole("button", { name: "TeX", exact: true }).click();
+      const editor = app.getByRole("textbox", { name: "公式 LaTeX 内容" });
+      await editor.fill("x=2");
+      await app.getByRole("button", { name: "确认", exact: true }).click();
+      await liveCanvas.waitFor();
+      assert.equal(mock.directEdits[0].replacement, "$x=2$");
+      await page.mouse.click(...point(150, 200));
+      const handle = app.getByRole("button", { name: "拖拽调整图像宽度" }).nth(1);
+      await handle.hover();
+      await page.mouse.down();
+      await page.mouse.move(...point(188, 176), { steps: 6 });
+      await page.mouse.up();
+      await waitUntil(() => mock.figureEdits.length === 1, "figure resize committed");
+      await liveCanvas.waitFor();
+      assert.equal(mock.figureEdits[0].page, 1);
+      assert.ok(mock.figureEdits[0].new_width_ratio < 0.8);
+    });
+});
+
 test("Settings tabs, feedback links, and keyboard shortcuts", async () => {
   await withStudio({ apiVersion: 2 }, async ({ page, app }) => {
     const settings = app.getByRole("dialog", { name: "设置", exact: true });
@@ -448,6 +555,83 @@ test("Settings tabs, feedback links, and keyboard shortcuts", async () => {
     assert.equal(await findButton.getAttribute("aria-pressed"), "true");
     await find.getByRole("button", { name: "关闭查找" }).click();
     await find.waitFor({ state: "hidden" });
+  });
+});
+
+test("Target Journal detects JFM, filters JFM and IEEE, and sends the selected template", async () => {
+  await withStudio({ apiVersion: 4, turbo: true, documentClass: "jfm", message: true }, async ({ app, mock }) => {
+    await app.getByRole("button", { name: "设置", exact: true }).click();
+    const settings = app.getByRole("dialog", { name: "设置" });
+    await tab(settings, "通用").click();
+    await settings.getByText("极速实时引擎", { exact: true }).waitFor();
+    await tab(settings, "反馈与关于").click();
+    await settings.getByText("Powered by TeXpresso (MIT) & Tectonic (MIT)", { exact: true }).waitFor();
+    await tab(settings, "目标期刊").click();
+    const journal = settings.getByRole("tabpanel", { name: "目标期刊" });
+    await journal.getByRole("heading", { name: "当前稿件模板检测" }).waitFor();
+    await journal.getByText("jfm · JFM · Journal of Fluid Mechanics (Cambridge)", { exact: true }).waitFor();
+    const search = journal.getByRole("textbox", { name: "目标期刊模板检索" });
+    await search.fill("JFM");
+    await journal.getByRole("heading", { name: /Journal of Fluid Mechanics/ }).waitFor();
+    assert.equal(await journal.getByRole("listitem").count(), 1);
+    await search.fill("IEEE");
+    await journal.getByRole("heading", { name: "IEEE Transactions" }).waitFor();
+    assert.equal(await journal.getByRole("listitem").count(), 1);
+    await journal.getByRole("button", { name: "请求 AI 适配此模板" }).click();
+    await journal.getByText("已发送给 Agent").waitFor();
+    assert.equal(mock.messages.length, 1);
+    const spec = JSON.parse(mock.messages[0].slice(mock.messages[0].indexOf("\n")));
+    assert.equal(spec.documentClass, "jfm");
+    assert.equal(spec.target.template, "IEEEtran");
+    assert.equal(spec.target.columns, 2);
+  });
+});
+
+test("Target Journal copies the template specification when the host has no messaging bridge", async () => {
+  await withStudio({ apiVersion: 4, documentClass: "article" }, async ({ app, mock }) => {
+    await app.locator("html").evaluate(node => {
+      Object.defineProperty(node.ownerDocument.defaultView.navigator, "clipboard", {
+        value: { writeText: async text => { node.dataset.copiedTemplate = text; } },
+      });
+    });
+    await app.getByRole("button", { name: "设置", exact: true }).click();
+    await tab(app, "目标期刊").click();
+    const target = app.getByRole("tabpanel", { name: "目标期刊" });
+    await target.getByRole("textbox", { name: "目标期刊模板检索" }).fill("CVPR");
+    await target.getByRole("button", { name: "请求 AI 适配此模板" }).click();
+    await target.getByText("已复制模板要求").waitFor();
+    assert.match(await app.locator("html").getAttribute("data-copied-template"), /"venue": "CVPR"/);
+    assert.deepEqual(mock.messages, []);
+  });
+});
+
+test("heading pill and shortcuts convert H1, H2, H3 and Body while retaining an attached label", async () => {
+  const begin = 20;
+  let source = "\\subsection{Sample}\\label{sec:sample}";
+  const heading = () => {
+    const tex = source.slice(0, source.indexOf("\\label"));
+    const command = /^\\(\w+)/.exec(tex)?.[1];
+    return command ? { heading: { command, tex, body: "Sample", span: [begin, begin + tex.length] } } : {};
+  };
+  await withStudio({ apiVersion: 4, heading, turbo: true, actionFrames: true }, async ({ page, app, mock }) => {
+    const liveCanvas = app.locator('article[data-page="1"] canvas[data-turbo-strips="0"]');
+    const toolbar = app.getByRole("toolbar", { name: "文本样式" });
+    for (const [level, shortcut, expected] of [["H1", null, "\\section{Sample}"], ["H2", "Control+Alt+2", "\\subsection{Sample}"],
+      ["H3", "Control+Alt+3", "\\subsubsection{Sample}"], ["正文", "Control+Alt+0", "Sample"]]) {
+      const count = mock.directEdits.length;
+      await selectSample(page, app);
+      await toolbar.getByRole("button", { name: level, exact: true }).waitFor();
+      if (shortcut) await page.keyboard.press(shortcut);
+      else await toolbar.getByRole("button", { name: level, exact: true }).click();
+      await waitUntil(() => mock.directEdits.length === count + 1, `saved ${level}`);
+      await liveCanvas.waitFor();
+      await toolbar.waitFor({ state: "hidden" });
+      const edit = mock.directEdits.at(-1);
+      const [start, end] = edit.edit_span.map(offset => offset - begin);
+      assert.equal(source.slice(start, end), edit.original_snippet);
+      source = source.slice(0, start) + edit.replacement + source.slice(end);
+      assert.equal(source, `${expected}\\label{sec:sample}`);
+    }
   });
 });
 

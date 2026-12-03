@@ -622,10 +622,24 @@ def update_figure_in_tex(
     path = Path(tex_path).resolve()
     if not path.is_file() or path.suffix.lower() not in (".tex", ".ltx") or not is_content_source(path):
         raise ValueError("只能修改项目内的 LaTeX 源码文件")
+    raw = retry_file_op(path.read_bytes)
+    updated = edit_figure_bytes(raw, line, new_width_ratio=new_width_ratio, new_path=new_path)
+    with tempfile.NamedTemporaryFile(
+        dir=path.parent, prefix=f".latex-studio-fig-{os.getpid()}-", suffix=".tmp", delete=False
+    ) as stream:
+        tmp = Path(stream.name)
+    try:
+        tmp.write_bytes(updated)
+        retry_file_op(lambda: os.replace(tmp, path))
+    finally:
+        tmp.unlink(missing_ok=True)
+    return decode_source(updated)[0]
+
+
+def edit_figure_bytes(raw, line, *, new_width_ratio=None, new_path=None):
     if new_width_ratio is None and (new_path is None or not str(new_path).strip()):
         raise ValueError("必须提供 new_width_ratio 或 new_path")
 
-    raw = retry_file_op(path.read_bytes)
     text, encoding = decode_source(raw)
     eol = "\r\n" if "\r\n" in text else "\n"
     trailing_nl = text.endswith("\n")
@@ -681,13 +695,4 @@ def update_figure_in_tex(
     lines[int(line) - 1] = clean_prefix[:m.start()] + rebuilt + clean_prefix[m.end():] + comment_tail
 
     updated = eol.join(lines) + (eol if trailing_nl else "")
-    with tempfile.NamedTemporaryFile(
-        dir=path.parent, prefix=f".latex-studio-fig-{os.getpid()}-", suffix=".tmp", delete=False
-    ) as stream:
-        tmp = Path(stream.name)
-    try:
-        tmp.write_bytes(updated.encode(encoding))
-        retry_file_op(lambda: os.replace(tmp, path))
-    finally:
-        tmp.unlink(missing_ok=True)
-    return updated
+    return updated.encode(encoding)

@@ -56,7 +56,8 @@ interface Props {
   onResizeFigure?: (figure: RenderedFigure, newRatio: number) => void;
   onDraggingFigureChange?: (dragging: boolean) => void;
   onRenderedBuild?: (page: number, buildId: string, pageFp: string) => void;
-  onContextMenu?: (info: { page: number; x_bp: number; y_bp: number; clientX: number; clientY: number }) => void;
+  onContextMenu?: (info: { page: number; x_bp: number; y_bp: number; clientX: number; clientY: number;
+    clicked_word?: string; context_before?: string; context_after?: string }) => void;
   lang?: Lang;
   children?: ReactNode;
 }
@@ -454,7 +455,20 @@ export function PdfPageSurface({
   useLayoutEffect(() => { paint(tileCanvas.current, activeTile?.image); }, [activeTile]);
 
   const visibleWords = liveTurbo?.words ?? words;
-  const lines = useMemo(() => (shouldRender ? buildPageLines(visibleWords, size[0]) : []), [shouldRender, visibleWords, size[0]]);
+  const [lines, marginNumbers] = useMemo<[PdfLine[], Set<Word>]>(() => {
+    const margin = new Set<Word>();
+    if (!shouldRender) return [[], margin];
+    const prose = visibleWords.filter(word => /\p{L}{2}/u.test(word[4]));
+    for (const word of visibleWords) {
+      const [x0, y0, x1, y1, text] = word;
+      const left = x1 < size[0] * 0.16;
+      if ((!left && x0 < size[0] * 0.84) || !/^\d{1,4}$/.test(text.trim())) continue;
+      if (prose.some(w => left ? w[0] >= x0 - 6 && w[0] <= x1 + 6 : w[2] >= x0 - 6 && w[2] <= x1 + 6)) continue;
+      const row = prose.filter(w => Math.abs(w[1] + w[3] - y0 - y1) <= y1 - y0);
+      if (row.length && (left ? row.every(w => w[0] >= x1 + 8) : row.every(w => w[2] <= x0 - 8))) margin.add(word);
+    }
+    return [buildPageLines(visibleWords.filter(w => !margin.has(w))), margin];
+  }, [shouldRender, visibleWords, size[0]]);
   const linesRef = useRef(lines);
   useLayoutEffect(() => { linesRef.current = lines; }, [lines]);
 
@@ -639,7 +653,8 @@ export function PdfPageSurface({
 
   function onText(x: number, y: number) {
     const hasGlyph = ([x0, y0, x1, y1]: Word) => x0 <= x && x <= x1 && y0 <= y && y <= y1;
-    return visibleWords.some(hasGlyph) && !words.some(word => word[5] && hasGlyph(word)) && !hitTestFigure(x, y);
+    return visibleWords.some(word => !marginNumbers.has(word) && hasGlyph(word)) &&
+      !words.some(word => word[5] && hasGlyph(word)) && !hitTestFigure(x, y);
   }
 
   function move(event: PointerEvent<HTMLElement>) {
@@ -688,7 +703,9 @@ export function PdfPageSurface({
       const [sx, sy] = figClickStart.current ?? [event.clientX, event.clientY];
       figClickStart.current = null;
       if (rect[2] * width / size[0] >= 12 && rect[3] * width / size[0] >= 12) {
-        const selectedWords = visibleWords.filter(([x, y, x1, y1]) => {
+        const selectedWords = visibleWords.filter(word => {
+          if (marginNumbers.has(word)) return false;
+          const [x, y, x1, y1] = word;
           const overlapX = Math.min(x1, rect[0] + rect[2]) - Math.max(x, rect[0]);
           const overlapY = Math.min(y1, rect[1] + rect[3]) - Math.max(y, rect[1]);
           const wordH = y1 - y;
@@ -804,7 +821,12 @@ export function PdfPageSurface({
     if (!event.currentTarget.contains(event.target as Node) || (event.target as HTMLElement).closest("[data-pdf-control]")) return;
     event.preventDefault();
     const [x_bp, y_bp] = coordinates(event.clientX, event.clientY, event.currentTarget);
-    onContextMenu({ page, x_bp, y_bp, clientX: event.clientX, clientY: event.clientY });
+    const hit = hitTestPageLines(lines, x_bp, y_bp, 8);
+    const word = hit && lines[hit.lineIdx].words[hit.wordIdx];
+    const context = hit && word ? extractSurroundingContext(lines, { ...hit, charOffset: 0 },
+      { ...hit, charOffset: word.chars.length }) : undefined;
+    onContextMenu({ page, x_bp, y_bp, clientX: event.clientX, clientY: event.clientY,
+      clicked_word: word?.text, context_before: context?.contextBefore, context_after: context?.contextAfter });
   }
 
   return (
@@ -828,12 +850,26 @@ export function PdfPageSurface({
       {shouldRender && <canvas ref={canvas} className="pointer-events-none absolute inset-0 size-full" aria-hidden
         data-turbo-strips={liveTurbo ? liveTurbo.strips.length : undefined} />}
       {!directEditMode && interactive && lines.length > 0 && (
-        <svg aria-hidden viewBox={`0 0 ${size[0]} ${size[1]}`} className="pointer-events-none absolute inset-0 size-full select-text fill-transparent">
-          {visibleWords.map(([x0, y0, x1, y1, text], i) => (
-            <text key={i} x={x0} y={y1 - (y1 - y0) * 0.18} fontSize={y1 - y0} textLength={x1 - x0}
-              lengthAdjust="spacingAndGlyphs" pointerEvents="bounding-box">{text}</text>
+        <div aria-hidden className="pdf-text-layer pointer-events-none absolute inset-0 select-text">
+          {[...marginNumbers].map(([x0, y0, x1, y1, text], i) => (
+            <span key={i} className="pointer-events-none absolute select-none" style={position([x0, y0, x1 - x0, y1 - y0], size)}>{text}</span>
           ))}
-        </svg>
+          {lines.map(line => {
+            const scale = width / size[0];
+            const height = (line.bottom - line.top) * scale;
+            const glyphWidth = height * 0.48;
+            return <div key={line.index} className="pointer-events-auto absolute whitespace-pre" style={{
+              left: line.x0 * scale, top: line.top * scale, lineHeight: `${height}px`, fontSize: height * 0.8,
+            }}>{line.words.map((word, i) => {
+              const next = line.words[i + 1];
+              const advance = (word.x1 - word.x0) * scale / word.chars.length;
+              return <span key={i} style={{ letterSpacing: advance - glyphWidth,
+                wordSpacing: next ? (next.x0 - word.x1) * scale - advance : 0 }}>
+                {word.text}{" "}
+              </span>;
+            })}</div>;
+          })}
+        </div>
       )}
       {liveTurbo && <div ref={settleWash} aria-hidden className="pointer-events-none absolute inset-0 bg-white opacity-0" />}
       {activeTile && <canvas ref={tileCanvas} className="pointer-events-none absolute" style={position(activeTile.clip, size)} aria-hidden />}

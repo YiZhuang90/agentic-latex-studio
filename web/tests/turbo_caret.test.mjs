@@ -8,7 +8,7 @@ const { outputFiles: [module] } = await build({
   absWorkingDir: fileURLToPath(new URL("..", import.meta.url)),
   bundle: true, write: false, format: "esm", define: { "process.env.NODE_ENV": '"production"' },
 });
-const { matchTurboProse, reconcileTurboCaret, turboCursorAt, turboProseDelta } =
+const { headingEdit, matchTurboProse, reconcileTurboCaret, turboCursorAt, turboProseDelta } =
   await import(`data:text/javascript;base64,${Buffer.from(module.contents).toString("base64")}`);
 
 test("insertion maps to the trailing glyph edge before punctuation and through Unicode", () => {
@@ -33,4 +33,21 @@ test("word boundaries at line wraps retain both visible edges without snapping b
   const matches = matchTurboProse(tex, [{ text: "Sample speed" }, { text: "continues" }]);
   assert.deepEqual(reconcileTurboCaret(matches, turboCursorAt(tex, 12), tex).caret, { lineIdx: 0, charIdx: 12 });
   assert.deepEqual(reconcileTurboCaret(matches, turboCursorAt(tex, 13), tex).caret, { lineIdx: 1, charIdx: 0 });
+});
+
+test("heading controls promote prose and preserve attached labels, nested text and optional titles", () => {
+  const label = "\\label{sec:lifetimes}";
+  const heading = "\\subsection[Short]{Measured \\emph{lifetimes}}";
+  const source = `Intro\n${heading}${label}\n`;
+  const span = [6, 6 + heading.length];
+  for (const [level, expected] of [["h1", "\\section[Short]{Measured \\emph{lifetimes}}"],
+    ["h3", "\\subsubsection[Short]{Measured \\emph{lifetimes}}"], ["body", "Measured \\emph{lifetimes}"]]) {
+    const edit = headingEdit({ heading: { command: "subsection", span, tex: heading,
+      body: "Measured \\emph{lifetimes}" } }, level);
+    assert.equal(edit.overrideOriginal, heading);
+    assert.equal(source.slice(0, edit.overrideSpan[0]) + edit.replacement + source.slice(edit.overrideSpan[1]),
+      `Intro\n${expected}${label}\n`);
+  }
+  assert.deepEqual(headingEdit({ phrase_tex: " Lifetimes " }, "h2"), { replacement: " \\subsection{Lifetimes} " });
+  assert.equal(headingEdit({ phrase_tex: "Lifetimes" }, "body"), undefined);
 });

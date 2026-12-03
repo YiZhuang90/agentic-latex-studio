@@ -98,6 +98,8 @@ export interface DocumentState {
   diff_build_id: string | null;
   page_count: number;
   target_journal?: string;
+  document_class?: string;
+  document_class_options?: string[];
   page_limit?: number | null;
   page_sizes_bp?: Size[];
   page_fps?: string[];
@@ -248,6 +250,7 @@ export interface Anchor {
   ref_items?: RefItem[];
   available_labels?: LabelOption[];
   style_context?: StyleContext;
+  heading?: { command: "section" | "subsection" | "subsubsection"; span: [number, number]; tex: string; body: string };
   file: string;
   file_uri: string;
   line_start: number;
@@ -371,6 +374,7 @@ export interface TurboEditFrameResponse {
   redo_count?: number;
   show_remarks?: boolean;
   rendered_remarks?: RenderedRemark[];
+  rendered_figures?: RenderedFigure[];
   remarks_count?: number;
   state_seq?: number;
   page?: number;

@@ -181,3 +181,12 @@
     scroll-behavior: auto !important;
   }
 }
+.pdf-text-layer {
+  color: transparent;
+  font-family: monospace;
+}
+
+.pdf-text-layer ::selection {
+  background: rgba(16, 185, 129, 0.24);
+  color: transparent;
+}

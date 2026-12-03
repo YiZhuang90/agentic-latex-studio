@@ -271,7 +271,20 @@ def _clean_tex_title_snippet(text, max_len=120):
     return s
 
 
-def parse_document_labels(source_root, directory=None, *, main_tex=None, active_files=None):
+_PROJECT_SCAN_SKIP = {"node_modules", "__pycache__", "venv", "build", "builds", "dist", "target", "out"}
+
+
+def _project_files(root, suffixes):
+    for directory, dirs, names in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d.lower() not in _PROJECT_SCAN_SKIP)
+        for name in sorted(names):
+            file = Path(directory) / name
+            if not name.startswith(".") and file.suffix.lower() in suffixes and file.resolve().is_relative_to(root):
+                yield file
+
+
+def parse_document_labels(source_root, directory=None, *, main_tex=None, active_files=None,
+                          project_tex=None, source_overrides=None):
     """Parse \\newlabel entries from .aux and \\label metadata from active project .tex files."""
     aux_info = {}
     aux_files = []
@@ -287,7 +300,7 @@ def parse_document_labels(source_root, directory=None, *, main_tex=None, active_
             doc_aux = p / "doc.aux"
             if doc_aux.is_file():
                 candidates.append(doc_aux)
-            candidates.extend(sorted(p.glob("*.aux")))
+            candidates.extend(sorted(p.rglob("*.aux") if base == directory else p.glob("*.aux")))
             for cand in candidates:
                 key_p = os.path.normcase(str(cand.resolve()))
                 if key_p not in seen_aux:
@@ -299,7 +312,7 @@ def parse_document_labels(source_root, directory=None, *, main_tex=None, active_
             continue
 
     newlabel_re = re.compile(r"\\newlabel\s*\{([^{}]+)\}\s*\{")
-    for aux_path in aux_files[:6]:
+    for aux_path in aux_files:
         try:
             text, _ = decode_source(aux_path.read_bytes())
         except OSError:
@@ -357,6 +370,9 @@ def parse_document_labels(source_root, directory=None, *, main_tex=None, active_
     if active_files:
         for af in active_files:
             add_tex(af)
+    if project_tex is not None:
+        for file in project_tex:
+            add_tex(file)
     # Only fall back to scanning all .tex files in source_root when no active main/SyncTeX files were provided
     if not tex_files:
         try:
@@ -381,9 +397,9 @@ def parse_document_labels(source_root, directory=None, *, main_tex=None, active_
     cap_re = re.compile(r"\\caption\*?(?:\[[^\]]*\])?\s*\{")
     order_counter = 0
 
-    for tex_path in tex_files[:40]:
+    for tex_path in tex_files if project_tex is not None else tex_files[:40]:
         try:
-            full_text, _ = decode_source(tex_path.read_bytes())
+            full_text, _ = decode_source(_source_bytes(tex_path, source_overrides))
         except OSError:
             continue
         if r"\label" not in full_text:
@@ -521,6 +537,8 @@ def parse_document_labels(source_root, directory=None, *, main_tex=None, active_
                     title = aux.get("aux_title", "")
 
                 number = aux.get("number") or fallback_num
+                if project_tex is not None and key in labels:
+                    continue
                 labels[key] = {
                     "key": key,
                     "number": number,
@@ -804,19 +822,37 @@ def _split_bib_authors(raw_author):
     return authors
 
 
-def parse_bib_database(source_root, directory=None):
+def parse_bib_database(source_root, directory=None, *, main_tex=None, project_tex=None, source_overrides=None):
     entries = {}
     bib_files = []
     try:
-        root = Path(source_root)
-        if root.is_dir():
-            bib_files.extend(sorted(root.glob("*.bib")))
+        root = Path(source_root).resolve()
+        tex_files = list(project_tex) if project_tex is not None else list(_project_files(root, {".tex", ".ltx"}))
+        if main_tex is not None:
+            tex_files = [Path(main_tex), *(file for file in tex_files if file != main_tex)]
+        bib_command = re.compile(r"\\(?:bibliography\s*|addbibresource\s*(?:\[[^\]]*\]\s*)?)\{([^{}]+)\}")
+        for tex_file in tex_files:
+            try:
+                source, _ = decode_source(_source_bytes(tex_file, source_overrides))
+            except OSError:
+                continue
+            for match in bib_command.finditer(_without_comments(source)):
+                for name in match[1].split(","):
+                    relative = Path(name.strip())
+                    if relative.suffix.lower() != ".bib":
+                        relative = Path(f"{relative}.bib")
+                    for base in (tex_file.parent, Path(main_tex).parent if main_tex else root, root):
+                        candidate = (base / relative).resolve()
+                        if candidate.is_relative_to(root) and candidate.is_file():
+                            bib_files.append(candidate)
+                            break
+        bib_files.extend(file.resolve() for file in _project_files(root, {".bib"}))
     except OSError:
         pass
     entry_head_re = re.compile(r"@([A-Za-z]+)\s*\{\s*([^,\s{}]+)\s*,")
-    for bib_path in bib_files[:12]:
+    for bib_path in dict.fromkeys(bib_files):
         try:
-            text, _ = decode_source(bib_path.read_bytes())
+            text, _ = decode_source(_source_bytes(bib_path, source_overrides))
         except OSError:
             continue
         pos = 0
@@ -830,7 +866,7 @@ def parse_bib_database(source_root, directory=None):
             open_brace = text.find("{", m.start())
             end_brace = _scan_balanced_group(text, open_brace, "{", "}")
             pos = end_brace
-            if entry_type in ("comment", "preamble", "string") or not key:
+            if entry_type in ("comment", "preamble", "string") or not key or key in entries:
                 continue
             fields = _parse_bib_fields(text[m.end():end_brace - 1])
             raw_author = fields.get("author") or fields.get("editor") or ""
@@ -2574,7 +2610,7 @@ class SyncIndex:
 
     def _get_bib_map(self):
         if self._bib_cache is None:
-            self._bib_cache = parse_bib_database(self.source_root, self.directory)
+            self._bib_cache = parse_bib_database(self.source_root, self.directory, main_tex=self.tex_path)
         return self._bib_cache
 
     def _get_label_map(self):
@@ -2929,6 +2965,10 @@ class SyncIndex:
             result.setdefault("math_macros", dict(macros))
             result.setdefault("available_cites", _format_available_cites(bib_map))
             result.setdefault("available_labels", _format_available_labels(label_map))
+            if has_selection and direct_editable:
+                heading = _heading_at(full_text, phrase_start, phrase_end)
+                if heading:
+                    result["heading"] = heading
         return result
 
 
@@ -2936,6 +2976,21 @@ _SCOPED_TEXT_CMD_RE = re.compile(
     r"\\(?P<cmd>caption|title|shorttitle|section|subsection|subsubsection|paragraph|subparagraph|chapter)\*?"
     r"\s*(?:\[[^\]]*\]\s*)?\{"
 )
+
+_HEADING_RE = re.compile(r"\\(?P<cmd>section|subsection|subsubsection)(?![a-zA-Z])\*?\s*(?:\[[^\]]*\]\s*)?\{")
+
+
+def _heading_at(source, start, end):
+    for match in _HEADING_RE.finditer(source, 0, end):
+        first = match.start()
+        line_start = source.rfind("\n", 0, first) + 1
+        if len(_strip_tex_comment(source[line_start:first])) < first - line_start:
+            continue
+        last = _scan_balanced_group(source, match.end() - 1, "{", "}")
+        if first <= start < last and end <= last and source[last - 1:last] == "}":
+            return {"command": match["cmd"], "span": [first, last], "tex": source[first:last],
+                    "body": source[match.end():last - 1]}
+    return None
 _METADATA_CMD_RE = re.compile(
     r"\\(?P<cmd>author|affiliation|affil|institute|address|date|thanks|corresp|email|shortauthor|dedicatory|preprint)\*?"
     r"\s*(?:\[[^\]]*\]\s*)?\{"

@@ -134,7 +134,7 @@ export interface SelectionRibbon {
   activeEdge: "left" | "right" | null;
 }
 
-export function buildPageLines(words: Word[], pageWidth: number): PdfLine[] {
+export function buildPageLines(words: Word[]): PdfLine[] {
   if (!words.length) return [];
   interface RawWord { x0: number; y0: number; x1: number; y1: number; text: string }
   interface RawLine { items: RawWord[]; midY: number; avgH: number; lastX0: number; lastX1: number }
@@ -163,21 +163,9 @@ export function buildPageLines(words: Word[], pageWidth: number): PdfLine[] {
     }
   }
 
-  // Count left-margin line-number tokens (e.g. \documentclass[lineno]) so we exclude them cleanly
-  const marginNumCount = rawLines.filter(line => {
-    const first = line.items[0];
-    return /^\d{1,4}$/.test(first.text) && first.x1 < pageWidth * 0.145;
-  }).length;
-  const hasLineno = marginNumCount >= 3;
-
   const lines: PdfLine[] = [];
   for (const raw of rawLines) {
-    let items = raw.items;
-    if (hasLineno && /^\d{1,4}$/.test(items[0].text) && items[0].x1 < pageWidth * 0.145) {
-      if (items.length === 1) continue;
-      if (items[1].x0 - items[0].x1 >= 6) items = items.slice(1);
-    }
-    items = [...items].sort((a, b) => a.x0 - b.x0);
+    const items = raw.items.sort((a, b) => a.x0 - b.x0);
     const heights = items.map(w => w.y1 - w.y0).sort((a, b) => a - b);
     const medH = heights[Math.floor(heights.length / 2)] || raw.avgH;
     const mids = items.map(w => (w.y0 + w.y1) / 2).sort((a, b) => a - b);

@@ -117,6 +117,40 @@ class TurboTests(TemporaryCase):
         self.addCleanup(studio.close)
         return serve_render_page(bridge)
 
+    def test_direct_edit_resize_and_note_share_live_buffer_without_rebuild(self):
+        source = self.directory / "main.tex"
+        original = (b"\\documentclass{article}\n\\begin{document}\n"
+                    b"Prose $x$ before the chart.\\includegraphics[width=0.8\\textwidth]{plot.png}\n"
+                    b"\\end{document}\n")
+        source.write_bytes(original)
+        studio = Studio(self.directory / "studio")
+        studio.select(source, "normal")
+        studio.documents[source].snapshots["normal"] = "preview"
+        bridge = self.mock_turbo(studio, source)
+        at = original.index(b"$x$")
+        with patch.object(studio, "build") as build, patch("server.mcp_server.TURBO_WRITE_DELAY", 60):
+            _, field = studio.direct_edit(source, source, hashlib.sha256(original).hexdigest(),
+                                           [at, at + 3], "$x$", "$y^2$", page=1)
+            self.assertTrue(field["turbo"], field)
+            self.assertEqual(field["edit_span"], [at, at + 5])
+            _, resize = studio.app_action("update_figure", tex_path=source, page=1, line=3, new_width_ratio=0.5)
+            self.assertTrue(resize["turbo"], resize)
+            live = studio._turbo_writes[source].content
+            self.assertIn(b"$y^2$ before the chart.\\includegraphics[width=0.5\\textwidth]", live)
+            self.assertEqual(source.read_bytes(), original)
+            _, note = studio.app_action("insert_at_anchor", tex_path=source, page=1, line=3,
+                                        inline_char_offset=live.index(b" the chart"), insert_kind="remark",
+                                        payload={"text": "Check scale"}, show_remarks=True)
+            self.assertTrue(note["turbo"], note)
+            self.assertTrue(note["show_remarks"])
+            instrumented = bridge.sync_full_tex.call_args.args[1]
+            self.assertIn(b"Check scale", instrumented)
+            self.assertNotIn(b"% Check scale", instrumented)
+            self.assertEqual(note["undo_count"], 3)
+            build.assert_not_called()
+        studio._flush_turbo_writes(source)
+        self.assertIn(b"before\n% Check scale\nthe chart", source.read_bytes())
+
     def test_turbo_writeback_skips_poll_but_external_bytes_rebuild(self):
         source = self.directory / "main.tex"
         original = b"\\documentclass{article}\n\\begin{document}\nOld prose.\n\\end{document}\n"
@@ -714,7 +748,21 @@ class TurboTests(TemporaryCase):
             self.assertTrue(image["turbo"], image)
             self.assertIn("A newly added figure", " ".join(line["text"] for line in image["text_lines"]))
             with Image.open(BytesIO(base64.b64decode(image["png_b64"]))) as png:
-                self.assertIn(b"\xff\0\0" * 4, png.convert("RGB").tobytes())
+                original_area = png.convert("RGB").tobytes().count(b"\xff\0\0")
+                self.assertGreater(original_area, 0)
+            _, live = studio._edit_source(source, source)
+            figure_line = live[:live.index(b"\\includegraphics")].count(b"\n") + 1
+            _, resize = studio.app_action("update_figure", **args, line=figure_line, new_width_ratio=0.4)
+            self.assertTrue(resize["turbo"])
+            with Image.open(BytesIO(base64.b64decode(resize["png_b64"]))) as png:
+                resized_area = png.convert("RGB").tobytes().count(b"\xff\0\0")
+                self.assertTrue(0 < resized_area < original_area / 2)
+            _, live = studio._edit_source(source, source)
+            start = live.index(b"$x=43$")
+            _, direct = studio.direct_edit(source, source, hashlib.sha256(live).hexdigest(),
+                                            [start, start + 6], "$x=43$", "$x=87$", page=1)
+            self.assertTrue(direct["turbo"])
+            self.assertIn("87", " ".join(line["text"] for line in direct["text_lines"]))
             second = root / "another.png"
             Image.new("RGB", (48, 32), "blue").save(second)
             _, warm_figure = studio.app_action("insert_at_anchor", **args, line=5, insert_kind="figure",
@@ -727,7 +775,8 @@ class TurboTests(TemporaryCase):
         print("Turbo action frames (warm WSL, 144 DPI with text): " + ", ".join(
             f"{name} {frame['elapsed_ms']:.1f} ms" for name, frame in (
                 ("formula", formula), ("remarks on", on), ("update", update), ("delete", remove),
-                ("remarks off", off), ("first figure with graphicx load", image), ("warm figure", warm_figure),
+                ("remarks off", off), ("first figure with graphicx load", image), ("resize", resize),
+                ("direct edit", direct), ("warm figure", warm_figure),
             )
         ))
 
@@ -1536,6 +1585,90 @@ class DiffTests(unittest.TestCase):
         self.assertGreater(stats["deletions"], 0)
         self.assertEqual(len(tokenize(figure)), 1)
         self.assertIn(r"\DIFremoved", python_diff(new, old)[0])
+
+
+class InsertAnchorTests(TemporaryCase):
+    def test_middle_of_single_source_line_with_repeated_clicked_word(self):
+        from server.remarks import instrument_tex_with_remarks, plan_insert_at_anchor
+
+        source = self.directory / "main.tex"
+        prefix = "\\documentclass{article}\r\n\\begin{document}\r\n"
+        first = "The stream crosses the first station before turning sharply near the middle station"
+        rest = "and still continues toward the final station at the end of this long paragraph."
+        original = prefix + first + " " + rest + "\r\n\\end{document}\r\n"
+        source.write_bytes(original.encode())
+        index = SyncIndex(source, self.directory)
+        index.by_page[1] = [(1, str(source), 3, (10, 40, 500, 12), "h")]
+        snapshot = SimpleNamespace(build_id="preview", index=index, inverse=index.inverse)
+        studio = Studio(self.directory / "studio")
+        self.addCleanup(studio.close)
+        with patch.object(studio, "resolve_snapshot", return_value=snapshot):
+            _, anchor = studio.app_action("resolve_insert_anchor", tex_path=source, build_id="preview", page=1,
+                                          x_bp=150, y_bp=45, clicked_word="station",
+                                          context_before="sharply near the middle", context_after="and still continues")
+        offset = len(prefix + first)
+        self.assertEqual(anchor["inline_char_offset"], offset, anchor)
+        self.assertEqual(anchor["line"], 3)
+        for kind, payload, inserted in (
+            ("inline_math", {"latex": "x^2"}, " $x^2$ "),
+            ("cite", {"keys": ["paper"], "command": "citep"}, " \\citep{paper} "),
+            ("ref", {"key": "sec:next"}, " \\ref{sec:next} "),
+            ("display_math", {"tex": "x^2", "label": "eq:test"},
+             "\r\n\\begin{equation}\r\n  x^2\r\n  \\label{eq:test}\r\n\\end{equation}\r\n"),
+            ("remark", {"text": "Check the measurement"}, "\r\n% Check the measurement\r\n"),
+        ):
+            with self.subTest(kind=kind):
+                updated = plan_insert_at_anchor(source, source, self.directory, line=anchor["line"],
+                                                inline_char_offset=offset - (2 if kind == "remark" else 0),
+                                                insert_kind=kind, payload=payload)[source].decode()
+                self.assertIn(first + inserted + rest, updated)
+                if kind == "remark":
+                    rendered, remarks = instrument_tex_with_remarks(updated)
+                    self.assertEqual(remarks[0]["line"], 4)
+                    self.assertRegex(rendered, r"middle station\r\n[^\r\n]+Check the measurement[^\r\n]+\r\nand still")
+
+    def test_puff_insert_candidates_use_project_files_even_without_inverse_metadata(self):
+        puff = Path(r"D:\Projects\Puff")
+        if not (puff / "main_v2.tex").is_file():
+            self.skipTest("Puff fixture is unavailable")
+        original = puff_fingerprint(puff)
+        self.addCleanup(lambda: self.assertEqual(puff_fingerprint(puff), original))
+        project = self.directory / "puff"
+        shutil.copytree(puff, project, ignore=shutil.ignore_patterns(".git"))
+        source = project / "main_v2.tex"
+        nested = project / "supplement" / "sources"
+        nested.mkdir(parents=True)
+        (nested / "more.tex").write_text(r"\section{Supplement}\label{sec:more}\addbibresource{more.bib}", encoding="utf-8")
+        (nested / "more.bib").write_text("@article{nested,author={Example},year={2026}}", encoding="utf-8")
+        build = project / "aux-fixture"
+        build.mkdir()
+        (build / "doc.aux").write_text(r"\newlabel{fig:setup}{{19}{4}}", encoding="utf-8")
+        (build / "chapters").mkdir()
+        (build / "chapters" / "supplement.aux").write_text(r"\newlabel{sec:more}{{S1}{9}}", encoding="utf-8")
+        snapshot = SimpleNamespace(build_id="preview", index=SimpleNamespace(directory=build),
+                                   inverse=lambda *args, **kwargs: {"file": str(source), "line_start": 70})
+        studio = Studio(self.directory / "studio")
+        self.addCleanup(studio.close)
+        studio.select(source, "normal")
+        with patch.object(studio, "resolve_snapshot", return_value=snapshot):
+            _, anchor = studio.app_action("resolve_insert_anchor", tex_path=source, build_id="preview", page=1,
+                                          x_bp=150, y_bp=100)
+        self.assertTrue({"avila2011", "nested"} <= {item["key"] for item in anchor["available_cites"]})
+        labels = {item["key"]: item for item in anchor["available_labels"]}
+        self.assertTrue({"fig:setup", "sec:detection", "sec:more"} <= labels.keys())
+        self.assertEqual(labels["fig:setup"]["number"], "19")
+        self.assertEqual(labels["sec:more"]["number"], "S1")
+        self.assertEqual(studio.state(tex_path=source, override_path=True)["active_doc"]["document_class"], "jfm")
+
+    def test_heading_anchor_covers_full_heading_and_leaves_attached_label_outside(self):
+        source = self.directory / "main.tex"
+        heading = r"\subsection[Short]{Measured \emph{lifetimes}}"
+        source.write_text(heading + r"\label{sec:lifetimes}", encoding="utf-8")
+        index = SyncIndex(source, self.directory)
+        index.by_page[1] = [(1, str(source), 1, (10, 40, 150, 12), "h")]
+        anchor = index.inverse(1, 90, 45, selected_text="lifetimes")
+        self.assertEqual(anchor["heading"], {"command": "subsection", "span": [0, len(heading)],
+                                             "tex": heading, "body": r"Measured \emph{lifetimes}"})
 
 
 class PDFTests(TemporaryCase):
@@ -3063,7 +3196,8 @@ class PDFTests(TemporaryCase):
             self.assertTrue(studio.documents[tex].show_remarks)
             self.assertEqual(mocked_build.call_count, 6)
 
-    def test_figures_scan_update_and_action_roundtrip(self):
+    @patch("server.mcp_server.is_turbo_available", return_value=False)
+    def test_figures_scan_update_and_action_roundtrip(self, _unavailable):
         from server.figures import scan_includegraphics, update_figure_in_tex
         from server.mcp_server import dispatch
 
@@ -3291,7 +3425,8 @@ class PDFTests(TemporaryCase):
         self.assertEqual(raw[slice(*phrase["phrase_byte_span"])].decode(), phrase["phrase_tex"])
         self.assertEqual(raw[slice(*phrase["outer_byte_span"])].decode(), r"\textbf{laminar flow}")
 
-    def test_resolve_paragraph_edit_boundaries_scoped_cmds_and_inplace_debounce(self):
+    @patch("server.mcp_server.is_turbo_available", return_value=False)
+    def test_resolve_paragraph_edit_boundaries_scoped_cmds_and_inplace_debounce(self, _unavailable):
         import time as _time
         from server.mcp_server import dispatch
 
@@ -3565,7 +3700,8 @@ class PDFTests(TemporaryCase):
                         if phrase == "Repeat":
                             self.assertEqual(a, raw.index(b"Repeat & Repeat") + (9 if index else 0))
 
-    def test_resolve_paragraph_edit_cross_page_slicing_and_direct_edit(self):
+    @patch("server.mcp_server.is_turbo_available", return_value=False)
+    def test_resolve_paragraph_edit_cross_page_slicing_and_direct_edit(self, _unavailable):
         from server.mcp_server import dispatch
 
         ws = self.directory / "cross_page_ws"

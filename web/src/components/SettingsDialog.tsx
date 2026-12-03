@@ -1,11 +1,12 @@
 import * as RadixTabs from "@radix-ui/react-tabs";
-import { Bug, Check, Copy, ExternalLink, FileText, GitPullRequest, Github, Keyboard, MessageSquareHeart, SlidersHorizontal, Zap } from "lucide-react";
+import { BookOpen, Bug, Check, Copy, ExternalLink, FileText, GitPullRequest, Github, Keyboard, MessageSquareHeart, SlidersHorizontal, Zap } from "lucide-react";
 import { Fragment, useState } from "react";
 import { createTranslator, type Lang } from "../lib/i18n";
 import { shortcutGroups } from "../lib/shortcuts";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
+import { Input } from "./ui/input";
 import { Tabs, TabsContent, TabsTrigger } from "./ui/tabs";
 import { cn } from "../lib/utils";
 
@@ -18,31 +19,57 @@ const feedbackLinks = [
 ] as const;
 const sections = [
   ["general", "通用", SlidersHorizontal],
+  ["journal", "目标期刊", BookOpen],
   ["shortcuts", "快捷键", Keyboard],
   ["feedback", "反馈与关于", MessageSquareHeart],
 ] as const;
 const keycap = "rounded-md border border-border bg-muted/65 px-1.5 py-0.5 font-mono text-[11px] leading-none";
 const actionRow = "h-auto min-h-10 w-full justify-start gap-3 whitespace-normal rounded-none px-1 text-left";
+const journals = [
+  ["JFM · Journal of Fluid Mechanics (Cambridge)", "jfm", 1, "natbib · author–year"],
+  ["Nature / Springer Nature", "sn-jnl", 1, "natbib · journal-specific"],
+  ["IEEE Transactions", "IEEEtran", 2, "BibTeX · numeric"],
+  ["APS / PRL / PRF (REVTeX)", "revtex4-2", 2, "natbib · numeric"],
+  ["Elsevier", "elsarticle", 0, "natbib · journal-specific"],
+  ["ACM", "acmart", 0, "natbib · venue-specific"],
+  ["NeurIPS", "article + neurips style", 1, "natbib · author–year or numeric"],
+  ["ICML", "article + icml style", 2, "natbib · author–year"],
+  ["CVPR", "article + cvpr style", 2, "BibTeX · numeric"],
+  ["PNAS", "pnas-new", 2, "natbib · numeric"],
+  ["Science", "article + scicite", 1, "BibTeX · numeric"],
+  ["arXiv Preprint", "article", 1, "BibTeX / biblatex"],
+] as const;
 
-export function SettingsDialog({ open, onOpenChange, lang, onLangChange, turboAvailable, pageCount, copyText, onCloseAutoFocus }: {
+export function SettingsDialog({ open, onOpenChange, lang, onLangChange, turboAvailable, pageCount, documentClass,
+  documentClassOptions, askTemplate, copyText, onCloseAutoFocus }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   lang: Lang;
   onLangChange: (lang: Lang) => void;
   turboAvailable: boolean;
   pageCount: number;
+  documentClass?: string;
+  documentClassOptions?: string[];
+  askTemplate: (spec: { venue: string; template: string; columns: number | string; citations: string }) => Promise<"sent" | "copied">;
   copyText: (text: string) => Promise<void>;
   onCloseAutoFocus: (event: Event) => void;
 }) {
   const t = createTranslator(lang);
   const [section, setSection] = useState("shortcuts");
   const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "error">("idle");
+  const [query, setQuery] = useState("");
+  const [templateStatus, setTemplateStatus] = useState("");
+  const matches = journals.filter(journal => journal.join(" ").toLowerCase().includes(query.trim().toLowerCase()));
+  const detected = documentClass && journals.find(journal => journal[1].toLowerCase() === documentClass.toLowerCase());
+  const detectedColumns = documentClassOptions?.includes("twocolumn") ? 2 :
+    documentClassOptions?.includes("onecolumn") ? 1 : detected ? detected[2] : 0;
+  const layout = (columns: number) => t(columns === 1 ? "单栏" : columns === 2 ? "双栏" : "依模板选项而定");
 
   async function copyDiagnostics() {
     try {
       await copyText([
         `Agentic LaTeX Studio ${version}`,
-        `Engine: ${turboAvailable ? "Turbo" : "pdflatex"}`,
+        `Engine: ${turboAvailable ? t("极速实时引擎") : "pdflatex"}`,
         `Language: ${lang}`,
         `Pages: ${pageCount}`,
       ].join("\n"));
@@ -89,7 +116,7 @@ export function SettingsDialog({ open, onOpenChange, lang, onLangChange, turboAv
                 <dt>{t("实时渲染引擎")}</dt>
                 <dd className="space-y-1 text-xs sm:text-right">
                   <Badge variant={turboAvailable ? "brand" : "default"} className="gap-1">
-                    {turboAvailable && <Zap className="size-3" />} {turboAvailable ? "TeXpresso Turbo (WSL2)" : t("pdflatex（本地）")}
+                    {turboAvailable && <Zap className="size-3" />} {turboAvailable ? t("极速实时引擎") : t("pdflatex（本地）")}
                   </Badge>
                   {turboAvailable && <div className="text-muted-foreground">{t("实时预览约 60 ms")}</div>}
                 </dd>
@@ -99,6 +126,37 @@ export function SettingsDialog({ open, onOpenChange, lang, onLangChange, turboAv
                 <dd className="text-muted-foreground">{t("10 步")}</dd>
               </div>
             </dl>
+          </TabsContent>
+          <TabsContent value="journal" className="min-h-0 space-y-3 overflow-auto px-3 py-4 sm:px-6 sm:py-5">
+            <section className="space-y-1 rounded-lg border border-border p-3 text-xs">
+              <h2 className="text-sm font-semibold">{t("当前稿件模板检测")}</h2>
+              {documentClass ? <>
+                <p><code>{documentClass}</code>{detected && documentClass !== "article" && ` · ${detected[0]}`}</p>
+                <p className="text-muted-foreground">{layout(detectedColumns)}{detected && ` · ${detected[3]}`}</p>
+              </> : <p className="text-muted-foreground">{t("未检测到文档类")}</p>}
+            </section>
+            <label className="block space-y-1 text-sm font-semibold">
+              {t("目标期刊模板检索")}
+              <Input value={query} onChange={event => setQuery(event.target.value)} placeholder="JFM, IEEE, ACM…" className="mt-1" />
+            </label>
+            {templateStatus && <p role="status" className="text-xs text-brand">{t(templateStatus)}</p>}
+            {!matches.length && <p className="text-xs text-muted-foreground">{t("没有匹配的期刊模板")}</p>}
+            <ul className="divide-y divide-border">
+              {matches.map(([name, cls, columns, citations]) => (
+                  <li key={name} className="space-y-1 py-2 text-xs">
+                    <h3 className="text-sm font-medium">{name}</h3>
+                    <p className="text-muted-foreground"><code>{cls}</code> · {layout(columns)} · {citations}</p>
+                    <Button size="sm" variant="outline" className="h-7" onClick={async () => {
+                      setTemplateStatus("");
+                      try {
+                        const result = await askTemplate({ venue: name, template: cls,
+                          columns: columns || "template-specific", citations });
+                        setTemplateStatus(result === "sent" ? "已发送给 Agent" : "已复制模板要求");
+                      } catch { setTemplateStatus("复制失败，重试"); }
+                    }}>{t("请求 AI 适配此模板")}</Button>
+                  </li>
+                ))}
+            </ul>
           </TabsContent>
           <TabsContent value="shortcuts" className="min-h-0 space-y-4 overflow-auto px-3 py-4 sm:px-6 sm:py-5">
             <h2 className="text-sm font-semibold">{t("快捷键")}</h2>
@@ -134,9 +192,10 @@ export function SettingsDialog({ open, onOpenChange, lang, onLangChange, turboAv
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <h2 className="font-semibold">Agentic LaTeX Studio</h2>
-                  <Badge>{version} · TeXpresso Turbo</Badge>
+                  <Badge>{version}</Badge>
                 </div>
                 <p className="mt-1 text-xs text-muted-foreground">{t("在 PDF 上直接编辑 LaTeX。")}</p>
+                <p className="mt-1 text-xs text-muted-foreground">Powered by TeXpresso (MIT) &amp; Tectonic (MIT)</p>
               </div>
             </div>
             <section>
