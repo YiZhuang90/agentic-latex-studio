@@ -4056,9 +4056,9 @@ function Studio() {
                 </ViewportSafe>, document.body)}
           </main>
           {(count > 0 || !!doc) && (
-            <div className="pointer-events-none absolute inset-x-5 bottom-5 z-20 flex flex-col items-end gap-2 min-[640px]:inset-x-6 min-[640px]:grid min-[640px]:grid-cols-[1fr_auto_1fr] min-[640px]:items-center">
+            <div className="pointer-events-none absolute inset-x-4 bottom-4 z-20 grid grid-cols-[1fr_auto_1fr] items-center gap-2 min-[640px]:inset-x-6 min-[640px]:bottom-5">
               {doc ? (
-                <div className="pointer-events-auto self-start justify-self-start min-[640px]:self-auto">
+                <div className="pointer-events-auto justify-self-start">
                   <Popover open={superpowersOpen} onOpenChange={open => {
                     if (open) setTargetJournal(doc.target_journal ?? "");
                     setSuperpowersOpen(open);
@@ -4161,9 +4161,9 @@ function Studio() {
                     </PopoverContent>
                   </Popover>
                 </div>
-              ) : <div className="hidden min-[640px]:block" />}
+              ) : <div />}
               {count > 0 ? (
-                <div role="toolbar" aria-label={t("PDF 导航与缩放", "PDF Navigation & Zoom")} className="pointer-events-auto flex items-center gap-0.5 self-center rounded-full border border-border/85 bg-card/90 px-2 py-1 shadow-lg backdrop-blur-md">
+                <div role="toolbar" aria-label={t("PDF 导航与缩放", "PDF Navigation & Zoom")} className="pointer-events-auto flex max-w-full items-center gap-0.5 justify-self-center rounded-full border border-border/85 bg-card/90 px-1.5 py-1 shadow-lg backdrop-blur-md min-[480px]:px-2">
                   {icon(t("上一页"), <ChevronLeft />, () => goTo(Math.max(1, page - 1)), page <= 1, undefined, true)}
                   <form className="flex items-center gap-1 px-0.5 text-xs tabular-nums text-muted-foreground" onSubmit={event => {
                     event.preventDefault();
@@ -4174,19 +4174,21 @@ function Studio() {
                       goTo(target);
                     } else setPageInput(String(page));
                   }}>
-                    <Input className="h-6 w-10 rounded-md px-1 text-center text-xs" aria-label={t("页码", "Page")} inputMode="numeric" value={count ? pageInput : ""} disabled={!count} onChange={event => setPageInput(event.target.value)} onBlur={() => setPageInput(String(page))} />
-                    <span>/ {count}</span>
+                    <Input className="h-6 w-9 rounded-md px-1 text-center text-xs min-[480px]:w-10" aria-label={t("页码", "Page")} inputMode="numeric" value={count ? pageInput : ""} disabled={!count} onChange={event => setPageInput(event.target.value)} onBlur={() => setPageInput(String(page))} />
+                    <span className="whitespace-nowrap">/ {count}</span>
                   </form>
                   {icon(t("下一页"), <ChevronRight />, () => goTo(Math.min(count, page + 1)), page >= count, undefined, true)}
-                  <Separator orientation="vertical" className="mx-1 h-4" />
-                  {icon(t("适应宽度"), <Maximize />, () => changeZoom(1), !count, undefined, true)}
+                  <Separator orientation="vertical" className="mx-0.5 h-4 min-[480px]:mx-1" />
+                  <span className="hidden min-[440px]:inline-flex">
+                    {icon(t("适应宽度"), <Maximize />, () => changeZoom(1), !count, undefined, true)}
+                  </span>
                   {icon(t("缩小"), <Minus />, () => changeZoom(zoom - 0.25), !count || zoom <= 0.5, undefined, true)}
-                  <span className="min-w-10 text-center text-xs tabular-nums text-foreground">{Math.round(zoom * 100)}%</span>
+                  <span className="min-w-9 text-center text-xs tabular-nums text-foreground min-[480px]:min-w-10">{Math.round(zoom * 100)}%</span>
                   {icon(t("放大"), <Plus />, () => changeZoom(zoom + 0.25), !count || zoom >= 4, undefined, true)}
                 </div>
-              ) : <div className="hidden min-[640px]:block" />}
+              ) : <div />}
               <div
-                className="group pointer-events-auto relative self-end justify-self-end min-[640px]:self-auto"
+                className="group pointer-events-auto relative justify-self-end"
                 onMouseLeave={() => setDockOpen(false)}
               >
                 <div
