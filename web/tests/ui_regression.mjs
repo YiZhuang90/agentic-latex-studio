@@ -1033,6 +1033,34 @@ test("right-click Source preserves LaTeX and uses the Turbo frame or full-build 
   }
 });
 
+test("the larger Source window keeps compact branded actions and fits narrow viewports", async () => {
+  const box = [236, 45, 290, 58];
+  const paragraph = stageAParagraph({ tex: "Sample $x^2$", box, chars: Array.from("Sample x2") });
+  await withStudio({ apiVersion: 4, wordBox: box, paragraph, viewport: { width: 760, height: 620 } }, async ({ page, app }) => {
+    await page.mouse.click(...(await pagePoint(app))(260, 51), { button: "right" });
+    await app.getByRole("menuitem", { name: "原文窗口" }).click();
+    const source = app.getByRole("dialog", { name: "原文窗口" });
+    assert.equal((await assertInsideViewport(page, source, "Source window")).width, 560);
+    await source.getByText("原文窗口", { exact: true }).waitFor();
+    const textarea = await source.getByRole("textbox").boundingBox();
+    assert.ok(textarea.height >= 200 && textarea.height <= 620 * 0.45);
+    for (const name of ["取消", "确认"]) {
+      const button = source.getByRole("button", { name });
+      const style = await button.evaluate(node => {
+        const { height, paddingLeft, fontSize } = getComputedStyle(node);
+        return { height, paddingLeft, fontSize };
+      });
+      assert.deepEqual(style, { height: "28px", paddingLeft: "12px", fontSize: "12px" });
+    }
+    const confirm = source.getByRole("button", { name: "确认" });
+    for (const token of ["bg-brand", "text-brand-foreground", "hover:bg-brand/90"]) {
+      assert.ok((await confirm.getAttribute("class")).split(/\s+/).includes(token));
+    }
+    await page.setViewportSize({ width: 410, height: 620 });
+    assert.equal((await assertInsideViewport(page, source, "narrow Source window")).width, 410 - 48);
+  });
+});
+
 test("popovers, bars, and dialogs keep 24 px from every viewport edge", async () => {
   const box = [236, 45, 290, 58];
   const paragraph = stageAParagraph({ tex: "Sample $x^2$", box, chars: Array.from("Sample x2") });
@@ -1047,12 +1075,12 @@ test("popovers, bars, and dialogs keep 24 px from every viewport edge", async ()
     await page.keyboard.press("Escape");
     await insert.waitFor({ state: "hidden" });
 
-    // The plain-text editor stays within the safe viewport even at the edge of the page.
+    // The Source editor stays within the safe viewport even at the edge of the page.
     const point = await pagePoint(app);
     await page.mouse.click(...point(260, 51), { button: "right" });
     await app.getByRole("menuitem", { name: "原文窗口" }).click();
     const plain = app.getByRole("dialog", { name: "原文窗口" });
-    const plainBox = await assertInsideViewport(page, plain, "plain-text paragraph editor");
+    const plainBox = await assertInsideViewport(page, plain, "Source window");
     assert.ok(760 - plainBox.x - plainBox.width >= 23.5);
     assert.ok(plainBox.x >= 23.5 && plainBox.y >= 23.5 && 620 - plainBox.y - plainBox.height >= 23.5);
     await page.keyboard.press("Escape");
@@ -1378,10 +1406,16 @@ test("window blur hides the Stage A caret and clears PDF selection after pointer
 
 for (const [kind, selected, tex, words, rects, point] of [
   ["cite", "(Wygnanski & Champagne 1973)", "\\citep{wygnanski1973transition}",
-    [[160, 45, 215, 58, "(Wygnanski"], [219, 45, 226, 58, "&"], [40, 65, 107, 78, "Champagne"], [112, 65, 148, 78, "1973)"]],
+    [[160, 45, 215, 58, "(Wygnanski"], [219, 45, 226, 58, "&"], [40, 65, 107, 78, "Champagne"], [112, 65, 148, 78, "1973)"],
+      [40, 79, 90, 92, "Reynolds"]],
     [[160, 45, 66, 13], [40, 65, 108, 13]], [183, 51]],
-  ["math", "2.5 × 10³", "$2.5\\times10^3$", [[40, 45, 61, 58, "2.5"], [65, 45, 72, 58, "×"], [78, 45, 95, 58, "10³"]],
+  ["math", "2.5 × 10³", "$2.5\\times10^3$", [[40, 45, 61, 58, "2.5"], [65, 45, 72, 58, "×"], [78, 45, 95, 58, "10³"],
+    [40, 59, 90, 72, "Reynolds"]],
     [[40, 45, 55, 13]], [50, 51]],
+  ["math", "De = Re √𝛿≈12", "$\\De = \\Rey\\sqrt{\\delta} \\approx 12$",
+    [[40, 31, 70, 44, "higher"], [74, 31, 88, 44, "Re,"], [40, 45, 65, 58, "Dean"],
+      [69, 45, 104, 58, "number"], [108, 45, 121, 58, "De"], [124, 45, 128, 58, "="], [131, 45, 144, 58, "Re"],
+      [146, 45, 170, 58, "√𝛿≈12"], [174, 45, 210, 58, "(White"]], [[108, 45, 62, 13]], [137, 51]],
   ["math", "x = 1\ny = 2", "\\begin{align}x&=1\\\\y&=2\\end{align}",
     [[70, 45, 100, 58, "x = 1"], [70, 65, 104, 78, "y = 2"]], [[70, 45, 30, 13], [70, 65, 34, 13]], [80, 71]],
   ["ref", "section 2.1", "section~\\ref{sec}", [[40, 45, 84, 58, "section"], [89, 45, 105, 58, "2.1"]],
@@ -1416,7 +1450,33 @@ for (const [kind, selected, tex, words, rects, point] of [
       const input = editor.getByRole("textbox", { name: contents });
       if (!await input.count()) await editor.getByRole("button", { name: "TeX", exact: true }).click();
       assert.equal(await input.inputValue(), kind === "math" ? field.math_inner : tex);
-      await waitUntil(async () => await app.locator(`[data-pdf-selection="${kind}"]`).count() === rects.length, "every field rect highlighted");
+      const highlights = app.locator(`[data-pdf-selection="${kind}"]`);
+      await waitUntil(async () => await highlights.count() === rects.length, "every field rect highlighted");
+      const position = await pagePoint(app);
+      const nextLine = words.find(word => word[4] === "Reynolds");
+      for (const [i, [x, y, width, height]] of rects.entries()) {
+        const highlight = highlights.nth(i);
+        const bounds = await highlight.boundingBox();
+        const [left, top] = position(x, y);
+        const [right, bottom] = position(x + width, y + height);
+        assert.ok(Math.abs(bounds.x - left) < 1 && Math.abs(bounds.x + bounds.width - right) < 1);
+        assert.ok(Math.abs(bounds.y - top) < 1 && Math.abs(bounds.y + bounds.height - bottom) < 1);
+        if (nextLine) assert.ok(bounds.y + bounds.height < position(0, nextLine[1])[1]);
+        for (const token of ["rounded-[4px]", "border-brand/75", "bg-brand/15"]) {
+          assert.ok((await highlight.getAttribute("class")).split(/\s+/).includes(token));
+        }
+        const style = await highlight.evaluate(node => {
+          const { borderRadius, borderTopWidth, borderTopStyle } = getComputedStyle(node);
+          return { borderRadius, borderTopWidth, borderTopStyle };
+        });
+        assert.deepEqual(style, { borderRadius: "4px", borderTopWidth: "1px", borderTopStyle: "solid" });
+      }
+      if (selected.startsWith("De =")) {
+        const lookup = mock.lookups.find(request => request.semantic_field);
+        assert.equal(lookup.selected_text, "Re");
+        assert.match(lookup.context_before, /Dean number De =$/);
+        assert.match(lookup.context_after, /\(White/);
+      }
       await editor.getByRole("button", { name: "发给 AI" }).click();
       const annotation = app.locator("#annotation");
       await annotation.fill("Review this field");

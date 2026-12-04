@@ -4,7 +4,7 @@ import { Activity, AlertCircle, Atom, BookOpen, Check, CheckCircle2, ChevronDown
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { z } from "zod/v4";
-import { PdfPageSurface, type TurboPageFrame } from "./components/PdfPageSurface";
+import { PdfPageSurface, PdfSelectionHighlight, type TurboPageFrame } from "./components/PdfPageSurface";
 import { SAFE_MARGIN_PX, useViewportSafe, ViewportSafe } from "./lib/safeViewport";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { Alert } from "./components/ui/alert";
@@ -26,7 +26,7 @@ import type { ImportPdfAnnotationsResponse } from "./lib/contracts";
 import type { AgentFixItem, AgyProjectItem, Anchor, Annotation, BBox, CheckpointEntry, CheckpointListResponse, ExportMode, ExportResponse, FixDiagnosticsResponse, Focus, InsertAnchor, InsertKind, LocalReplacementItem, ParagraphEditAnchor, PdfLineMetric, ProjectListResponse, Projection, ProofreadCategory, ProofreadResponse, Rect, RenderedFigure, RenderedRemark, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, TurboEditFrameResponse, TurboHealth, WarningItem, Word } from "./lib/contracts";
 import { createTranslator, loadLang, saveLang, SUPERPOWER_DESC_EN, type Lang } from "./lib/i18n";
 import { CitationEditor, VisualMathEditor } from "./lib/mathEdit";
-import { CrossRefEditor, headingDepth, headingEdit, InstantProseEditor, matchTurboProse, phraseDeletion, phraseFormatEdit, ProseFormatPill, reconcileTurboCaret, SendToAiButton, turboCursorAt, turboProseDelta, turboProseText, type PdfCaret, type ProseEditorControls, type StageAEdit, type TurboCursor } from "./lib/proseEdit";
+import { CrossRefEditor, headingDepth, headingEdit, InstantProseEditor, matchTurboProse, phraseDeletion, phraseFormatEdit, ProseFormatPill, reconcileTurboCaret, SendToAiButton, SourceEditor, turboCursorAt, turboProseDelta, turboProseText, type PdfCaret, type ProseEditorControls, type StageAEdit, type TurboCursor } from "./lib/proseEdit";
 import { Scheduler } from "./lib/scheduler";
 import { anchorMarkdown, filename, formatOutline, projectLabel, searchPage } from "./lib/selection";
 import { getShortcut, headingConflict, headingLevels, type HeadingLevel } from "./lib/shortcuts";
@@ -3668,19 +3668,8 @@ function Studio() {
                     selection.rects?.length ? selection.rects : [selection.rect];
                   const [ax, ay, aw, ah] = selection.anchorRect ?? selection.rect;
                   return <>
-                    {highlightRects.map(([rx, ry, rw, rh], ri) => (
-                      rw > 0 && rh > 0 && (
-                        <div
-                          key={ri}
-                          data-pdf-selection={anchor?.semantic_kind ?? ""}
-                          className={cn(
-                            "pointer-events-none absolute rounded-[2px] bg-brand/24",
-                            selection.box && "border border-dashed border-brand/80 bg-brand/12"
-                          )}
-                          style={{ left: `${rx / size[0] * 100}%`, top: `${ry / size[1] * 100}%`, width: `${rw / size[0] * 100}%`, height: `${rh / size[1] * 100}%` }}
-                        />
-                      )
-                    ))}
+                    {highlightRects.map((rect, ri) => <PdfSelectionHighlight key={ri} rect={rect} size={size}
+                      kind={anchor?.semantic_kind} box={selection.box} />)}
                     <Popover open onOpenChange={open => { if (!open && !operation.current) { lookupSeq.current++; setGrounded(undefined); } }}>
                       <PopoverAnchor data-pdf-control className="pointer-events-none absolute"
                         style={{ left: `${ax / size[0] * 100}%`, top: `${ay / size[1] * 100}%`, width: `${aw / size[0] * 100}%`, height: `${ah / size[1] * 100}%` }} />
@@ -4167,30 +4156,15 @@ function Studio() {
               createPortal(
                 <ViewportSafe key={plainProse.id} position={plainProse} role="dialog" aria-label={t("原文窗口")}
                   style={{ left: plainProse.x, top: plainProse.y }}
-                  className="fixed z-50 w-72 max-w-[calc(100vw-48px)] max-h-[calc(100vh-48px)] overflow-auto rounded-lg border bg-popover p-3 text-foreground shadow-lg"
+                  className="fixed z-50 w-[min(560px,calc(100vw-48px))] max-h-[calc(100vh-48px)] overflow-auto rounded-lg border bg-popover p-3 text-foreground shadow-lg"
                   onKeyDown={event => {
                     if (event.key === "Escape" && !event.nativeEvent.isComposing && !working) {
                       event.stopPropagation();
                       setPlainProse(undefined);
                     }
                   }}>
-                  <form onSubmit={event => {
-                    event.preventDefault();
-                    commitPlainProse(String(new FormData(event.currentTarget).get("paragraph")));
-                  }}>
-                    <Textarea name="paragraph" aria-label={t("段落 LaTeX 源文")} defaultValue={plainProse.anchor.tex_snippet}
-                      autoFocus rows={3} spellCheck={false} disabled={working} className="min-h-0 resize-none font-mono text-xs"
-                      onKeyDown={event => {
-                        if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing) {
-                          event.preventDefault();
-                          event.currentTarget.form?.requestSubmit();
-                        }
-                      }} />
-                    <div className="mt-2 flex justify-end gap-2">
-                      <Button type="button" variant="ghost" size="sm" disabled={working} onClick={() => setPlainProse(undefined)}>{t("取消")}</Button>
-                      <Button type="submit" size="sm" disabled={working}>{t("确认")}</Button>
-                    </div>
-                  </form>
+                  <SourceEditor tex={plainProse.anchor.tex_snippet} lang={lang} working={working}
+                    onCancel={() => setPlainProse(undefined)} onConfirm={commitPlainProse} />
                 </ViewportSafe>, document.body)}
           </main>
           {(count > 0 || !!doc) && (

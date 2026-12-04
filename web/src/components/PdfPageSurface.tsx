@@ -128,6 +128,15 @@ function position(rect: Rect, size: Size) {
   };
 }
 
+export function PdfSelectionHighlight({ rect, size, kind, box }: {
+  rect: Rect; size: Size; kind?: string; box: boolean;
+}) {
+  if (rect[2] <= 0 || rect[3] <= 0) return null;
+  const style = box ? "rounded-[2px] border border-dashed border-brand/80 bg-brand/12" :
+    kind ? "rounded-[4px] border border-brand/75 bg-brand/15" : "rounded-[2px] bg-brand/24";
+  return <div data-pdf-selection={kind ?? ""} className={`pointer-events-none absolute ${style}`} style={position(rect, size)} />;
+}
+
 function unionRects(rects: Rect[]): Rect {
   let minX = rects[0][0];
   let minY = rects[0][1];

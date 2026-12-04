@@ -1,4 +1,5 @@
 """Index SyncTeX nodes and resolve source text selections."""
+from bisect import bisect_right
 from collections import defaultdict
 from difflib import SequenceMatcher
 import gzip
@@ -3121,16 +3122,25 @@ def _source_bytes(path, overrides):
     return path.read_bytes()
 
 
-def pdf_line_metric(line):
+def pdf_line_metric(line, *, semantic=False):
     if "metric" in line:
         return line["metric"]
     x0, y0, x1, y1 = line["bbox"]
-    return {
+    metric = {
         "text": line["text"], "x0_bp": round(x0, 2), "x1_bp": round(x1, 2),
         "y0_bp": round(y0, 2), "y1_bp": round(y1, 2),
         "baseline_y_bp": round(line["baseline_y"], 2), "width_bp": round(max(0.0, x1 - x0), 2),
         "char_xs_bp": _build_char_xs_bp(line),
     }
+    if semantic:
+        metric["char_rights_bp"] = [round(box[2], 2) for box in line["char_boxes"]]
+        # The extraction bbox includes shifted math fonts, scripts, and synthesized spaces.
+        prose = [span["bbox"] for span in line["spans"] if re.search(r"[^\W\d_]{2}", span["text"])
+                 and abs(span.get("origin", (0, float("inf")))[1] - line["baseline_y"]) <= 1]
+        if prose:
+            metric["text_band_bp"] = [_median_float([box[edge] for box in prose], metric[key])
+                                      for edge, key in ((1, "y0_bp"), (3, "y1_bp"))]
+    return metric
 
 
 _PDF_CITATION = re.compile(
@@ -3143,11 +3153,26 @@ _PDF_REFERENCE = re.compile(
 )
 
 
+def _semantic_row_text(row, radicals):
+    """Reinsert detached radical glyphs into their horizontal gap in the text layer."""
+    text = list(row["text"])
+    xs = row["char_xs_bp"]
+    for radical in radicals:
+        if not (0 < row["baseline_y_bp"] - radical["baseline_y_bp"] <= 12 and radical["y1_bp"] >= row["y0_bp"]):
+            continue
+        center = (radical["x0_bp"] + radical["x1_bp"]) / 2
+        i = bisect_right(xs, center) - 1
+        if 0 <= i < len(text) and text[i].isspace():
+            text[i] = "√"
+    return "".join(text)
+
+
 def _semantic_rows(metrics, hit):
     """Read contiguous PDF spans in visual order, including nearby wrapped lines in the same column."""
     near = [row for row in metrics if abs(row["baseline_y_bp"] - hit["baseline_y_bp"]) <= 72]
+    radicals = [row for row in near if row["text"] == "√"]
     lines = []
-    for row in sorted(near, key=lambda row: row["x0_bp"]):
+    for row in sorted((row for row in near if row["text"] != "√"), key=lambda row: row["x0_bp"]):
         for line in lines:
             prev = line[-1]
             gap = row["x0_bp"] - prev["x1_bp"]
@@ -3173,12 +3198,54 @@ def _semantic_rows(metrics, hit):
             if not wraps or any(abs(line_y - other_y) <= 2.5 for other_y in aligned):
                 continue
         rendered += "\n" if rendered else ""
+        main = max(line, key=lambda row: ("text_band_bp" in row, row["width_bp"]))
+        band = main.get("text_band_bp", (main["y0_bp"], main["y1_bp"]))
         for i, row in enumerate(line):
             if i and row["x0_bp"] - line[i - 1]["x1_bp"] > 1:
                 rendered += " "
-            offsets.append((row, len(rendered)))
-            rendered += row["text"]
+            offsets.append((row, len(rendered), band))
+            rendered += _semantic_row_text(row, radicals) if radicals else row["text"]
     return rendered, offsets
+
+
+def _semantic_edge_tokens(text):
+    """Keep punctuation as a boundary, e.g. a comma or the opening of a citation."""
+    return list(re.finditer(r"\w+|[^\w\s]", text))
+
+
+def _inline_source_context(text, bib, labels):
+    def citation(match):
+        keys = match[2].split(",")
+        names = _cite_keys_plain(keys, bib)
+        return f" ({names}) " if match[1].lower() == "citep" else f" {names} "
+
+    expanded = _ANY_CITE_RE.sub(citation, _expand_refs_for_scoring(text, labels))
+    expanded = _fold_tex_accents(expanded)
+    return re.sub(r"\\[a-zA-Z@]+\*?|[${}]", "", expanded).replace("~", " ")
+
+
+def _inline_math_bounds(rendered, left, right, prefix, suffix, starts_with_root, source_before, source_after):
+    # First account for math punctuation omitted by glyph normalization.
+    if prefix and rendered[:left].endswith(prefix[0]):
+        left -= len(prefix[0])
+    if suffix and rendered[right:].startswith(suffix[0]):
+        right += len(suffix[0])
+    if starts_with_root and rendered[:left].rstrip().endswith("√"):
+        left = len(rendered[:left].rstrip()) - 1
+
+    # The neighboring source tokens bound the field on the page. Trim the layout spaces
+    # inside those bounds before intersecting with the glyphs in each PDF row.
+    before_start = max(0, left - 120)
+    before = _semantic_edge_tokens(rendered[before_start:left])
+    after = _semantic_edge_tokens(rendered[right:right + 120])
+    left_matches = bool(source_before and before and source_before[-1][0].casefold() == before[-1][0].casefold())
+    right_matches = bool(source_after and after and source_after[0][0].casefold() == after[0][0].casefold())
+    if left_matches:
+        left = before_start + before[-1].end()
+    if right_matches:
+        right += after[0].start()
+    interior = rendered[left:right]
+    return (left + len(interior) - len(interior.lstrip()), left + len(interior.rstrip()), left_matches + right_matches)
 
 
 def semantic_pdf_field(index, anchor, page, x, y, metrics, source_overrides=None, *, live=False):
@@ -3197,14 +3264,19 @@ def semantic_pdf_field(index, anchor, page, x, y, metrics, source_overrides=None
     first, last = anchor["line_start"], anchor["line_end"]
     start = offsets[max(0, first - 1)]
     stop = offsets[min(last, len(offsets) - 1)]
-    macros = anchor.get("math_macros")
+    macros = anchor.get("math_macros") or extract_math_macros(source)
     labels = index._get_label_map()
     bib = index._get_bib_map()
 
-    def rect(row, a=0, b=None):
+    def rect(row, a=0, b=None, band=None):
         xs = row["char_xs_bp"]
-        left, right = (row["x0_bp"], row["x1_bp"]) if b is None else (xs[a], xs[b])
-        return [left, row["y0_bp"], right - left, row["y1_bp"] - row["y0_bp"]]
+        if b is None:
+            left, right = row["x0_bp"], row["x1_bp"]
+        else:
+            rights = row.get("char_rights_bp")
+            left, right = xs[a], min(xs[b], rights[b - 1]) if rights else xs[b]
+        top, bottom = band or (row["y0_bp"], row["y1_bp"])
+        return [left, top, right - left, bottom - top]
 
     def result(kind, text, rects, span=None):
         out = {"selected_text": text, "rects_bp": rects, "semantic_kind": kind}
@@ -3255,14 +3327,27 @@ def semantic_pdf_field(index, anchor, page, x, y, metrics, source_overrides=None
             return result("math", "\n".join(row["text"] for row in rows), list(map(rect, rows)), block.span())
 
     # Include nearby lines in the same column so wrapped citations keep both fragments.
+    # Some PDF fonts expose a radical as a floating row over the radicand.
+    if hit["text"] == "√":
+        hit = min((row for row in metrics if row["text"] != "√" and row["x0_bp"] <= x <= row["x1_bp"]
+                   and row["y0_bp"] - 2 <= y <= row["y1_bp"] + 2 and row["baseline_y_bp"] > hit["baseline_y_bp"]),
+                  key=lambda row: row["baseline_y_bp"], default=None)
+        if hit is None:
+            return None
     rendered, offsets_in_pdf = _semantic_rows(metrics, hit)
 
     def fragments(a, b):
-        return [rect(row, max(0, a - off), min(len(row["text"]), b - off))
-                for row, off in offsets_in_pdf if a < off + len(row["text"]) and b > off]
+        return [rect(row, max(0, a - off), min(len(row["text"]), b - off), band)
+                for row, off, band in offsets_in_pdf if a < off + len(row["text"]) and b > off]
 
-    def contains(rects):
-        return any(rx - 1 <= x <= rx + rw + 1 and ry - 1 <= y <= ry + rh + 1 for rx, ry, rw, rh in rects)
+    def contains(a, b):
+        # Use the raw glyph row for hit testing, including exponent clicks outside the prose band.
+        for row, off, band in offsets_in_pdf:
+            if a < off + len(row["text"]) and b > off and row["y0_bp"] - 1 <= y <= row["y1_bp"] + 1:
+                rx, _, rw, _ = rect(row, max(0, a - off), min(len(row["text"]), b - off), band)
+                if rx - 1 <= x <= rx + rw + 1:
+                    return True
+        return False
 
     # SyncTeX can report an adjacent source line when PDF prose wraps or joins source lines.
     start = offsets[max(0, first - 2)]
@@ -3275,62 +3360,95 @@ def semantic_pdf_field(index, anchor, page, x, y, metrics, source_overrides=None
     def ref_span(ref):
         return ref.start(), ref.end(3) + 1 if "(" not in ref[1] else ref.end()
 
+    def context(a, b, left, right):
+        return _context_match_score(masked[max(0, a - 240):a], masked[b:b + 240],
+                                    rendered[max(0, left - 120):left], rendered[right:right + 120],
+                                    bib_map=bib, label_map=labels)
+
+    def choose_span(spans, left, right):
+        if not spans:
+            return None
+        if len(spans) == 1:
+            return spans[0]
+        ranked = sorted(((context(a, b, left, right), (a, b)) for a, b in spans), reverse=True)
+        return ranked[0][1] if ranked[0][0] > ranked[1][0] else None
+
     for kind, pattern in (("cite", _PDF_CITATION), ("ref", _PDF_REFERENCE)):
         for match in pattern.finditer(rendered):
-            boxes = fragments(*match.span())
-            if not contains(boxes):
+            if not contains(*match.span()):
                 continue
             span = None
             if kind == "cite":
                 span = _match_single_citation(snippet, atoms, match[0], bib,
                                               context_before=rendered[:match.start()], context_after=rendered[match.end():],
-                                              full_field=True)
+                                              label_map=labels, full_field=True)
                 if span is None and len(cites) == 1:
                     span = cites[0]
             else:
                 matching = [ref for ref in refs if plain_text(_expand_refs_for_scoring(ref[0], labels), strip_numbers=False)
                             == plain_text(match[0], strip_numbers=False)]
-                if len(matching) == 1:
-                    span = ref_span(matching[0])
+                span = choose_span([ref_span(ref) for ref in matching], *match.span())
             if span is None:
                 literal = list(re.finditer(re.escape(" ".join(match[0].split())).replace(r"\ ", r"[\s~]+"), snippet, re.I))
                 if len(literal) == 1:
                     span = literal[0].span()
             absolute = tuple(start + pos for pos in span) if span else None
-            return result(kind, " ".join(match[0].split()), boxes, absolute)
+            return result(kind, " ".join(match[0].split()), fragments(*match.span()), absolute)
 
+    bare_refs = defaultdict(list)
     for ref in refs:
         label = labels.get(ref[3], {})
         number = label.get("number")
         if not number or ref[1].strip():
             continue
         printed = f"({number})" if ref[2].lower() == "eqref" else number
+        bare_refs[printed].append(ref_span(ref))
+    for printed, spans in bare_refs.items():
         for match in re.finditer(r"(?<![\w.])" + re.escape(printed) + r"(?!\w|\.\d)", rendered):
-            boxes = fragments(*match.span())
-            if contains(boxes):
-                a, b = ref_span(ref)
-                return result("ref", match[0], boxes, (start + a, start + b))
+            if contains(*match.span()):
+                span = choose_span(spans, *match.span())
+                return result("ref", match[0], fragments(*match.span()), tuple(start + pos for pos in span) if span else None)
 
     # Normalize glyph by glyph so the matched PDF range still has exact display offsets.
+    # Radical placement varies across PDF text layers; match the radicand with its surrounding formula.
     folded = [(i, token) for i, ch in enumerate(rendered) if (token := "." if ch == "." else _math_plain(ch))]
     compact = "".join(token for _, token in folded)
     positions = [i for i, token in folded for _ in token]
+    candidates = []
     for a, b, kind, *_ in atoms:
         raw = snippet[a:b]
-        if kind != "math" or not _detect_math_expression(raw, macros):
+        math = _detect_math_expression(raw, macros) if kind == "math" else None
+        if not math:
             continue
-        needle = _math_plain(raw, macros).replace(" ", "")
-        if not needle:
+        tokens = _math_plain(raw, macros).split()
+        if not tokens:
             continue
-        for match in re.finditer(re.escape(needle), compact):
+        optional_root = r"\sqrt" in raw and any(token != "sqrt" for token in tokens)
+        pattern = "".join("(?:sqrt)?" if optional_root and token == "sqrt" else re.escape(token) for token in tokens)
+        inner = re.sub(r"\\(?:left|right)(?![a-zA-Z])\s*", "", math["math_inner"].strip())
+        prefix = re.match(r"[([{,;|!]+", inner)
+        suffix = re.search(r"[)\]},;|!]+$", inner)
+        starts_with_root = inner.startswith(r"\sqrt")
+        source_before = _semantic_edge_tokens(_inline_source_context(masked[max(0, a - 120):a], bib, labels))
+        source_after = _semantic_edge_tokens(_inline_source_context(masked[b:b + 120], bib, labels))
+        for match in re.finditer(pattern, compact):
+            if ((match.start() and positions[match.start() - 1] == positions[match.start()]) or
+                    (match.end() < len(positions) and positions[match.end()] == positions[match.end() - 1])):
+                continue  # A token such as "approx" represents one glyph and cannot be split.
             left, right = positions[match.start()], positions[match.end() - 1] + 1
             if rendered[left:left + 1].isalnum() and left and rendered[left - 1].isalnum():
                 continue
             if rendered[right - 1:right].isalnum() and rendered[right:right + 1].isalnum():
                 continue
-            boxes = fragments(left, right)
-            if contains(boxes):
-                return result("math", rendered[left:right], boxes, (start + a, start + b))
+            left, right, anchors = _inline_math_bounds(rendered, left, right, prefix, suffix, starts_with_root,
+                                                       source_before, source_after)
+            if contains(left, right):
+                candidates.append((context(a, b, left, right) + 3 * anchors, len(match[0]), left, right, a, b))
+    if candidates:
+        best = max(candidates)
+        _, _, left, right, a, b = best
+        span = None if any(candidate[:4] == best[:4] and candidate != best for candidate in candidates) else (start + a, start + b)
+        return result("math", rendered[left:right], fragments(left, right), span)
     return None
 
 

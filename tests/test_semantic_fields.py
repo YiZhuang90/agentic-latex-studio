@@ -117,6 +117,51 @@ class SemanticFields(unittest.TestCase):
         self.assertEqual(field["selected_text"], "2.5 × 10³")
         self.assertEqual(field["rects_bp"], [[88, 45, 72, 13]])
 
+    def test_inline_root_with_or_without_a_pdf_radical_glyph(self):
+        for rendered, expected in (("Take √4 now.", r"\sqrt{4}"), ("Take 4 now.", r"\sqrt{4}"),
+                                   ("Take sqrt now.", "sqrt")):
+            with self.subTest(rendered=rendered):
+                field = self.field(f"Take ${expected}$ now.", [metric(rendered)], (83, 51))
+                self.assertEqual(field["math_inner"], expected)
+                self.assertEqual(field["selected_text"], rendered.split()[1])
+
+    def test_dean_formula_uses_its_prose_and_citation_boundaries(self):
+        inner = r"\De = \Rey\sqrt{\delta} \approx 12"
+        source = (r"\newcommand{\De}{\mathrm{De}}" + "\n"
+                  r"At a given $\Rey$, the critical point would move to higher $\Rey$, "
+                  rf"and change only above a Dean number ${inner}$ \citep{{white1929streamline,ito1959friction}}.")
+        before = "and change only above a Dean number "
+        formula = "De = Re 𝛿≈12"
+        x0, x1 = 40 + 8 * len(before), 40 + 8 * (len(before) + len(formula))
+        radical_x = x0 + 8 * len("De = Re")
+        rows = [metric("At a given Re, the critical point would move to higher Re,", y=31),
+                metric("√", x=radical_x, y=37), metric(f"{before}{formula} (White 1929; Ito 1959).")]
+        for x in (x0 + 4, x0 + 48, radical_x + 4, x1 - 4):
+            with self.subTest(x=x):
+                field = self.field(source, rows, (x, 51), (2, 2))
+                self.assertEqual(field["math_inner"], inner)
+                self.assertEqual(field["selected_text"], "De = Re√𝛿≈12")
+                self.assertEqual(field["rects_bp"], [[x0, 45, x1 - x0, 13]])
+        earlier = self.field(source, rows, (40 + 8 * rows[0]["text"].rindex("Re") + 4, 37), (2, 2))
+        self.assertEqual(earlier["math_inner"], r"\Rey")
+        self.assertEqual(earlier["phrase_span"][0], source.index(r"$\Rey$", source.index("higher")))
+
+    def test_repeated_references_resolve_to_the_contextual_source_span(self):
+        for command, printed in ((r"section~\ref{sec:test}", "section 2.1"), (r"\eqref{sec:test}", "(2.1)")):
+            source = f"First see {command} for methods. Then consult {command} for results."
+            rendered = f"First see {printed} for methods. Then consult {printed} for results."
+            x = 40 + 8 * rendered.rindex(printed) + 12
+            field = self.field(source, [metric(rendered)], (x, 52))
+            self.assertEqual(field["phrase_span"], [source.rindex(command), source.rindex(command) + len(command)])
+
+    def test_repeated_citations_resolve_to_the_contextual_source_span(self):
+        cmd = r"\citep{author1929}"
+        source = f"Earlier {cmd} describes methods. Later {cmd} discusses results."
+        rendered = "Earlier (Author 1929) describes methods. Later (Author 1929) discusses results."
+        x = 40 + 8 * rendered.rindex("Author") + 12
+        field = self.field(source, [metric(rendered)], (x, 52))
+        self.assertEqual(field["phrase_span"], [source.rindex(cmd), source.rindex(cmd) + len(cmd)])
+
     def test_cross_reference_includes_the_prefix(self):
         field = self.field(r"See section~\ref{sec:test} for details.", [metric("See section 2.1 for details.")], (146, 52))
         self.assertTrue(field["is_cross_ref"])
@@ -132,11 +177,55 @@ class SemanticFields(unittest.TestCase):
             self.assertEqual(field["rects_bp"], [[72, 45, 8, 13], [80, 45, 24, 13]])
 
     def test_inline_formula_includes_a_separate_exponent_span(self):
-        field = self.field(r"See $2.5 \times 10^{-3}$ for details.",
-                           [metric("See 2.5 × 10"), metric("−3", 136, 39), metric("for details.", 157)], (143, 46))
+        rows = [metric("See 2.5 × 10"), metric("−3", 136, 39), metric("for details.", 157),
+                metric("Reynolds", 136, 59)]
+        field = self.field(r"See $2.5 \times 10^{-3}$ for details. Reynolds", rows, (143, 46))
         self.assertTrue(field["is_math"])
         self.assertEqual(field["phrase_tex"], r"$2.5 \times 10^{-3}$")
-        self.assertEqual(field["rects_bp"], [[72, 45, 64, 13], [136, 39, 16, 13]])
+        self.assertEqual(field["rects_bp"], [[72, 45, 64, 13], [136, 45, 16, 13]])
+
+    @unittest.skipUnless(Path(r"D:\Projects\Puff\main_v2.pdf").is_file(), "Puff PDF fixture is unavailable")
+    def test_dean_formula_and_prose_height_on_a_puff_pdf_copy(self):
+        import pymupdf
+        from server.renderer import Renderer
+
+        puff = Path(r"D:\Projects\Puff")
+        root = self.source.parent
+        for name in ("main_v2.tex", "main_v2.pdf", "ref.bib"):
+            shutil.copyfile(puff / name, root / name)
+        source = root / "main_v2.tex"
+        renderer = Renderer(root)
+        self.addCleanup(renderer.close)
+        snapshot = renderer.snapshot(root / "main_v2.pdf", root / "unused.synctex.gz", source)
+        with pymupdf.open(stream=snapshot.pdf, filetype="pdf") as pdf:
+            page = pdf[1]
+            beginning = page.search_for("De = Re")[0]
+            end = next(box for box in page.search_for("12") if 0 < box.x0 - beginning.x1 < 40
+                       and abs(box.y0 - beginning.y0) < 4)
+            click = next(box for box in page.search_for("Re") if beginning.contains(box))
+            point = (click.tl + click.br) / 2
+            snapshot.index.by_page[2] = [(2, str(source), 53, (beginning.x0, beginning.y0, 120, 13), "h")]
+            field = snapshot.inverse(2, point.x, point.y, selected_text="Re", semantic=True)
+            self.assertEqual(field["math_inner"], r"\De = \Rey\sqrt{\delta} \approx 12")
+            self.assertIn("√", field["selected_text"])
+            self.assertAlmostEqual(min(rect[0] for rect in field["rects_bp"]), beginning.x0, delta=0.1)
+            self.assertAlmostEqual(max(rect[0] + rect[2] for rect in field["rects_bp"]), end.x1, delta=0.1)
+            prose = next(box for box in page.search_for("Dean number") if abs(box.y0 - beginning.y0) < 4)
+            for _, top, _, height in field["rects_bp"]:
+                self.assertAlmostEqual(top, prose.y0, delta=0.1)
+                self.assertAlmostEqual(top + height, prose.y1, delta=0.1)
+
+            abstract = pdf[0]
+            number = abstract.search_for("2.5")[0]
+            prose = next(box for box in abstract.search_for("perceptible") if abs(box.y0 - number.y0) < 3)
+            next_line = next(box for box in abstract.search_for("Reynolds") if 0 < box.y0 - prose.y1 < 5)
+            snapshot.index.by_page[1] = [(1, str(source), 39, (number.x0, number.y0, 55, 13), "h")]
+            point = (number.tl + number.br) / 2
+            field = snapshot.inverse(1, point.x, point.y, selected_text="2.5", semantic=True)
+            self.assertEqual(field["math_inner"], r"2.5\times10^{-3}")
+            for _, top, _, height in field["rects_bp"]:
+                self.assertAlmostEqual(height, prose.height, delta=0.1)
+                self.assertLess(top + height, next_line.y0)
 
     def test_bare_equation_reference_keeps_parentheses(self):
         field = self.field(r"See (the derivation at \eqref{sec:test}) for details.",

@@ -12,6 +12,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent 
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
+import { Textarea } from "../components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../components/ui/tooltip";
 import type { Anchor, LabelCategory, LabelOption, ParagraphEditAnchor, PdfLineMetric, RefItem, Size } from "./contracts";
 import { createTranslator, type Lang } from "./i18n";
@@ -22,6 +23,31 @@ export interface DirectEditSavePayload {
   replacement: string;
   overrideSpan?: [number, number];
   overrideOriginal?: string;
+}
+
+export function SourceEditor({ tex, lang, working, onCancel, onConfirm }: {
+  tex: string; lang: Lang; working: boolean; onCancel: () => void; onConfirm: (tex: string) => void;
+}) {
+  const t = createTranslator(lang);
+  return <form onSubmit={event => {
+    event.preventDefault();
+    onConfirm(String(new FormData(event.currentTarget).get("paragraph")));
+  }}>
+    <div className="mb-2 text-sm font-medium">{t("原文窗口")}</div>
+    <Textarea name="paragraph" aria-label={t("段落 LaTeX 源文")} defaultValue={tex}
+      autoFocus rows={12} spellCheck={false} disabled={working}
+      className="min-h-[200px] max-h-[45vh] resize-none px-3 py-2.5 font-mono leading-relaxed"
+      onKeyDown={event => {
+        if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing) {
+          event.preventDefault();
+          event.currentTarget.form?.requestSubmit();
+        }
+      }} />
+    <div className="mt-2 flex justify-end gap-2">
+      <Button type="button" variant="ghost" size="sm" className="px-3" disabled={working} onClick={onCancel}>{t("取消")}</Button>
+      <Button type="submit" variant="brand" size="sm" className="px-3" disabled={working}>{t("确认")}</Button>
+    </div>
+  </form>;
 }
 
 /* -------------------------------------------------------------------------- */

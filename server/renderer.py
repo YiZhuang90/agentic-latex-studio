@@ -130,7 +130,7 @@ class Snapshot:
             if live_lines is None:
                 with MUPDF_LOCK:
                     lines, margins, *_ = _extract_pdf_lines_fast(self.pdf, page, keep_math_glyphs=True)
-                metrics = list(map(pdf_line_metric, lines + margins))
+                metrics = [pdf_line_metric(line, semantic=True) for line in lines + margins]
                 field_x, field_y = x, y
             field = semantic_pdf_field(self.index, result, page, field_x, field_y, metrics, source_overrides,
                                        live=live_lines is not None)
