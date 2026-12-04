@@ -1415,6 +1415,8 @@ test("text and box selections fly into the left Agent Queue and edited instructi
     assert.ok(Math.abs(trayBox.y + trayBox.height / 2 - (superpowers.y + superpowers.height / 2)) <= 1, "the orb is centered on the toolbar row");
     assert.equal(trayBox.height, 36, "the frosted-glass orb keeps the 36px circle");
     assert.equal(trayBox.width, 36);
+    assert.match(await tray.locator("svg path").first().getAttribute("d"), /^M12 2\.5C12\.55 8\.1/, "the Gemini four-pointed star outline");
+    assert.match(await tray.evaluate(node => getComputedStyle(node, "::before").backgroundImage), /conic-gradient/, "the rainbow neon ring sits behind the button");
     assert.equal(await tray.locator("[data-jar-firefly]").count(), 0, "an empty orb holds no fireflies");
 
     for (const [i, [start, end, comment]] of [

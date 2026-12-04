@@ -4495,7 +4495,7 @@ className="agent-queue-panel flex shrink-0 flex-col overflow-hidden bg-card"
                         aria-controls="agent-queue" aria-label={t("待发送给 Agent（{count} 条）").replace("{count}", String(pending.length))}
                         onClick={() => setAgentQueueOpen(open => !open)}
                         data-held={pending.length > 0 ? "" : undefined}
-                        className={cn("agent-jar relative inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full border border-white/18 bg-zinc-950/75 text-white shadow-lg backdrop-blur-md hover:bg-zinc-900/80 focus-visible:outline-2 focus-visible:outline-ring",
+                        className={cn("agent-jar agent-rainbow relative isolate inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full border border-white/18 bg-zinc-950/80 text-white shadow-lg backdrop-blur-md hover:bg-zinc-900/80 focus-visible:outline-2 focus-visible:outline-ring",
                           agentQueueOpen && "border-brand/60 ring-1 ring-brand/30")}>
                         <span aria-hidden="true" className="agent-jar-glass pointer-events-none absolute inset-0 overflow-hidden rounded-full">
                           {Array.from({ length: Math.min(pending.length, 6) }, (_, i) => (
@@ -4504,7 +4504,9 @@ className="agent-queue-panel flex shrink-0 flex-col overflow-hidden bg-card"
                                 animationDelay: `${-i * 0.9}s, ${-i * 0.6}s`, ["--dx" as string]: `${[5, -6, 4, -4, 6, -5][i]}px`, ["--dy" as string]: `${[-6, 5, -4, -5, 4, -3][i]}px` }} />
                           ))}
                         </span>
-                        <Inbox className="relative z-10 size-4" strokeWidth={1.75} />                        {pending.length > 0 && <span data-agent-tray-badge="" aria-hidden="true"
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinejoin="round" aria-hidden="true" className="relative z-10 size-[17px]">
+                          <path d="M12 2.5C12.55 8.1 15.9 11.45 21.5 12C15.9 12.55 12.55 15.9 12 21.5C11.45 15.9 8.1 12.55 2.5 12C8.1 11.45 11.45 8.1 12 2.5Z" />
+                        </svg>                        {pending.length > 0 && <span data-agent-tray-badge="" aria-hidden="true"
                           className="absolute -top-0.5 -right-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-brand px-1 text-[10px] font-semibold tabular-nums text-brand-foreground shadow-xs">
                           {pending.length > 99 ? "99+" : pending.length}
                         </span>}
