@@ -63,19 +63,47 @@ type FormatAction = ProseFormat | "strike" | "clear" | { color: string };
 const headingCommands = { body: "", h1: "section", h2: "subsection", h3: "subsubsection" } as const;
 
 export function headingDepth(anchor?: Anchor) {
-  return anchor?.heading_level ?? Math.max(0, Object.values(headingCommands).indexOf(anchor?.heading?.command ?? ""));
+  const command = anchor && headingTarget(anchor)?.command;
+  return command ? Object.values(headingCommands).indexOf(command) : anchor?.heading_level ?? 0;
 }
 
 export function headingEdit(anchor: Anchor, level: HeadingLevel): DirectEditSavePayload | undefined {
   const command = headingCommands[level];
-  const current = anchor.heading;
+  const current = headingTarget(anchor);
   if (current) {
     if (command === current.command) return;
     return { replacement: command ? `\\${command}${current.tex.slice(current.command.length + 1)}` : current.body,
       overrideSpan: current.span, overrideOriginal: current.tex };
   }
+  if (anchor.heading_level) return;
   const phrase = anchor.phrase_tex ?? anchor.tex_snippet;
   if (command && phrase.trim()) return { replacement: phrase.replace(/\S[\s\S]*\S|\S/, text => `\\${command}{${text}}`) };
+}
+
+function headingTarget(anchor: Anchor): Anchor["heading"] {
+  if (anchor.heading) return anchor.heading;
+  const { tex_snippet: tex, edit_span: span } = anchor;
+  if (!span || !tex || Array.from(tex).length !== span[1] - span[0]) return;
+  const phrase = anchor.phrase_span ?? span;
+  // Mask comments without shifting source offsets.
+  const source = tex.replace(/\\[^\n]|%[^\r\n]*/g, token => token.startsWith("%") ? " ".repeat(token.length) : token);
+  for (const match of source.matchAll(/(?<!\\)\\(section|subsection|subsubsection)(?![a-zA-Z@])\*?\s*/g)) {
+    let opening = match.index + match[0].length;
+    if (source[opening] === "[") {
+      const shortTitle = readBalancedBraces(source, opening, "[", "]");
+      if (!shortTitle) continue;
+      opening = shortTitle.end + source.slice(shortTitle.end).match(/^\s*/)![0].length;
+    }
+    const body = readBalancedBraces(source, opening);
+    if (!body) continue;
+    const start = span[0] + Array.from(tex.slice(0, match.index)).length;
+    const end = start + Array.from(tex.slice(match.index, body.end)).length;
+    if (phrase[0] >= end || phrase[1] <= start) continue;
+    if (phrase[0] < start && source.slice(0, match.index).trim()) continue;
+    if (phrase[1] > end && !/^\s*(?:\\label\s*\{[^{}]*\}\s*)*$/.test(source.slice(body.end))) continue;
+    return { command: match[1] as NonNullable<Anchor["heading"]>["command"], span: [start, end],
+      tex: tex.slice(match.index, body.end), body: tex.slice(opening + 1, body.end - 1) };
+  }
 }
 
 function applyPhraseStyles(
@@ -102,8 +130,8 @@ type ProseNode =
   | { kind: "opaque" }
   | { kind: "style"; contentStart: number; children: ProseNode[] };
 
-function readBalancedBraces(src: string, start: number): { content: string; end: number } | null {
-  if (src[start] !== "{") return null;
+function readBalancedBraces(src: string, start: number, open = "{", close = "}"): { content: string; end: number } | null {
+  if (src[start] !== open) return null;
   let i = start + 1;
   let depth = 1;
   while (i < src.length && depth > 0) {
@@ -112,8 +140,14 @@ function readBalancedBraces(src: string, start: number): { content: string; end:
       i += 2;
       continue;
     }
-    if (ch === "{") depth++;
-    else if (ch === "}") depth--;
+    if (open === "[" && ch === "{") {
+      const group = readBalancedBraces(src, i);
+      if (!group) return null;
+      i = group.end;
+      continue;
+    }
+    if (ch === open) depth++;
+    else if (ch === close) depth--;
     i++;
   }
   if (depth !== 0) return null;

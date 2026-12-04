@@ -52,7 +52,8 @@ after(async () => {
 
 // `turbo` serves frames that the test releases one at a time. `paragraph` resolves direct-edit clicks.
 function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45, 88, 58], paragraph, words, field,
-                   actionFrames = false, existingAnnotations = [], reviewAnnotations, insertAnchor, heading, figures, documentClass, message = false, initialAvailability = turbo, deferFigureEdit = false }) {
+                   actionFrames = false, existingAnnotations = [], reviewAnnotations, insertAnchor, heading, figures, documentClass,
+                   message = false, diagnostics = null, fixDiagnostics, initialAvailability = turbo, deferFigureEdit = false }) {
   let seq = 1;
   let mode = "normal";
   let word = "Sample";
@@ -70,6 +71,7 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
   const annotations = [];
   const remarkActions = [];
   const messages = [];
+  const messageMetadata = [];
   const figureEdits = [];
   let finishFigureEdit;
   const pdfImports = [];
@@ -95,7 +97,7 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
       document_class: documentClass,
     },
     rendered_remarks: marks(), rendered_figures: figures, annotations: existingAnnotations,
-    diagnostics: null,
+    diagnostics,
     focus_target: null,
     text_layer: [words ?? [[...wordBox, word]]],
   });
@@ -113,6 +115,7 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
     } };
     if (request.method === "ui/message" && message) {
       messages.push(request.params.content[0].text);
+      messageMetadata.push(request.params._meta);
       return { result: {} };
     }
     const { name, arguments: args = {} } = request.params ?? {};
@@ -126,6 +129,7 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
         case "latex_studio_app_project": return ok({ projects: [] });
         case "latex_studio_app_checkpoints": return ok({ entries: [] });
         case "latex_studio_app_proofread": return ok({ status: "idle" });
+        case "latex_studio_app_fix_diagnostics": return ok(fixDiagnostics(args));
         case "latex_studio_app_export":
           exports.push(args);
           return ok({ status: "ok", mode: args.mode, output_path: "C:/ui-regression/export.pdf",
@@ -216,7 +220,7 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
   }
 
   return { reply, directEdits, insertLookups, insertions, turboRequests, unexpected, lookups, annotations,
-    remarkActions, messages, figureEdits, pdfImports, exports, healthChecks, flushes, compiles,
+    remarkActions, messages, messageMetadata, figureEdits, pdfImports, exports, healthChecks, flushes, compiles,
     setHealth: next => { health = next; }, finishFigureEdit: () => finishFigureEdit() };
 }
 
@@ -856,6 +860,30 @@ test("heading pill and shortcuts convert H1, H2, H3 and Body while retaining an 
   });
 });
 
+for (const [option, expected] of [[/^H1 /, "\\section{Facility}"], ["正文", "Facility"]]) {
+  test(`Facility heading dropdown replaces the outer subsection with ${expected}`, async () => {
+    const command = "\\subsection{Facility}";
+    const label = "\\label{sec:facility}";
+    const source = command + label;
+    const start = 20;
+    const phraseStart = start + command.indexOf("Facility");
+    const heading = { tex_snippet: source, edit_span: [start, start + source.length],
+      phrase_tex: "Facility", phrase_span: [phraseStart, phraseStart + "Facility".length] };
+    const words = [[40, 45, 55, 58, "1.1"], [61, 45, 111, 58, "Facility"]];
+    await withStudio({ apiVersion: 4, heading, words }, async ({ page, app, mock }) => {
+      await page.mouse.dblclick(...(await pagePoint(app))(81, 51));
+      const toolbar = app.getByRole("toolbar", { name: "文本样式" });
+      await toolbar.getByRole("button", { name: "H2", exact: true }).click();
+      assert.equal(mock.lookups[0].selected_text, "Facility");
+      await app.getByRole("menuitemradio", { name: option }).click();
+      await waitUntil(() => mock.directEdits.length === 1, "Facility heading conversion");
+      const { edit_span: span, original_snippet: original, replacement } = mock.directEdits[0];
+      assert.deepEqual([span, original], [[start, start + command.length], command]);
+      assert.equal(source.slice(0, span[0] - start) + replacement + source.slice(span[1] - start), expected + label);
+    });
+  });
+}
+
 for (const preceding of [0, 1]) {
   test(`numbered Introduction heading enforces hierarchy with preceding level ${preceding}`, async () => {
     const tex = "\\section{Introduction}";
@@ -1286,6 +1314,27 @@ test("the annotations drawer imports reviewed PDFs and dispatches author-tagged 
   });
 });
 
+test("AI Fix sends the cited compile error to a new Flash background conversation", async () => {
+  const first_error = { file: texPath, line: 12, message: "Missing $ inserted" };
+  const diagnostics = { first_error, errors: [first_error], error_count: 1, warnings_count: 0,
+    overfull_boxes: [], undefined_citations: [], undefined_refs: [] };
+  const prompt = `Agentic LaTeX Studio「AI 修复」latex-fixer ${texPath}:12`;
+  const fixDiagnostics = args => {
+    assert.deepEqual(args, { tex_path: texPath, agent_items: [{ kind: "error", ...first_error }] });
+    return { applied_count: 0, agent_prompt: "", compile_fix_prompt: prompt };
+  };
+  await withStudio({ apiVersion: 4, message: true, diagnostics, fixDiagnostics }, async ({ app, mock }) => {
+    await app.getByRole("button", { name: /文档面板/ }).click();
+    await app.getByRole("button", { name: "诊断", exact: true }).click();
+    const button = app.getByRole("button", { name: "AI 修复", exact: true });
+    assert.match(await button.getAttribute("title"), /\(flash\)/);
+    await button.click();
+    await waitUntil(() => mock.messages.length === 1, "background repair request");
+    assert.deepEqual(mock.messages, [prompt]);
+    assert.deepEqual(mock.messageMetadata[0]["com.google.antigravity/message"], { target: "new", model: "flash" });
+  });
+});
+
 test("window blur hides the Stage A caret and clears PDF selection after pointer departure", async () => {
   await withStudio({ apiVersion: 4, turbo: true, paragraph: stageAParagraph({ tex: "Sample", box: sampleBox }) }, async ({ page, app, mock }) => {
       const point = await pagePoint(app);
@@ -1378,7 +1427,8 @@ for (const [kind, selected, tex, words, rects, point] of [
       assert.equal(mock.annotations[0].selected_text, selected);
       assert.deepEqual(mock.annotations[0].rects_bp, rects);
 
-      await page.mouse.dblclick(...absolute);
+      await app.getByRole("complementary", { name: "文档详情" }).waitFor();
+      await page.mouse.dblclick(...(await pagePoint(app))(...point));
       await waitUntil(() => mock.lookups.filter(request => request.semantic_field).length === 2, "direct field lookup");
       await app.locator(`[data-pdf-selection="${kind}"]`).first().waitFor();
       await app.locator("html").evaluate(node => {

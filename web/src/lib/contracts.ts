@@ -183,6 +183,7 @@ export interface LocalReplacementItem {
 export interface FixDiagnosticsResponse {
   applied_count: number;
   agent_prompt: string;
+  compile_fix_prompt?: string;
   build?: Record<string, unknown> | null;
 }
 export interface Projection {

@@ -3081,6 +3081,15 @@ function Studio() {
           : prev);
       }
       let sentToAgent = false;
+      if (res.compile_fix_prompt && capabilities.message) {
+        const msgRes = await app.sendMessage({
+          role: "user",
+          content: [{ type: "text", text: res.compile_fix_prompt }],
+          _meta: { "com.google.antigravity/message": { target: "new", model: "flash" } },
+        } as Parameters<App["sendMessage"]>[0]);
+        if ("isError" in msgRes && msgRes.isError) throw new Error("宿主拒绝了后台 AI 修复请求");
+        sentToAgent = true;
+      }
       if (res.agent_prompt && capabilities.message) {
         const msgRes = await app.sendMessage({ role: "user", content: [{ type: "text", text: res.agent_prompt }] });
         if ("isError" in msgRes && msgRes.isError) throw new Error("宿主拒绝了发送修复请求");
@@ -3115,16 +3124,19 @@ function Studio() {
   }
 
   function aiFixButton(item: AgentFixItem) {
+    const compileError = item.kind === "error";
     return (
       <Button
         size="sm"
         variant="outline"
         className="h-6 shrink-0 px-2 text-[11px]"
         disabled={!capabilities.message || working || !doc}
-        title={capabilities.message ? t("交由 Agent 定位并修复", "Send to Agent to locate & fix") : t("当前宿主不支持直接发给 Agent", "Host does not support messaging Agent")}
+        title={!capabilities.message ? t("当前宿主不支持直接发给 Agent", "Host does not support messaging Agent") : compileError
+          ? t("由轻量后台模型 (flash) 自动修复并验证编译", "Auto-fix & recompile via lightweight background model (flash)")
+          : t("交由 Agent 定位并修复", "Send to Agent to locate & fix")}
         onClick={() => applyDiagnosticFixes({ agentItems: [item] })}
       >
-        {t("AI 修复")}
+        {t(compileError ? "AI 修复" : "发给 AI")}
       </Button>
     );
   }

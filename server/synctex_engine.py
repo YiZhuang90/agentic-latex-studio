@@ -1544,6 +1544,9 @@ def _scan_balanced_group(text, pos, open_ch="{", close_ch="}"):
             nl = text.find("\n", i)
             i = n if nl < 0 else nl + 1
             continue
+        if open_ch == "[" and ch == "{":
+            i = _scan_balanced_group(text, i)
+            continue
         if ch == open_ch:
             depth += 1
         elif ch == close_ch:
@@ -3010,8 +3013,9 @@ _SCOPED_TEXT_CMD_RE = re.compile(
     r"\s*(?:\[[^\]]*\]\s*)?\{"
 )
 
-_HEADING_RE = re.compile(r"(?<!\\)\\(section|subsection|subsubsection)\*?\s*(?:\[[^\]]*\]\s*)?\{")
+_HEADING_RE = re.compile(r"(?<!\\)\\(section|subsection|subsubsection)(?![a-zA-Z@])\*?\s*")
 _HEADING_LEVELS = {"section": 1, "subsection": 2, "subsubsection": 3}
+_HEADING_LABELS_RE = re.compile(r"\s*(?:\\label\s*\{[^{}]*\}\s*)*")
 
 
 def _heading_context(source, start, end, selected_text=""):
@@ -3021,21 +3025,27 @@ def _heading_context(source, start, end, selected_text=""):
     current = None
     children = False
     for match in _HEADING_RE.finditer(masked):
-        first, body_start = match.span()
-        level = _HEADING_LEVELS[match[1]]
+        first, opening = match.span()
         if current and first < current[2]:
             continue
+        if not current and first >= end:
+            break
+        if masked[opening:opening + 1] == "[":
+            opening = _scan_balanced_group(masked, opening, "[", "]")
+            while opening < len(masked) and masked[opening].isspace():
+                opening += 1
+        if masked[opening:opening + 1] != "{":
+            continue
+        last = _scan_balanced_group(masked, opening)
+        if masked[last - 1:last] != "}":
+            continue
+        level = _HEADING_LEVELS[match[1]]
         if current:
             children = level > current[0]
             break
-        if first >= end:
-            break
-        last = _scan_balanced_group(masked, body_start - 1)
-        if masked[last - 1:last] != "}":
-            continue
-        body = source[body_start:last - 1]
+        body = source[opening + 1:last - 1]
         # A line-based anchor can also include the heading's attached label.
-        if first <= start < last and (end <= last or not selected_text or
+        if first <= start < last and (end <= last or _HEADING_LABELS_RE.fullmatch(masked, last, end) or not selected_text or
                                       plain_text(selected_text, strip_numbers=True) == plain_text(body, strip_numbers=True)):
             current = (level, first, last, body, match[1])
         elif last <= start and (level == 1 or preceding >= level - 1):

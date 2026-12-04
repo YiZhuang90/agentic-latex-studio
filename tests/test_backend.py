@@ -3988,7 +3988,7 @@ class PDFTests(TemporaryCase):
         self.assertTrue(bad_overlap.get("isError"))
 
         # Valid batch: 2 body replacements (passed out of order to verify descending application)
-        # + BOTH auto_fix_ids + 1 agent_item
+        # + both auto_fix_ids and one diagnostic for each agent route
         with patch.object(studio, "build", return_value={"status": "ok", "page_count": 1, "pass_count": 1}) as build_mock:
             res = dispatch(studio, "tools/call", {
                 "name": "latex_studio_app_fix_diagnostics",
@@ -4002,6 +4002,7 @@ class PDFTests(TemporaryCase):
                          "original_snippet": "the the", "replacement": "the"},
                     ],
                     "agent_items": [
+                        {"kind": "error", "file": str(main), "line": 6, "message": "Missing $ inserted"},
                         {"kind": "Overfull", "file": str(main), "line": 7, "message": "Overfull \\hbox (12pt too wide)"},
                     ],
                 },
@@ -4013,6 +4014,13 @@ class PDFTests(TemporaryCase):
         self.assertIn("Overfull", payload["agent_prompt"])
         self.assertIn("An overfull line sits here.", payload["agent_prompt"])
         self.assertIn("latex_compile", payload["agent_prompt"])
+        self.assertNotIn("Missing $ inserted", payload["agent_prompt"])
+        prompt = payload["compile_fix_prompt"]
+        self.assertIn('invoke_subagent(TypeName="latex-fixer", Role="LaTeX Diagnostic Fixer", Model="flash",', prompt)
+        self.assertIn(f"{main}:6", prompt)
+        self.assertIn("Missing $ inserted", prompt)
+        self.assertNotIn("Overfull", prompt)
+        self.assertNotIn("supercritical", prompt)
 
         updated = main.read_bytes().decode("utf-8")
         self.assertIn("\\RequirePackage{xcolor}\r\n", updated)

@@ -70,3 +70,28 @@ test("heading controls promote prose and preserve attached labels, nested text a
   assert.deepEqual(headingEdit({ phrase_tex: " Lifetimes " }, "h2"), { replacement: " \\subsection{Lifetimes} " });
   assert.equal(headingEdit({ phrase_tex: "Lifetimes" }, "body"), undefined);
 });
+
+test("a Facility phrase anchor replaces the outer heading when heading metadata is missing", () => {
+  const prefix = "  % 🌊\n  ";
+  const base = 17;
+  const length = text => Array.from(text).length;
+  for (const shortTitle of ["", "*[{Short]} title] "]) {
+    const heading = `\\subsection${shortTitle}{Facility}`;
+    const label = "\\label{sec:facility}";
+    const tex = prefix + heading + label;
+    const start = base + length(prefix);
+    const phraseStart = start + heading.indexOf("Facility");
+    const anchor = { tex_snippet: tex, edit_span: [base, base + length(tex)],
+      phrase_tex: "Facility", phrase_span: [phraseStart, phraseStart + "Facility".length] };
+    assert.deepEqual(headingEdit({ ...anchor, heading_level: 2 }, "h1"), {
+      replacement: `\\section${shortTitle}{Facility}`, overrideSpan: [start, start + heading.length], overrideOriginal: heading,
+    });
+    assert.deepEqual(headingEdit(anchor, "body"), {
+      replacement: "Facility", overrideSpan: [start, start + heading.length], overrideOriginal: heading,
+    });
+    assert.deepEqual(headingEdit({ ...anchor, phrase_span: [phraseStart, anchor.edit_span[1]] }, "body"),
+      headingEdit(anchor, "body"));
+    assert.equal(headingEdit(anchor, "h2"), undefined);
+  }
+  assert.equal(headingEdit({ heading_level: 2, phrase_tex: "Facility" }, "h1"), undefined);
+});

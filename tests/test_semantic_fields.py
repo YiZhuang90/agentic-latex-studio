@@ -256,6 +256,23 @@ class SemanticFields(unittest.TestCase):
                 self.assertTrue(clicked["direct_editable"], clicked)
                 self.assertEqual(tuple(clicked[k] for k in keys), expected)
 
+    def test_facility_phrase_keeps_outer_heading_command_and_excludes_label(self):
+        index = SyncIndex(self.source, self.source.parent / "unused.synctex.gz")
+        prefix = "\\section{Methods}\r\n"
+        for short_title in ("", "*[{Short]} title] % heading comment\r\n  "):
+            with self.subTest(short_title=short_title):
+                command = rf"\subsection{short_title}{{Test Facility}}"
+                self.source.write_bytes((prefix + command + r"\label{sec:facility}" + "\r\n").encode())
+                line = 2 + short_title.count("\n")
+                index.by_page[1] = [(1, str(self.source), line, (40, 90, 135, 13), "h")]
+                result = index.inverse(1, 70, 97, selected_text="Facility")
+                self.assertTrue(result["direct_editable"], result)
+                self.assertEqual(result["phrase_tex"], "Facility")
+                self.assertEqual(result["heading_level"], 2)
+                self.assertEqual(result["heading"], {"command": "subsection", "tex": command,
+                                                    "body": "Test Facility",
+                                                    "span": [len(prefix), len(prefix + command)]})
+
     def test_annotation_keeps_precise_geometry_for_the_selected_build(self):
         store = Annotations(self.source.parent)
         rects = [[80, 72, 40, 13], [80, 91, 40, 13]]

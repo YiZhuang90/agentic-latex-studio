@@ -2387,19 +2387,22 @@ class Studio:
                 build_outcome = self.build(main_path, wait=False, origin="app")
 
         agent_prompt = ""
+        compile_fix_prompt = ""
         if agent_items:
-            blocks = []
-            for idx, item in enumerate(agent_items[:12], 1):
+            compile_errors, other_diagnostics = [], []
+            for item in agent_items[:12]:
                 kind = str(item.get("kind") or "诊断项").strip()
                 msg = str(item.get("message") or "").strip()
                 raw_file = item.get("file") or str(main_path)
                 line_no = item.get("line")
-                loc = f"{Path(raw_file).name}" + (f":{line_no}" if line_no else "")
-                header = f"{idx}. [{kind}] {loc} — {msg}"
+                is_error = kind == "error"
+                blocks = compile_errors if is_error else other_diagnostics
+                loc = (str(raw_file) if is_error else Path(raw_file).name) + (f":{line_no}" if line_no else "")
+                header = f"{len(blocks) + 1}. [{kind}] {loc} — {msg}"
                 ctx_block = ""
                 try:
                     fp = Path(raw_file).resolve()
-                    if fp.is_file() and fp.is_relative_to(main_dir) and line_no:
+                    if not is_error and fp.is_file() and fp.is_relative_to(main_dir) and line_no:
                         text_ctx, _ = decode_source(fp.read_bytes())
                         src_lines = text_ctx.splitlines()
                         lo = max(1, int(line_no) - 8)
@@ -2409,15 +2412,24 @@ class Studio:
                 except (OSError, ValueError):
                     ctx_block = ""
                 blocks.append(header + ctx_block)
-            agent_prompt = (
-                f"请帮我修复 LaTeX 稿件 `{main_path}` 中的以下 {len(blocks)} 项诊断问题，"
-                "修改对应源码后调用 `latex_compile` 验证编译无报错：\n\n"
-                + "\n\n".join(blocks)
-            )
+            if other_diagnostics:
+                agent_prompt = (
+                    f"请帮我修复 LaTeX 稿件 `{main_path}` 中的以下 {len(other_diagnostics)} 项诊断问题，"
+                    "修改对应源码后调用 `latex_compile` 验证编译无报错：\n\n"
+                    + "\n\n".join(other_diagnostics)
+                )
+            if compile_errors:
+                compile_fix_prompt = (
+                    "Agentic LaTeX Studio「AI 修复」。请立即调用 "
+                    '`invoke_subagent(TypeName="latex-fixer", Role="LaTeX Diagnostic Fixer", Model="flash", Prompt=...)`，'
+                    "将以下编译错误和主文件路径完整转交给子代理，由其最小化修复并调用 `latex_compile` 验证零错误。"
+                    f"\n\n主文件：`{main_path}`\n\n" + "\n\n".join(compile_errors)
+                )
 
         return "诊断修复已处理", {
             "applied_count": applied_count,
             "agent_prompt": agent_prompt,
+            "compile_fix_prompt": compile_fix_prompt,
             "build": build_outcome,
         }
 
