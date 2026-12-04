@@ -236,7 +236,7 @@
   border-radius: 50%;
   pointer-events: none;
   background: radial-gradient(circle, #fffbe0 0%, #f6d96b 45%, var(--brand) 100%);
-  box-shadow: 0 0 6px #f6d96b, 0 0 10px var(--brand);
+  box-shadow: 0 0 4px rgba(246,217,107,.55), 0 0 7px color-mix(in srgb, var(--brand) 55%, transparent);
   animation: jar-drift var(--drift-dur, 5.2s) ease-in-out infinite alternate, jar-depth var(--depth-dur, 6s) ease-in-out infinite;
 }
 @keyframes jar-drift {
@@ -244,8 +244,8 @@
   50% { translate: var(--dx) calc(var(--dy) * -0.6); }
   to { translate: calc(var(--dx) * -0.7) var(--dy); }
 }
-/* Near the glass: big, sharp and bright. Deep inside: small, frosted and dim. */
+/* Near the glass: big, sharp and soft-lit. Deep inside: small, frosted and dim. */
 @keyframes jar-depth {
-  0%, 100% { scale: 0.48; filter: blur(1.8px); opacity: .36; }
-  50% { scale: 1.4; filter: blur(0); opacity: 1; }
+  0%, 100% { scale: 0.48; filter: blur(1.8px); opacity: .18; }
+  50% { scale: 1.4; filter: blur(0); opacity: .52; }
 }
