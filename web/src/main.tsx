@@ -238,16 +238,17 @@ const unresolved = (entry: Annotation) => entry.status !== "resolved" && !entry.
 const annotationComment = (entry: Annotation, fallback = "") =>
   (entry.author ? "[PDF · " + entry.author + "] " : "") + ((entry.comment ?? entry.instruction) || fallback);
 
-const AGENT_ORB_MS = 950;
+const AGENT_ORB_MS = 1650;
+const FIREFLY_COLORS = ["#EA4335", "#FBBC05", "#4285F4", "#34A853"] as const;
 
-async function flyToAgentTray(origin: DOMRect, tray: HTMLButtonElement | null) {
+async function flyToAgentTray(origin: DOMRect, tray: HTMLButtonElement | null, color: string = FIREFLY_COLORS[0]) {
   if (!tray || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
   const target = tray.getBoundingClientRect();
   const x = origin.left + origin.width / 2;
   const y = origin.top + origin.height / 2;
   const dx = target.left + target.width / 2 - x;
   const dy = target.top + target.height / 2 - y;
-  const lift = Math.min(170, Math.hypot(dx, dy) * 0.42);
+  const lift = Math.min(180, Math.hypot(dx, dy) * 0.44);
   const spawn = (className: string) => {
     const el = document.createElement("span");
     el.dataset.agentOrb = "";
@@ -255,26 +256,33 @@ async function flyToAgentTray(origin: DOMRect, tray: HTMLButtonElement | null) {
     el.setAttribute("aria-hidden", "true");
     el.style.left = `${x}px`;
     el.style.top = `${y}px`;
+    el.style.setProperty("--orb", color);
     document.body.append(el);
     return el;
   };
   const orb = spawn("agent-queue-orb");
-  const trails = [0.07, 0.14, 0.21, 0.28].map((lag, i) => {
+  const trails = [0.06, 0.12, 0.18, 0.24].map((lag, i) => {
     const el = spawn("agent-queue-orb agent-queue-orb-trail");
-    el.style.opacity = String(0.6 - i * 0.13);
-    return { el, lag };
+    return { el, lag, baseOpacity: 0.56 - i * 0.12 };
   });
-  const arc = (lag: number, endScale: number) => Array.from({ length: 25 }, (_, i) => {
-    const t = Math.max(0, i / 24 - lag) / (1 - lag);
-    // A gentle firefly flutter: a small sine wobble that fades out on arrival.
-    const flutter = Math.sin(t * Math.PI * 5) * 9 * (1 - t);
-    return { transform: `translate3d(${dx * t + flutter}px, ${dy * t - 2 * lift * t * (1 - t) + flutter * 0.6}px, 0) scale(${1 - (1 - endScale) * t})`, opacity: 0.78 + 0.22 * Math.sin(t * Math.PI * 9) };
+  const arc = (lag: number, endScale: number, baseOpacity: number) => Array.from({ length: 33 }, (_, i) => {
+    const t = Math.max(0, i / 32 - lag) / (1 - lag);
+    const envelope = Math.sin(t * Math.PI);
+    // Lazy firefly wander that gently settles and fades to transparent on arrival.
+    const flutterX = Math.sin(t * Math.PI * 3.5) * 18 * envelope;
+    const flutterY = Math.cos(t * Math.PI * 4.5) * 12 * envelope;
+    const fadeOut = t < 0.65 ? 1 : Math.max(0, 1 - (t - 0.65) / 0.35);
+    const twinkle = 0.74 + 0.26 * Math.sin(t * Math.PI * 7);
+    return {
+      transform: `translate3d(${dx * t + flutterX}px, ${dy * t - 2 * lift * t * (1 - t) + flutterY}px, 0) scale(${1 - (1 - endScale) * t})`,
+      opacity: baseOpacity * twinkle * fadeOut * fadeOut,
+    };
   });
-  const options = { duration: AGENT_ORB_MS, easing: "cubic-bezier(.3,0,.25,1)", fill: "forwards" as const };
+  const options = { duration: AGENT_ORB_MS, easing: "cubic-bezier(.25,.05,.25,1)", fill: "forwards" as const };
   try {
     await Promise.all([
-      orb.animate(arc(0, 0.55), options).finished,
-      ...trails.map(({ el, lag }) => el.animate(arc(lag, 0.3), options).finished),
+      orb.animate(arc(0, 0.45, 1), options).finished,
+      ...trails.map(({ el, lag, baseOpacity }) => el.animate(arc(lag, 0.25, baseOpacity), options).finished),
     ]);
   } catch {
     return;
@@ -282,10 +290,11 @@ async function flyToAgentTray(origin: DOMRect, tray: HTMLButtonElement | null) {
     orb.remove();
     trails.forEach(({ el }) => el.remove());
   }
+  await new Promise(resolve => window.setTimeout(resolve, 200));
   if (tray.isConnected) {
     tray.animate([
-      { scale: "1", filter: "drop-shadow(0 0 0 var(--brand))" },
-      { scale: "1.16", filter: "drop-shadow(0 0 10px var(--brand))" },
+      { scale: "1", filter: `drop-shadow(0 0 0 ${color})` },
+      { scale: "1.14", filter: `drop-shadow(0 0 8px ${color})` },
       { scale: "1", filter: "drop-shadow(0 0 0 transparent)" },
     ], { duration: 360, easing: "ease-out" });
   }
@@ -1674,8 +1683,10 @@ function Studio() {
       action, tex_path: path, ...(annotation && { annotation }), ...(id && { annotation_id: id }),
     });
     if (action === "add" && latest.current?.active_doc?.tex_path === path) {
+      const priorOpen = (latest.current.annotations ?? []).filter(item => item.status !== "resolved").length;
+      const orbColor = FIREFLY_COLORS[priorOpen % FIREFLY_COLORS.length];
       setGrounded(undefined);
-      if (origin) await flyToAgentTray(origin, agentTray.current);
+      if (origin) await flyToAgentTray(origin, agentTray.current, orbColor);
       setFeedback({ text: "已保存批注。" });
     }
     if (latest.current?.active_doc?.tex_path === path) publish({ ...latest.current, annotations: result.annotations });
@@ -4502,11 +4513,14 @@ className="agent-queue-panel flex shrink-0 flex-col overflow-hidden bg-card"
                         className={cn("agent-jar relative inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full border border-white/18 bg-zinc-950/80 text-white shadow-lg backdrop-blur-md hover:bg-zinc-900/80 focus-visible:outline-2 focus-visible:outline-ring",
                           agentQueueOpen && "border-brand/60 ring-1 ring-brand/30")}>
                         <span aria-hidden="true" className="agent-jar-glass pointer-events-none absolute inset-0 overflow-hidden rounded-full">
-                          {Array.from({ length: Math.min(pending.length, 6) }, (_, i) => (
+                          {Array.from({ length: Math.min(pending.length, 8) }, (_, i) => (
                             <span key={i} data-jar-firefly="" className="agent-jar-firefly"
-                              style={{ left: `${[30, 62, 46, 70, 26, 54][i]}%`, top: `${[64, 36, 72, 60, 38, 24][i]}%`,
-                                ["--drift-dur" as string]: ["4.3s", "5.7s", "6.9s", "5.3s", "7.7s", "6.1s"][i], ["--depth-dur" as string]: ["5.7s", "4.3s", "7.3s", "6.7s", "5.1s", "8.3s"][i],
-                                animationDelay: `${-i * 1.7}s, ${-i * 2.3}s`, ["--dx" as string]: `${[5, -6, 4, -4, 6, -5][i]}px`, ["--dy" as string]: `${[-6, 5, -4, -5, 4, -3][i]}px` }} />
+                              style={{ left: `${[24, 70, 34, 68, 52, 26, 74, 46][i]}%`, top: `${[30, 28, 70, 68, 22, 56, 52, 76][i]}%`,
+                                ["--ff" as string]: FIREFLY_COLORS[i % FIREFLY_COLORS.length],
+                                ["--drift-dur" as string]: ["4.3s", "5.7s", "6.9s", "5.3s", "6.1s", "4.9s", "7.3s", "5.9s"][i],
+                                ["--depth-dur" as string]: ["5.7s", "4.3s", "7.3s", "6.7s", "5.1s", "7.9s", "4.7s", "6.3s"][i],
+                                animationDelay: `${-i * 1.3}s, ${-i * 1.9}s, 0s`,
+                                ["--dx" as string]: `${[6, -6, 5, -5, -5, 6, -6, 4][i]}px`, ["--dy" as string]: `${[-5, 6, -5, 5, 6, -4, -5, -6][i]}px` }} />
                           ))}
                         </span>
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinejoin="round" aria-hidden="true" className="relative z-10 size-[17px]">

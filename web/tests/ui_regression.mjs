@@ -1505,9 +1505,9 @@ test("text and box selections fly into the left Agent Queue and edited instructi
         assert.equal(width, "9px");
         assert.match(background, /radial-gradient\(circle.*(?:transparent|rgba\(0, 0, 0, 0\)) 100%\)/);
         assert.deepEqual(depth, [
-          { offset: 0, filter: "blur(3px)", opacity: "0.22", scale: "0.65" },
-          { offset: 0.5, filter: "blur(1.3px)", opacity: "0.62", scale: "1.35" },
-          { offset: 1, filter: "blur(3px)", opacity: "0.22", scale: "0.65" },
+          { offset: 0, filter: "blur(3px)", opacity: "0.38", scale: "0.65" },
+          { offset: 0.5, filter: "blur(1.3px)", opacity: "0.95", scale: "1.35" },
+          { offset: 1, filter: "blur(3px)", opacity: "0.38", scale: "0.65" },
         ]);
       }
     }

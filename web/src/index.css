@@ -176,15 +176,15 @@
   margin: -8px 0 0 -8px;
   border-radius: 50%;
   pointer-events: none;
-  background: radial-gradient(circle, #f2fffa 0%, color-mix(in srgb, var(--brand) 55%, #ffffff) 38%, var(--brand) 100%);
-  box-shadow: 0 0 18px var(--brand), 0 0 38px var(--brand);
+  background: radial-gradient(circle, #ffffff 0%, color-mix(in srgb, var(--orb, var(--brand)) 62%, #ffffff) 38%, var(--orb, var(--brand)) 100%);
+  box-shadow: 0 0 16px var(--orb, var(--brand)), 0 0 32px color-mix(in srgb, var(--orb, var(--brand)) 75%, transparent);
 }
 .agent-queue-orb-trail {
   width: 12px;
   height: 12px;
   margin: -6px 0 0 -6px;
-  background: var(--brand);
-  box-shadow: 0 0 14px var(--brand);
+  background: var(--orb, var(--brand));
+  box-shadow: 0 0 12px var(--orb, var(--brand));
 }
 
 @keyframes agent-queue-enter {
@@ -235,9 +235,12 @@
   margin: -4.5px 0 0 -4.5px;
   border-radius: 50%;
   pointer-events: none;
-  background: radial-gradient(circle, rgba(255,252,224,.95) 0%, rgba(246,217,107,.62) 38%, color-mix(in srgb, var(--brand) 40%, transparent) 66%, transparent 100%);
-  box-shadow: 0 0 10px rgba(246,217,107,.52), 0 0 18px color-mix(in srgb, var(--brand) 48%, transparent);
-  animation: jar-drift var(--drift-dur, 5.2s) ease-in-out infinite alternate, jar-depth var(--depth-dur, 6s) ease-in-out infinite;
+  background: radial-gradient(circle, color-mix(in srgb, var(--ff, #f6d96b) 55%, #fff) 0%, color-mix(in srgb, var(--ff, #f6d96b) 88%, transparent) 40%, color-mix(in srgb, var(--ff, var(--brand)) 38%, transparent) 70%, transparent 100%);
+  animation: jar-drift var(--drift-dur, 5.2s) ease-in-out infinite alternate, jar-depth var(--depth-dur, 6s) ease-in-out infinite, jar-ignite 420ms ease-out 1;
+}
+@keyframes jar-ignite {
+  from { opacity: 0; scale: .3; }
+  to { opacity: .9; scale: 1.15; }
 }
 @keyframes jar-drift {
   from { translate: 0 0; }
