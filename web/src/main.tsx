@@ -238,7 +238,7 @@ const unresolved = (entry: Annotation) => entry.status !== "resolved" && !entry.
 const annotationComment = (entry: Annotation, fallback = "") =>
   (entry.author ? "[PDF · " + entry.author + "] " : "") + ((entry.comment ?? entry.instruction) || fallback);
 
-const AGENT_ORB_MS = 1650;
+const AGENT_ORB_MS = 1400;
 const FIREFLY_COLORS = ["#EA4335", "#FBBC05", "#4285F4", "#34A853"] as const;
 
 async function flyToAgentTray(origin: DOMRect, tray: HTMLButtonElement | null, color: string = FIREFLY_COLORS[0]) {
@@ -265,16 +265,12 @@ async function flyToAgentTray(origin: DOMRect, tray: HTMLButtonElement | null, c
     const el = spawn("agent-queue-orb agent-queue-orb-trail");
     return { el, lag, baseOpacity: 0.56 - i * 0.12 };
   });
-  const arc = (lag: number, endScale: number, baseOpacity: number) => Array.from({ length: 33 }, (_, i) => {
-    const t = Math.max(0, i / 32 - lag) / (1 - lag);
-    const envelope = Math.sin(t * Math.PI);
-    // Lazy firefly wander that gently settles and fades to transparent on arrival.
-    const flutterX = Math.sin(t * Math.PI * 3.5) * 18 * envelope;
-    const flutterY = Math.cos(t * Math.PI * 4.5) * 12 * envelope;
+  const arc = (lag: number, endScale: number, baseOpacity: number) => Array.from({ length: 29 }, (_, i) => {
+    const t = Math.max(0, i / 28 - lag) / (1 - lag);
     const fadeOut = t < 0.65 ? 1 : Math.max(0, 1 - (t - 0.65) / 0.35);
-    const twinkle = 0.74 + 0.26 * Math.sin(t * Math.PI * 7);
+    const twinkle = 0.84 + 0.16 * Math.sin(t * Math.PI * 5);
     return {
-      transform: `translate3d(${dx * t + flutterX}px, ${dy * t - 2 * lift * t * (1 - t) + flutterY}px, 0) scale(${1 - (1 - endScale) * t})`,
+      transform: `translate3d(${dx * t}px, ${dy * t - 2 * lift * t * (1 - t)}px, 0) scale(${1 - (1 - endScale) * t})`,
       opacity: baseOpacity * twinkle * fadeOut * fadeOut,
     };
   });
