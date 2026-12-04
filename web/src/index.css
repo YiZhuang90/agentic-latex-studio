@@ -235,8 +235,8 @@
   margin: -4.5px 0 0 -4.5px;
   border-radius: 50%;
   pointer-events: none;
-  background: radial-gradient(circle, rgba(255,252,224,.68) 0%, rgba(246,217,107,.34) 38%, color-mix(in srgb, var(--brand) 22%, transparent) 66%, transparent 100%);
-  box-shadow: 0 0 8px rgba(246,217,107,.28), 0 0 14px color-mix(in srgb, var(--brand) 25%, transparent);
+  background: radial-gradient(circle, rgba(255,252,224,.95) 0%, rgba(246,217,107,.62) 38%, color-mix(in srgb, var(--brand) 40%, transparent) 66%, transparent 100%);
+  box-shadow: 0 0 10px rgba(246,217,107,.52), 0 0 18px color-mix(in srgb, var(--brand) 48%, transparent);
   animation: jar-drift var(--drift-dur, 5.2s) ease-in-out infinite alternate, jar-depth var(--depth-dur, 6s) ease-in-out infinite;
 }
 @keyframes jar-drift {
@@ -246,6 +246,6 @@
 }
 /* The glass diffuses the light at every depth. */
 @keyframes jar-depth {
-  0%, 100% { scale: .65; filter: blur(3px); opacity: .22; }
-  50% { scale: 1.35; filter: blur(1.3px); opacity: .62; }
+  0%, 100% { scale: .65; filter: blur(3px); opacity: .38; }
+  50% { scale: 1.35; filter: blur(1.3px); opacity: .95; }
 }
