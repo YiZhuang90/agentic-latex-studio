@@ -27,10 +27,10 @@ interface Props {
   page: number;
   fingerprint: string;
   size: Size;
-  baseWidth: number;
-  zoom: number;
+  width: number;
+  fitWidth: number;
   epoch: number;
-  viewport: RefObject<HTMLDivElement | null>;
+  viewport: RefObject<HTMLElement | null>;
   scheduler: Scheduler;
   words: Word[];
   turboFrame?: TurboPageFrame;
@@ -239,8 +239,8 @@ export function PdfPageSurface({
   page,
   fingerprint,
   size,
-  baseWidth,
-  zoom,
+  width,
+  fitWidth,
   epoch,
   viewport,
   scheduler,
@@ -306,11 +306,11 @@ export function PdfPageSurface({
   const [bitmap, setBitmap] = useState<{ image: HTMLImageElement; key: string; fingerprint: string }>();
   const image = liveTurbo?.image ?? bitmap?.image;
   const lastRenderedBuild = useRef<string | undefined>(undefined);
-  const [tile, setTile] = useState<{ image: HTMLImageElement; clip: Rect; build: string; zoom: number }>();
+  const [tile, setTile] = useState<{ image: HTMLImageElement; clip: Rect; build: string; width: number }>();
   const [failed, setFailed] = useState(false);
-  const width = baseWidth * zoom;
   const dpr = window.devicePixelRatio || 1;
-  const shouldRender = inWindow && baseWidth > 48;
+  const shouldRender = inWindow && fitWidth > 48;
+  const useTiles = width >= fitWidth * 2.2;
 
   useEffect(() => {
     if (!shouldRender || directEditMode) return;
@@ -359,7 +359,7 @@ export function PdfPageSurface({
       return;
     }
     if (liveTurbo) return;
-    const requested = Math.max(1, Math.min(6000, Math.round(baseWidth * dpr * zoom)));
+    const requested = Math.max(1, Math.min(6000, Math.round(width * dpr)));
     const key = `${fingerprint}:${rasterBucket(requested)}`;
     if (bitmap?.key === key) return;
     let live = true;
@@ -379,10 +379,10 @@ export function PdfPageSurface({
     }
     const timer = window.setTimeout(fetchRaster, delayMs);
     return () => { live = false; window.clearTimeout(timer); };
-  }, [build, epoch, page, fingerprint, shouldRender, isCurrent, pageDistance, baseWidth, dpr, zoom, scheduler, bitmap?.key, liveTurbo]);
+  }, [build, epoch, page, fingerprint, shouldRender, isCurrent, pageDistance, width, dpr, scheduler, bitmap?.key, liveTurbo]);
 
   useEffect(() => {
-    if (!shouldRender || !visible || liveTurbo || zoom < 2.2) { setTile(undefined); return; }
+    if (!shouldRender || !visible || liveTurbo || !useTiles) { setTile(undefined); return; }
     let live = true;
     const timer = window.setTimeout(() => {
       const bounds = surface.current?.getBoundingClientRect();
@@ -398,11 +398,11 @@ export function PdfPageSurface({
       const pixelLimit = Math.floor(Math.sqrt(36_000_000 * clip[2] / clip[3]));
       const requested = Math.max(1, Math.min(6000, pixelLimit, Math.round(clip[2] / ratio * dpr)));
       scheduler.bitmap(build, epoch, page, fingerprint, requested, clip).then(decoded => {
-        if (live) setTile({ image: decoded, clip, build, zoom });
+        if (live) setTile({ image: decoded, clip, build, width });
       }).catch(() => { /* The full raster stays visible if a tile is superseded or unavailable. */ });
     }, 70);
     return () => { live = false; window.clearTimeout(timer); };
-  }, [shouldRender, visible, liveTurbo, zoom, epoch, build, size, page, viewport, fingerprint, baseWidth, dpr, scheduler]);
+  }, [shouldRender, visible, liveTurbo, useTiles, epoch, build, size, page, viewport, fingerprint, width, dpr, scheduler]);
 
   useEffect(() => {
     const onBlur = () => {
@@ -420,7 +420,7 @@ export function PdfPageSurface({
     };
   }, []);
 
-  const activeTile = shouldRender && !liveTurbo && tile?.build === build && tile.zoom === zoom ? tile : undefined;
+  const activeTile = shouldRender && useTiles && !liveTurbo && tile?.build === build && tile.width === width ? tile : undefined;
   const turboStrips = liveTurbo?.strips;
   const settleWash = useRef<HTMLDivElement>(null);
   const painted = useRef<{ node: HTMLCanvasElement | null; image?: HTMLImageElement; strips: number }>({ node: null, strips: 0 });

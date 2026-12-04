@@ -240,6 +240,109 @@ test("the release bundle is a standalone HTML file under 1 MiB", () => {
   assert.doesNotMatch(html, /<(?:script|link|img)\b[^>]*\s(?:src|href)\s*=|(?:src|href)\s*=\s*["']\s*\/\/|url\(\s*["']?\s*\/\//i);
 });
 
+test("PDF zoom reports physical size and Ctrl+wheel keeps the cursor point anchored", async () => {
+  await withStudio({ apiVersion: 4, viewport: { width: 520, height: 500 } }, async ({ page, app }) => {
+    const surface = app.locator("[data-page='1']");
+    const preview = app.getByRole("main", { name: "PDF 预览" });
+    const toolbar = app.getByRole("toolbar", { name: "PDF 导航与缩放" });
+    const readout = toolbar.getByText(/^\d+%$/);
+    const fit = toolbar.getByRole("button", { name: "适应宽度" });
+    const physicalWidth = 300 * (96 / 72); // The mock PDF is 300 bp wide.
+    const width = async () => (await surface.boundingBox()).width;
+    async function assertReadout() {
+      assert.equal(await readout.textContent(), `${Math.round(await width() / physicalWidth * 100)}%`);
+    }
+    async function waitForFit() {
+      const available = () => preview.evaluate(node => node.clientWidth - 32);
+      await waitUntil(async () => await width() === await available(), "PDF fits the pane");
+      await assertReadout();
+    }
+
+    await waitForFit();
+    const initialReadout = await readout.textContent();
+    await page.setViewportSize({ width: 640, height: 500 });
+    await waitForFit();
+    assert.notEqual(await readout.textContent(), initialReadout);
+    const fitWidth = await width();
+
+    const point = await preview.evaluate(node => {
+      node.scrollTop = 135;
+      const bounds = node.getBoundingClientRect();
+      return { x: bounds.left + node.clientWidth * 0.45, y: bounds.top + node.clientHeight * 0.5 };
+    });
+    const pagePointUnderCursor = () => surface.evaluate((node, { x, y }) => {
+      const bounds = node.getBoundingClientRect();
+      return [(x - bounds.left) / bounds.width, (y - bounds.top) / bounds.height];
+    }, point);
+    const anchor = await pagePointUnderCursor();
+    async function wheel(deltaY, ctrlKey = true) {
+      return preview.evaluate((node, init) => node.dispatchEvent(new WheelEvent("wheel", init)), {
+        deltaY, ctrlKey, bubbles: true, cancelable: true, clientX: point.x, clientY: point.y,
+      });
+    }
+    async function assertAnchor() {
+      const current = await pagePointUnderCursor();
+      assert.ok(current.every((fraction, axis) => Math.abs(fraction - anchor[axis]) < 0.003),
+        `cursor moved from ${anchor} to ${current}`);
+    }
+
+    assert.equal(await wheel(-100, false), true, "plain wheel scrolling is allowed");
+    assert.equal(await width(), fitWidth);
+    assert.equal(await wheel(-100), false, "modified wheel cancels browser zoom");
+    await waitUntil(async () => await width() > fitWidth, "wheel zooms in");
+    await assertReadout();
+    await assertAnchor();
+    const zoomedWidth = await width();
+    assert.equal(await wheel(100), false);
+    await waitUntil(async () => await width() < zoomedWidth, "wheel zooms out");
+    await assertReadout();
+    await assertAnchor();
+
+    await page.setViewportSize({ width: 700, height: 500 });
+    assert.ok(Math.abs(await width() - fitWidth) < 1, "wheel zoom stays at its physical scale on resize");
+    await toolbar.getByRole("button", { name: "放大" }).click();
+    await waitUntil(async () => Math.abs(await width() - fitWidth - physicalWidth * 0.15) < 1, "zoom button adds 15 percentage points");
+    await assertReadout();
+    await fit.click();
+    await waitForFit();
+  });
+});
+
+test("narrow PDF pane keeps navigation centered and collapses the full zoom group", async () => {
+  await withStudio({ apiVersion: 4, viewport: { width: 400, height: 600 } }, async ({ page, app }) => {
+    const toolbar = app.getByRole("toolbar", { name: "PDF 导航与缩放" });
+    const zoom = ["适应宽度", "缩小", "放大"].map(name => toolbar.getByRole("button", { name }));
+    zoom.push(toolbar.getByText(/^\d+%$/), toolbar.locator("[data-orientation='vertical']"));
+    for (const control of zoom) await control.waitFor({ state: "hidden" });
+
+    const pageInput = toolbar.getByRole("textbox", { name: "页码" });
+    assert.equal(await pageInput.inputValue(), "1");
+    assert.ok(await toolbar.getByText("/ 1", { exact: true }).isVisible());
+    for (const name of ["上一页", "下一页"]) assert.ok(await toolbar.getByRole("button", { name }).isVisible());
+    const [left, center, right] = await Promise.all([
+      app.getByRole("button", { name: "Superpowers" }).boundingBox(),
+      toolbar.boundingBox(),
+      app.getByRole("button", { name: "文档面板（批注、诊断、大纲、版本）" }).boundingBox(),
+    ]);
+    assert.ok(left && center && right);
+    assert.ok(left.x + left.width < center.x && center.x + center.width < right.x, "bottom controls have gaps");
+    assert.ok(Math.abs(center.x + center.width / 2 - 200) < 1, "page navigation is centered");
+    for (const side of [left, right]) {
+      assert.ok(Math.abs(side.y + side.height / 2 - center.y - center.height / 2) < 1, "controls share a row");
+    }
+
+    const surface = app.locator("[data-page='1']");
+    for (const [shortcut, width] of [["Control+0", 400], ["Control+=", 460], ["Control+-", 400]]) {
+      await pageInput.press(shortcut);
+      await waitUntil(async () => Math.abs((await surface.boundingBox()).width - width) < 1, shortcut);
+    }
+
+    await page.setViewportSize({ width: 640, height: 600 });
+    for (const control of zoom) await control.waitFor({ state: "visible" });
+    assert.equal(await toolbar.getByText("100%", { exact: true }).textContent(), "100%");
+  });
+});
+
 function tab(app, name) {
   return app.getByRole("tab", { name, exact: true });
 }

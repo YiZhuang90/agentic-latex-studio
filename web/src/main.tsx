@@ -35,6 +35,28 @@ import "./index.css";
 
 const app = new App({ name: "Agentic LaTeX Studio", version: "1.0.0" }, {}, { autoResize: false });
 const scheduler = new Scheduler(app);
+const CSS_PX_PER_BP = 96 / 72;
+const MIN_ZOOM = 0.35;
+const MAX_ZOOM = 4;
+const ZOOM_STEP = 0.15;
+
+function physicalPageWidth(widthBp?: number) {
+  return (widthBp || 595) * CSS_PX_PER_BP;
+}
+
+function pageAtY(frame: HTMLElement, y: number) {
+  const pages = frame.querySelectorAll<HTMLElement>("[data-page]");
+  if (!pages.length) return;
+  let low = 0;
+  let high = pages.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (pages[middle].getBoundingClientRect().bottom < y) low = middle + 1;
+    else high = middle;
+  }
+  return pages[Math.min(low, pages.length - 1)];
+}
+
 const tool = {
   state: "latex_studio_app_get_state",
   compile: "latex_studio_app_compile",
@@ -506,7 +528,16 @@ function Studio() {
   const [comparison, setComparison] = useState("");
   const [page, setPage] = useState(1);
   const [pageInput, setPageInput] = useState("1");
-  const [zoom, setZoom] = useState(1);
+  // A null scale tracks the available pane width.
+  const [zoom, setZoom] = useState<number | null>(null);
+  const zoomAnchor = useRef<{
+    scale: number | null;
+    node: HTMLElement;
+    x: number;
+    y: number;
+    relativeX: number;
+    relativeY: number;
+  }>(null);
   const [interactionMode, setInteractionMode] = useState<"annotate" | "edit">("edit");
   const [drawer, setDrawer] = useState(false);
   const [drawerWidth, setDrawerWidth] = useState(336);
@@ -536,14 +567,15 @@ function Studio() {
   const proofreadJobSeq = useRef(0);
   const [query, setQuery] = useState("");
   const [match, setMatch] = useState(0);
-  const [base, setBase] = useState(620);
+  const [fitWidth, setFitWidth] = useState(620);
   const [epoch, setEpoch] = useState(0);
   const motion = useRef(0);
   const motionTimer = useRef<number | undefined>(undefined);
-  const viewport = useRef<HTMLDivElement>(null);
+  const viewport = useRef<HTMLElement>(null);
   const searchField = useRef<HTMLInputElement>(null);
   const searchReturnFocus = useRef<HTMLElement | null>(null);
   const keyboardHandler = useRef<(event: KeyboardEvent) => void>(() => {});
+  const wheelHandler = useRef<(event: WheelEvent) => void>(() => {});
   const [grounded, setGrounded] = useState<{
     id: number;
     status: "resolving" | "ready" | "error";
@@ -581,6 +613,8 @@ function Studio() {
     }
   }, [doc?.tex_path, turboEnabled]);
   const count = doc?.page_count ?? 0;
+  const fitScale = fitWidth / physicalPageWidth(doc?.page_sizes_bp?.[page - 1]?.[0]);
+  const zoomPercent = Math.round((zoom ?? fitScale) * 100);
   const canPoll = () => !operation.current && !activity.current.dialog && !activity.current.grounded;
   const diagnostics = state?.diagnostics;
   const annotations = state?.annotations ?? [];
@@ -922,15 +956,18 @@ function Studio() {
     const element = viewport.current;
     if (!element) return;
     const update = () => {
-      setBase(Math.max(1, element.clientWidth - 32));
+      setFitWidth(Math.max(1, element.clientWidth - 32));
       settleViewport();
     };
     const observer = new ResizeObserver(update);
     observer.observe(element);
+    const wheel = (event: WheelEvent) => wheelHandler.current(event);
+    element.addEventListener("wheel", wheel, { passive: false });
     window.addEventListener("resize", update);
     update();
     return () => {
       observer.disconnect();
+      element.removeEventListener("wheel", wheel);
       window.removeEventListener("resize", update);
       window.clearTimeout(motionTimer.current);
     };
@@ -1029,25 +1066,43 @@ function Studio() {
     const frame = viewport.current;
     if (!frame) return;
     const midpoint = frame.getBoundingClientRect().top + Math.min(48, frame.clientHeight / 2);
-    const pages = frame.querySelectorAll<HTMLElement>("[data-page]");
-    let low = 0;
-    let high = pages.length - 1;
-    while (low <= high) {
-      const middle = Math.floor((low + high) / 2);
-      if (pages[middle].getBoundingClientRect().bottom < midpoint) low = middle + 1;
-      else high = middle - 1;
-    }
-    if (pages.length) setPage(Number(pages[Math.min(low, pages.length - 1)].dataset.page));
+    const node = pageAtY(frame, midpoint);
+    if (node) setPage(Number(node.dataset.page));
   }
 
-  function changeZoom(value: number) {
-    const next = Math.max(0.5, Math.min(4, Math.round(value * 100) / 100));
-    if (next === zoom) return;
-    const current = page;
+  function changeZoom(update: (scale: number) => number | null, point?: { x: number; y: number }) {
+    const frame = viewport.current;
+    if (!frame) return;
+    const viewportBounds = frame.getBoundingClientRect();
+    const x = point?.x ?? viewportBounds.left + frame.clientWidth / 2;
+    const y = point?.y ?? viewportBounds.top + frame.clientHeight / 2;
+    const node = pageAtY(frame, y);
+    if (!node) return;
+    const bounds = node.getBoundingClientRect();
+    const current = zoomAnchor.current ? zoomAnchor.current.scale : zoom;
+    const widthBp = doc?.page_sizes_bp?.[Number(node.dataset.page) - 1]?.[0];
+    const value = update(current ?? (point ? bounds.width / physicalPageWidth(widthBp) : fitScale));
+    const next = value === null ? null : Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, value));
+    if (next === current) return;
+    zoomAnchor.current = next === zoom ? null : { scale: next, node, x, y, relativeX: (x - bounds.left) / bounds.width,
+      relativeY: (y - bounds.top) / bounds.height };
     settleViewport();
     setZoom(next);
-    requestAnimationFrame(() => goTo(current, undefined, "instant"));
   }
+
+  // Restore the same point on the page once its new dimensions are in the DOM.
+  useLayoutEffect(() => {
+    const anchor = zoomAnchor.current;
+    if (!anchor || anchor.scale !== zoom) return;
+    zoomAnchor.current = null;
+    if (!anchor.node.isConnected) return;
+    const bounds = anchor.node.getBoundingClientRect();
+    viewport.current?.scrollBy({
+      left: bounds.left + anchor.relativeX * bounds.width - anchor.x,
+      top: bounds.top + anchor.relativeY * bounds.height - anchor.y,
+      behavior: "instant",
+    });
+  }, [zoom]);
 
   const matches = useMemo(() => {
     const normalized = query.trim().replace(/\s+/g, " ").toLowerCase();
@@ -1611,7 +1666,8 @@ function Studio() {
     if (!active || operation.current) return;
     const target = page;
     const size = active.page_sizes_bp?.[target - 1];
-    const dpi = size ? Math.max(1, Math.min(1200, Math.round(72 * base * zoom * window.devicePixelRatio / size[0]))) : 144;
+    const scale = zoom === null ? fitWidth / physicalPageWidth(size?.[0]) : zoom;
+    const dpi = size ? Math.max(1, Math.min(1200, Math.round(96 * scale * window.devicePixelRatio))) : 144;
     historyPending.current++;
     queueTurbo(async () => {
       try {
@@ -2669,6 +2725,11 @@ function Studio() {
     }
     const action = getShortcut(event);
     if (!action || activity.current.dialog) return;
+    if (action === "zoomIn" || action === "zoomOut" || action === "zoomReset") {
+      event.preventDefault();
+      if (count) changeZoom(scale => action === "zoomReset" ? 1 : scale + (action === "zoomIn" ? ZOOM_STEP : -ZOOM_STEP));
+      return;
+    }
     const stageA = !!target?.closest("[data-stage-a-caret]");
     const nativeEditor = target?.closest("input, textarea, select, [contenteditable]:not([contenteditable=false]), [role=combobox]");
     const emptyAnnotation = target instanceof HTMLTextAreaElement && target.id === "annotation" && !target.value &&
@@ -2715,11 +2776,6 @@ function Studio() {
       }
       return;
     }
-    if (action === "zoomIn" || action === "zoomOut" || action === "zoomReset") {
-      event.preventDefault();
-      if (count) changeZoom(action === "zoomReset" ? 1 : zoom + (action === "zoomIn" ? 0.15 : -0.15));
-      return;
-    }
     if (action === "undo" || action === "redo") {
       if (!doc) return;
       event.preventDefault();
@@ -2759,7 +2815,20 @@ function Studio() {
     })().catch(error => report(error, t("复制失败")));
   }
 
-  useLayoutEffect(() => { keyboardHandler.current = handleShortcut; });
+  useLayoutEffect(() => {
+    keyboardHandler.current = handleShortcut;
+    wheelHandler.current = event => {
+      if (!event.ctrlKey && !event.metaKey) return;
+      event.preventDefault();
+      const mode = event.deltaMode;
+      const pixels = mode === WheelEvent.DOM_DELTA_LINE ? 16
+        : mode === WheelEvent.DOM_DELTA_PAGE ? viewport.current?.clientHeight ?? 1 : 1;
+      const delta = event.deltaY * pixels;
+      if (!delta) return;
+      const factor = Math.exp(-Math.max(-120, Math.min(120, delta)) * 0.0025);
+      changeZoom(scale => scale * factor, { x: event.clientX, y: event.clientY });
+    };
+  });
   useEffect(() => {
     const deactivate = () => {
       lookupSeq.current++;
@@ -3200,7 +3269,7 @@ function Studio() {
       )}
 
       <div ref={bodyFrame} className="flex min-h-0 flex-1 flex-col min-[850px]:flex-row">
-        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        <div className="@container relative flex min-h-0 min-w-0 flex-1 flex-col">
           {showNoticePill && (
             <div className="pointer-events-none absolute inset-x-4 top-4 z-20 flex justify-center">
               <div
@@ -3429,6 +3498,7 @@ function Studio() {
             </div> : <div className="mx-auto flex w-max min-w-full flex-col items-center gap-4 p-4 pb-20">
             {(doc.page_sizes_bp ?? []).map((size, index) => {
               const target = index + 1;
+              const width = zoom === null ? fitWidth : physicalPageWidth(size[0]) * zoom;
               const pageDistance = Math.abs(target - page);
               const currentAnchor = grounded?.page === target && grounded.document === doc.tex_path ? grounded : undefined;
               const pageRemarks = showRemarks ? renderedRemarks.filter(r => r.page === target) : [];
@@ -3441,7 +3511,7 @@ function Studio() {
               const frameKey = turboPageKey(doc.tex_path, target);
               const turboFrame = doc.doc_mode === "normal" ? turboFrames[frameKey] : undefined;
               return <PdfPageSurface key={`${doc.tex_path}:${target}`} build={doc.build_id!} page={target} fingerprint={doc.page_fps?.[index] ?? ""}
-                size={size} baseWidth={base} zoom={zoom} epoch={epoch} viewport={viewport} scheduler={scheduler}
+                size={size} width={width} fitWidth={fitWidth} epoch={epoch} viewport={viewport} scheduler={scheduler}
                 turboFrame={turboFrame}
                 words={state?.text_layer?.[index] ?? emptyWords} directEditMode={interactionMode === "edit"} interactive={!working}
                 inWindow={pageDistance <= 2} isCurrent={pageDistance === 0} pageDistance={pageDistance}
@@ -3994,7 +4064,7 @@ function Studio() {
                     anchor={pageInPlace.anchor}
                     controls={proseEditor}
                     pageSize={size}
-                    pageWidthPx={base * zoom}
+                    pageWidthPx={width}
                     deactivated={pageInPlace.deactivated}
                     turboCaret={pageInPlace.turboCaret}
                     turboPainted={pageInPlace.turboPainted}
@@ -4178,13 +4248,13 @@ function Studio() {
                     <span className="whitespace-nowrap">/ {count}</span>
                   </form>
                   {icon(t("下一页"), <ChevronRight />, () => goTo(Math.min(count, page + 1)), page >= count, undefined, true)}
-                  <Separator orientation="vertical" className="mx-0.5 h-4 min-[480px]:mx-1" />
-                  <span className="hidden min-[440px]:inline-flex">
-                    {icon(t("适应宽度"), <Maximize />, () => changeZoom(1), !count, undefined, true)}
-                  </span>
-                  {icon(t("缩小"), <Minus />, () => changeZoom(zoom - 0.25), !count || zoom <= 0.5, undefined, true)}
-                  <span className="min-w-9 text-center text-xs tabular-nums text-foreground min-[480px]:min-w-10">{Math.round(zoom * 100)}%</span>
-                  {icon(t("放大"), <Plus />, () => changeZoom(zoom + 0.25), !count || zoom >= 4, undefined, true)}
+                  <div className="hidden items-center gap-0.5 @[480px]:flex">
+                    <Separator orientation="vertical" className="mx-1 h-4" />
+                    {icon(t("适应宽度"), <Maximize />, () => changeZoom(() => null), false, zoom === null, true)}
+                    {icon(t("缩小"), <Minus />, () => changeZoom(scale => scale - ZOOM_STEP), zoom === MIN_ZOOM, undefined, true)}
+                    <span className="min-w-10 text-center text-xs tabular-nums text-foreground">{zoomPercent}%</span>
+                    {icon(t("放大"), <Plus />, () => changeZoom(scale => scale + ZOOM_STEP), zoom === MAX_ZOOM, undefined, true)}
+                  </div>
                 </div>
               ) : <div />}
               <div
