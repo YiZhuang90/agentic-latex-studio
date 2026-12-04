@@ -1,6 +1,6 @@
 import { createPortal } from "react-dom";
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
-import { Activity, AlertCircle, Atom, BookOpen, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Copy, Download, Eye, FileText, FolderArchive, FolderOpen, FolderPlus, GitCompare, History, ImagePlus, Layers, Link2, ListTree, Maximize, MessageSquare, MessageSquarePlus, Minus, Package, PencilLine, Plus, Quote, RefreshCw, Search, Settings, Sigma, Sparkles, StickyNote, X, Zap } from "lucide-react";
+import { Activity, AlertCircle, Atom, BookOpen, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Code2, Copy, Download, Eye, FileText, FolderArchive, FolderOpen, FolderPlus, GitCompare, History, ImagePlus, Layers, Link2, ListTree, Maximize, MessageSquare, Minus, Package, Plus, Quote, RefreshCw, Search, Settings, Sigma, Sparkles, StickyNote, X, Zap, ZapOff } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { z } from "zod/v4";
@@ -23,10 +23,10 @@ import { Tabs, TabsList, TabsTrigger } from "./components/ui/tabs";
 import { Textarea } from "./components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./components/ui/tooltip";
 import type { ImportPdfAnnotationsResponse } from "./lib/contracts";
-import type { AgentFixItem, AgyProjectItem, Anchor, Annotation, BBox, CheckpointEntry, CheckpointListResponse, ExportMode, ExportResponse, FixDiagnosticsResponse, Focus, InsertAnchor, InsertKind, LocalReplacementItem, ParagraphEditAnchor, PdfLineMetric, ProjectListResponse, Projection, ProofreadCategory, ProofreadResponse, Rect, RenderedFigure, RenderedRemark, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, TurboEditFrameResponse, WarningItem, Word } from "./lib/contracts";
+import type { AgentFixItem, AgyProjectItem, Anchor, Annotation, BBox, CheckpointEntry, CheckpointListResponse, ExportMode, ExportResponse, FixDiagnosticsResponse, Focus, InsertAnchor, InsertKind, LocalReplacementItem, ParagraphEditAnchor, PdfLineMetric, ProjectListResponse, Projection, ProofreadCategory, ProofreadResponse, Rect, RenderedFigure, RenderedRemark, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, TurboEditFrameResponse, TurboHealth, WarningItem, Word } from "./lib/contracts";
 import { createTranslator, loadLang, saveLang, SUPERPOWER_DESC_EN, type Lang } from "./lib/i18n";
 import { CitationEditor, VisualMathEditor } from "./lib/mathEdit";
-import { CrossRefEditor, headingEdit, InstantProseEditor, matchTurboProse, phraseDeletion, phraseFormatEdit, ProseFormatPill, reconcileTurboCaret, turboCursorAt, turboProseDelta, turboProseText, type PdfCaret, type ProseEditorControls, type StageAEdit, type TurboCursor } from "./lib/proseEdit";
+import { CrossRefEditor, headingEdit, InstantProseEditor, matchTurboProse, phraseDeletion, phraseFormatEdit, ProseFormatPill, reconcileTurboCaret, SendToAiButton, turboCursorAt, turboProseDelta, turboProseText, type PdfCaret, type ProseEditorControls, type StageAEdit, type TurboCursor } from "./lib/proseEdit";
 import { Scheduler } from "./lib/scheduler";
 import { anchorMarkdown, filename, formatOutline, projectLabel, searchPage } from "./lib/selection";
 import { getShortcut } from "./lib/shortcuts";
@@ -407,11 +407,12 @@ function Studio() {
   const [ready, setReady] = useState(false);
   const [capabilities, setCapabilities] = useState({ message: false, context: false, links: false });
   const [feedback, setFeedback] = useState<{ text: string; error?: boolean; warning?: boolean; history?: boolean }>();
+  const [autoSaved, setAutoSaved] = useState(false);
+  const autoSaveTimer = useRef<number | undefined>(undefined);
   const [bubbleOpen, setBubbleOpen] = useState(false);
   const [working, setWorking] = useState(false);
   const [browsing, setBrowsing] = useState(false);
   const browseSeq = useRef(0);
-  const [compileMenuOpen, setCompileMenuOpen] = useState(false);
   const [dialog, setDialog] = useState<"open_project" | "create_project" | "path" | "diff" | "export">();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const settingsReturnFocus = useRef<HTMLElement | null>(null);
@@ -442,6 +443,7 @@ function Studio() {
       document: string;
     };
     status: "resolving" | "ready" | "error";
+    clicked_word?: string;
     anchor?: InsertAnchor;
   }>();
   const ctxMenuSeq = useRef(0);
@@ -473,9 +475,9 @@ function Studio() {
   }>();
   const proseEditor = useRef<ProseEditorControls>(null);
   const [plainProse, setPlainProse] = useState<{
-    id: number; document: string; page: number; x: number; y: number; anchor: ParagraphEditAnchor;
+    id: number; document: string; page: number; x: number; y: number;
+    anchor: Pick<ParagraphEditAnchor, "file" | "edit_span" | "tex_snippet" | "source_sha256" | "line_ending">;
   }>();
-  const unavailableTurboDoc = useRef<string>(undefined);
   const inPlaceSeq = useRef(0);
   const inPlaceLiveRef = useRef<{ file: string; span: [number, number]; sha: string; tex: string } | null>(null);
   const turboChain = useRef<Promise<void>>(Promise.resolve());
@@ -538,7 +540,6 @@ function Studio() {
     relativeX: number;
     relativeY: number;
   }>(null);
-  const [interactionMode, setInteractionMode] = useState<"annotate" | "edit">("edit");
   const [drawer, setDrawer] = useState(false);
   const [drawerWidth, setDrawerWidth] = useState(336);
   const [drawerHeight, setDrawerHeight] = useState(260);
@@ -584,6 +585,7 @@ function Studio() {
     page: number;
     selection: Selection;
     document: string;
+    annotating?: boolean;
   }>();
   const lookupSeq = useRef(0);
   const pendingLookup = useRef<Promise<Anchor | undefined> | undefined>(undefined);
@@ -599,19 +601,93 @@ function Studio() {
   const [loadingSelection, setLoadingSelection] = useState(false);
   const doc = state?.active_doc;
   const showRemarks = !!(state?.show_remarks ?? doc?.show_remarks);
-  const turboAvailable = state?.turbo_available === true;
-  const turboEnabled = unavailableTurboDoc.current !== doc?.tex_path && turboAvailable && !showRemarks && doc?.doc_mode === "normal";
-  const turboWarmPath = turboEnabled && interactionMode === "edit" && doc?.build_id ? doc.tex_path : undefined;
+  const [turboHealth, setTurboHealth] = useState<TurboHealth>();
+  const turboHealthRef = useRef<{ path?: string; health: TurboHealth }>(undefined);
+  const checkTurboHealth = useRef<(recheck?: boolean) => void>(() => {});
+  const turboAvailable = turboHealth?.turbo_available ?? state?.turbo_available === true;
+  const turboStatus = turboHealth?.turbo_status ?? (turboAvailable ? "ready" : "checking");
+  const turboEnabled = turboAvailable && !showRemarks && doc?.doc_mode === "normal";
+  const turboWarmPath = turboEnabled && doc?.build_id ? doc.tex_path : undefined;
+  useEffect(() => {
+    if (!ready) return;
+    let live = true;
+    let inFlight = false;
+    let retrySession = false;
+    let recheckQueued = false;
+    let timer: number | undefined;
+    const path = doc?.tex_path;
+    const publishHealth = (health: TurboHealth) => {
+      if (!live) return;
+      turboHealthRef.current = { path, health };
+      setTurboHealth(health);
+    };
+    const poll = async (recheck = false) => {
+      if (document.hidden || !live) return;
+      if (inFlight) {
+        recheckQueued ||= recheck;
+        return;
+      }
+      inFlight = true;
+      window.clearTimeout(timer);
+      retrySession ||= recheck;
+      if (recheck) {
+        setTurboHealth(previous => ({
+          turbo_available: previous?.turbo_available ?? latest.current?.turbo_available === true,
+          turbo_status: "checking", detail: "",
+        }));
+      }
+      try {
+        let health = await scheduler.call<TurboHealth>(tool.action, {
+          action: "turbo_health", ...(path && { tex_path: path }), ...(recheck && { recheck }),
+        }, "render");
+        if (!live) return;
+        if (retrySession && path && health.detail === "session_disconnected") {
+          await scheduler.call(tool.action, { action: "turbo_prepare", tex_path: path }, "render");
+          if (!live) return;
+          health = await scheduler.call<TurboHealth>(tool.action, { action: "turbo_health", tex_path: path }, "render");
+        }
+        publishHealth(health);
+        if (health.turbo_status !== "checking") retrySession = false;
+        if (health.turbo_status === "checking") {
+          timer = window.setTimeout(() => void poll(), 500);
+        }
+      } catch {
+        retrySession = false;
+        const available = latest.current?.turbo_available === true;
+        publishHealth({ turbo_available: available, turbo_status: available ? "ready" : "offline",
+          detail: available ? "" : "runtime_unavailable" });
+      } finally {
+        inFlight = false;
+        if (recheckQueued) {
+          recheckQueued = false;
+          void poll(true);
+        }
+      }
+    };
+    const pollVisible = () => void poll();
+    checkTurboHealth.current = recheck => void poll(recheck);
+    pollVisible();
+    const interval = window.setInterval(pollVisible, 15_000);
+    window.addEventListener("focus", pollVisible);
+    document.addEventListener("visibilitychange", pollVisible);
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+      window.clearInterval(interval);
+      window.removeEventListener("focus", pollVisible);
+      document.removeEventListener("visibilitychange", pollVisible);
+    };
+  }, [ready, doc?.tex_path]);
   useEffect(() => {
     if (!turboWarmPath) return;
     void scheduler.call(tool.action, { action: "turbo_prepare", tex_path: turboWarmPath }, "render").catch(() => {});
   }, [turboWarmPath]);
   useLayoutEffect(() => {
-    if (turboDraft.current && (!turboEnabled || turboDraft.current.document !== doc?.tex_path)) {
-      turboDraft.current = null;
+    if (turboDraft.current && (showRemarks || doc?.doc_mode !== "normal" || turboDraft.current.document !== doc?.tex_path)) {
+      leaveTurboDraft();
       setInPlacePara(undefined);
     }
-  }, [doc?.tex_path, turboEnabled]);
+  }, [doc?.tex_path, doc?.doc_mode, showRemarks]);
   const count = doc?.page_count ?? 0;
   const fitScale = fitWidth / physicalPageWidth(doc?.page_sizes_bp?.[page - 1]?.[0]);
   const zoomPercent = Math.round((zoom ?? fitScale) * 100);
@@ -1165,11 +1241,8 @@ function Studio() {
     finally { operation.current = false; setWorking(false); }
   }
 
-  function compile(args: Record<string, unknown>, saving = false) {
+  function compile(args: Record<string, unknown>) {
     void run("编译失败", async () => {
-      if (saving) {
-        clearTurboPreview();
-      }
       const workspace = selectedDoc.current.workspace;
       const result = await scheduler.call<{ status?: string; tex_path?: string; doc_mode?: "normal" | "diff" }>(
         tool.compile, { ...args, ...(workspace && { workspace_dir: workspace }) });
@@ -1184,11 +1257,9 @@ function Studio() {
         setFeedback({ text: firstErr ? `编译报错：${firstErr}` : "编译失败，可打开诊断面板查看日志。", error: true });
       } else if (latest.current?.active_doc) {
         const seconds = ((latest.current.active_doc.timing_ms ?? 0) / 1000).toFixed(1);
-        setFeedback({ text: saving && isCompilingState(latest.current) ? t("正在保存并编译…")
-          : t(`编译完成（${seconds}s）`, `Compiled (${seconds}s)`) });
+        setFeedback({ text: t(`编译完成（${seconds}s）`, `Compiled (${seconds}s)`) });
       }
     });
-    if (saving) setFeedback({ text: t("正在保存并编译…") });
   }
 
   function showOpenProject() {
@@ -1354,11 +1425,11 @@ function Studio() {
     });
   }
 
-  function compileCurrent(clean = false, saving = false) {
+  function compileCurrent(clean = false) {
     if (!doc || operation.current) return;
-    if (!saving) clearTurboPreview();
+    clearTurboPreview();
     compile(doc.doc_mode === "diff" ? { tex_path: doc.tex_path, doc_mode: "diff", full_clean: clean, recompile: true }
-      : { tex_path: doc.tex_path, full_clean: clean, recompile: true }, saving);
+      : { tex_path: doc.tex_path, full_clean: clean, recompile: true });
   }
 
   async function jumpSource(anchor: Anchor) {
@@ -1380,7 +1451,7 @@ function Studio() {
     }
   }
 
-  function lookupAnchor(reqId: number, build: string, texPath: string, target: number, selection: Selection, forEdit = false) {
+  function lookupAnchor(reqId: number, build: string, texPath: string, target: number, selection: Selection) {
     const [x, y, width, height] = selection.rect;
     const point = (latest.current?.backend_api_version ?? 1) >= 4 ? selection.semanticPoint : undefined;
     const task = turboChain.current.then(() => scheduler.call<Anchor>(tool.sync, {
@@ -1391,7 +1462,7 @@ function Studio() {
       ...(selection.text && { selected_text: selection.text.slice(0, 6000) }),
       ...(selection.contextBefore && { context_before: selection.contextBefore.slice(0, 300) }),
       ...(selection.contextAfter && { context_after: selection.contextAfter.slice(0, 300) }),
-      crop_preview: selection.box && !forEdit,
+      crop_preview: selection.box,
     })).then(anchor => {
       if (lookupSeq.current !== reqId || latest.current?.active_doc?.tex_path !== texPath) return undefined;
       if (point && !anchor.semantic_kind && !selection.text) {
@@ -1402,17 +1473,6 @@ function Studio() {
       setGrounded(prev => prev?.id === reqId ? { ...prev, status: "ready", anchor, error: undefined,
         selection: anchor.semantic_kind && anchor.rects_bp?.length ? { ...prev.selection, text: anchor.selected_text,
           rects: anchor.rects_bp, anchorRect: anchor.rects_bp[0] } : prev.selection } : prev);
-      if (forEdit && !anchor.semantic_kind) {
-        requestAnimationFrame(() => {
-          const el = document.getElementById("direct-edit-input");
-          if (!el) return;
-          el.focus();
-          if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
-            const len = el.value.length;
-            try { el.setSelectionRange(len, len); } catch { /* ignore */ }
-          }
-        });
-      }
       return anchor;
     }).catch(error => {
       if (lookupSeq.current === reqId) {
@@ -1430,6 +1490,7 @@ function Studio() {
     if (!build || !doc || operation.current) return;
     if (selection.semanticPoint && !selection.text && (state?.backend_api_version ?? 1) < 4) return;
     ctxMenuSeq.current++;
+    setCtxMenu(undefined);
     const [x, y, width, height] = selection.rect;
     if (selection.jump) {
       setLoadingSelection(true);
@@ -1452,13 +1513,12 @@ function Studio() {
     const reqId = ++lookupSeq.current;
     setComment("");
     setComposing(false);
+    pendingLookup.current = undefined;
     setGrounded({ id: reqId, status: "resolving", page: target, selection, document: doc.tex_path });
     window.getSelection()?.removeAllRanges();
     prefetchedParaRef.current = null;
-    if (interactionMode === "edit" && !selection.box && (selection.text || selection.semanticPoint)) {
-      leaveTurboDraft();
-      inPlaceSeq.current++;
-      setInPlacePara(undefined);
+    closePdfEditor();
+    if (!selection.box && selection.text && !selection.semanticPoint) {
       const [rx, ry, rw, rh] = selection.rects?.[0] ?? selection.rect;
       const firstWord = selection.text.trim().split(/\s+/)[0] ?? "";
       const entry: {
@@ -1483,7 +1543,14 @@ function Studio() {
       }).catch(() => null);
       prefetchedParaRef.current = entry;
     }
-    void lookupAnchor(reqId, build, doc.tex_path, target, selection, interactionMode === "edit");
+    if (!selection.box) void lookupAnchor(reqId, build, doc.tex_path, target, selection);
+  }
+
+  function annotateSelection(current: NonNullable<typeof grounded>) {
+    setGrounded(previous => previous?.id === current.id ? { ...previous, annotating: true } : previous);
+    if (current.selection.box && doc?.build_id) {
+      void lookupAnchor(current.id, doc.build_id, current.document, current.page, current.selection);
+    }
   }
 
   async function resolveCurrentPayload(current: NonNullable<typeof grounded>, noteText: string) {
@@ -1692,7 +1759,7 @@ function Studio() {
         else if ("png_b64" in result && result.png_b64) {
           const renderedPage = result.page ?? target;
           await presentTurbo(active.tex_path, renderedPage, markTurboEdit(active.tex_path, renderedPage), result);
-          if (stageA && interactionMode === "edit" && inPlacePara?.page === renderedPage) {
+          if (stageA && inPlacePara?.page === renderedPage) {
             const x = line?.char_xs_bp?.[previous?.caret.charIdx ?? 0] ?? inPlacePara.x_bp;
             const y = line ? (line.y0_bp + line.y1_bp) / 2 : inPlacePara.y_bp;
             const distance = (metric: PdfLineMetric) =>
@@ -1739,8 +1806,7 @@ function Studio() {
   function newTurboDraft(id: number, document: string, page: number, anchor: ParagraphEditAnchor) {
     if (!anchor.byte_span || !anchor.source_sha256 || !anchor.pdf_lines?.length || !/\.tex$/i.test(anchor.file)) return null;
     const caret = { lineIdx: anchor.clicked_line_index ?? 0, charIdx: anchor.clicked_char_in_line ?? 0 };
-    const matches = matchTurboProse(anchor.tex_snippet, anchor.pdf_lines, anchor.prefix_text, true, true);
-    if (!matches.length) return null;
+    const matches = matchTurboProse(anchor.tex_snippet, anchor.pdf_lines, anchor.prefix_text, true, true, true);
     const draft: TurboDraft = {
       id, document, page, anchor, caret, matches, visualTex: anchor.tex_snippet,
       span: Array.isArray(anchor.edit_span) ? anchor.edit_span : [anchor.edit_span.start, anchor.edit_span.end],
@@ -1761,7 +1827,7 @@ function Studio() {
     const margin = Math.max(40, draft.anchor.line_height_bp * 4);
     const nearby = (lines ?? []).filter(line => line.x0_bp >= x0 - margin && line.x0_bp < x1 &&
       line.x1_bp > x0 && line.y1_bp >= y0 - margin && line.y0_bp <= y1 + margin);
-    const matches = lines ? matchTurboProse(tex, nearby, draft.anchor.prefix_text, false, true) : [];
+    const matches = lines ? matchTurboProse(tex, nearby, draft.anchor.prefix_text, false, true, true) : [];
     const closest = draft.cursor && reconcileTurboCaret(matches, draft.cursor, tex);
     if (closest) {
       const first = Math.min(...matches.map(match => match.caret.lineIdx));
@@ -1861,7 +1927,6 @@ function Studio() {
             draft.failed = true;
             const remaining = draft.desired;
             if (turboDraft.current === draft) {
-              unavailableTurboDoc.current = draft.document;
               turboDraft.current = null;
               setInPlacePara(prev => prev?.id === draft.id ? undefined : prev);
             }
@@ -1901,7 +1966,8 @@ function Studio() {
       const distance = (point: PdfCaret) => Math.abs(point.lineIdx - caret.lineIdx) * 1000 + Math.abs(point.charIdx - caret.charIdx);
       return !best || distance(match.caret) < distance(best.caret) ? match : best;
     }, undefined);
-    draft.cursor = nearest?.cursor;
+    draft.cursor = nearest?.caret.lineIdx === caret.lineIdx &&
+      Math.abs(nearest.caret.charIdx - caret.charIdx) <= 1 ? nearest.cursor : undefined;
     draft.caret = caret;
   }
 
@@ -1912,7 +1978,10 @@ function Studio() {
     if (!sameCaret(caret, draft.caret)) moveStageA(draft, caret);
     const cursor = draft.cursor;
     const edit = cursor && turboProseDelta(draft.desired, cursor, action, draft.anchor.line_ending);
-    if (!edit) return true;
+    if (!edit) {
+      if (!cursor) setFeedback({ text: t("此处无法安全定位到源码，请使用原文窗口。"), warning: true });
+      return true;
+    }
     draft.cursor = edit.cursor;
     draft.caret = caret;
     if (edit.tex === draft.desired) return true;
@@ -2577,8 +2646,44 @@ function Studio() {
     }
   }
 
+  function closePdfEditor() {
+    inPlaceSeq.current++;
+    leaveTurboDraft();
+    setInPlacePara(undefined);
+    setPlainProse(undefined);
+  }
+
+  function resolveParagraph(document: string, build: string, point: {
+    page: number; x_bp: number; y_bp: number; clicked_word?: string;
+  }, sourceWindow = false) {
+    const { page, x_bp, y_bp, clicked_word } = point;
+    return turboChain.current.then(() => scheduler.call<ParagraphEditAnchor>(tool.action, {
+      action: "resolve_paragraph_edit", tex_path: document, build_id: build, page, x_bp, y_bp, clicked_word,
+      ...(sourceWindow && { source_window: true }),
+    }));
+  }
+
+  function openSourceWindow() {
+    if (!ctxMenu || !doc?.build_id || operation.current) return;
+    const point = ctxMenu;
+    setCtxMenu(undefined);
+    setGrounded(undefined);
+    closePdfEditor();
+    const id = inPlaceSeq.current;
+    void resolveParagraph(doc.tex_path, doc.build_id, point, true).then(anchor => {
+      if (inPlaceSeq.current !== id || latest.current?.active_doc?.tex_path !== doc.tex_path) return;
+      if (!anchor.direct_editable) {
+        setFeedback({ text: anchor.direct_edit_reason || t("未定位到对应源码"), warning: true });
+        return;
+      }
+      setPlainProse({ id, document: doc.tex_path, page: point.page, x: point.clientX, y: point.clientY + 8, anchor });
+    }).catch(error => {
+      if (inPlaceSeq.current === id) report(error, t("未定位到对应源码"));
+    });
+  }
+
   function handleClickProse(info: { page: number; x_bp: number; y_bp: number; clicked_word: string; clientX?: number; clientY?: number }) {
-    if (!doc?.build_id || working || interactionMode !== "edit") return;
+    if (!doc?.build_id || working) return;
     if (turboDraft.current?.page === info.page && info.clicked_word && proseEditor.current?.move(info.x_bp, info.y_bp)) return;
     ctxMenuSeq.current++;
     setCtxMenu(undefined);
@@ -2586,19 +2691,10 @@ function Studio() {
     setActiveRemark(undefined);
     setGrounded(undefined);
     setSelectedFigureId(undefined);
-    const reqId = ++inPlaceSeq.current;
-    leaveTurboDraft();
-    setInPlacePara(undefined);
-    setPlainProse(undefined);
-    void turboChain.current.then(() => scheduler.call<ParagraphEditAnchor>(tool.action, {
-      action: "resolve_paragraph_edit",
-      tex_path: doc.tex_path,
-      build_id: doc.build_id,
-      page: info.page,
-      x_bp: info.x_bp,
-      y_bp: info.y_bp,
-      clicked_word: info.clicked_word,
-    })).then(anchor => {
+    lookupSeq.current++;
+    closePdfEditor();
+    const reqId = inPlaceSeq.current;
+    void resolveParagraph(doc.tex_path, doc.build_id, info).then(anchor => {
       if (inPlaceSeq.current !== reqId || latest.current?.active_doc?.tex_path !== doc.tex_path) return;
       if (!anchor.direct_editable) {
         setFeedback({ text: anchor.direct_edit_reason || "此处为模板固定区域，不支持原位直改。", warning: true });
@@ -2611,7 +2707,7 @@ function Studio() {
         const [x, y, x1, y1] = anchor.paragraph_box_bp;
         const rect: Rect = [x, y, x1 - x, y1 - y];
         setGrounded({ id: ++lookupSeq.current, page: info.page, document: doc.tex_path, status: "ready",
-          selection: { text: anchor.tex_snippet, rect, box: false, jump: false },
+          selection: { text: anchor.tex_snippet, rect, box: false, jump: false, semanticPoint: [info.x_bp, info.y_bp] },
           anchor: { ...anchor, edit_span: span, phrase_byte_span: anchor.byte_span, is_math: true,
             line_start: anchor.line, line_end: anchor.line, file_uri: "", confidence: 1,
             source_sha256: anchor.source_sha256 ?? "", selected_text: anchor.tex_snippet, build_id: doc.build_id! },
@@ -2624,14 +2720,18 @@ function Studio() {
         sha: anchor.source_sha256 ?? "",
         tex: anchor.tex_snippet,
       };
-      if (turboEnabled) turboDraft.current = newTurboDraft(reqId, doc.tex_path, info.page, anchor);
+      const health = turboHealthRef.current?.path === doc.tex_path ? turboHealthRef.current?.health : undefined;
+      const mayUseTurbo = doc.doc_mode === "normal" && !showRemarks &&
+        (health?.turbo_status !== "offline" || health.turbo_available);
+      if (mayUseTurbo) turboDraft.current = newTurboDraft(reqId, doc.tex_path, info.page, anchor);
       if (turboDraft.current) {
         setInPlacePara({ id: reqId, page: info.page, x_bp: info.x_bp, y_bp: info.y_bp, anchor });
-      } else {
-        traceTurbo("fallback", turboEnabled ? "paragraph has no safe Turbo source caret" : "Turbo unavailable in this view", undefined, performance.now(), info.page);
+      } else if (!mayUseTurbo) {
         const x = info.clientX ?? window.innerWidth / 2 - 144;
         const y = info.clientY ?? window.innerHeight / 2;
         setPlainProse({ id: reqId, document: doc.tex_path, page: info.page, x, y: y + 8, anchor });
+      } else {
+        setFeedback({ text: t("此处无法安全定位到源码，请使用原文窗口。"), warning: true });
       }
     }).catch(error => {
       if (inPlaceSeq.current !== reqId) return;
@@ -2649,15 +2749,16 @@ function Studio() {
       return;
     }
     void run("原位修改失败", async () => {
-      const result = await tracedDirectEdit(page, "plain-text paragraph edit", {
+      const result = await tracedDirectEdit(page, "source edit", {
         tex_path: document, target_file: anchor.file, source_sha256: anchor.source_sha256,
-        edit_span, original_snippet: anchor.tex_snippet, replacement, show_remarks: showRemarks, force_pdflatex: true,
+        edit_span, original_snippet: anchor.tex_snippet, replacement, show_remarks: showRemarks,
+        ...(latest.current?.backend_api_version && latest.current.backend_api_version >= 4 && { doc_mode: doc.doc_mode }),
       });
       setPlainProse(current => current?.id === id ? undefined : current);
       if (latest.current?.active_doc?.tex_path !== document) return;
       const returnedState = extractStudioState(result);
       if (returnedState) publish(returnedState);
-      else await refresh("poll");
+      else if (!result.turbo) await refresh("poll");
       const error = latest.current?.diagnostics?.first_error?.message;
       if (error) setFeedback({ text: "重编报错：" + error, error: true });
     });
@@ -2710,10 +2811,20 @@ function Studio() {
     }, kind === "remark" ? "已添加备注并高亮显示。" : "已插入并刷新预览。");
   }
 
+  function flushAutoSave() {
+    const path = latest.current?.active_doc?.tex_path;
+    queueTurbo(async () => {
+      if (path) await scheduler.call(tool.action, { action: "flush_source", tex_path: path });
+      setAutoSaved(true);
+      window.clearTimeout(autoSaveTimer.current);
+      autoSaveTimer.current = window.setTimeout(() => setAutoSaved(false), 1500);
+    });
+  }
+
   function handleShortcut(event: KeyboardEvent) {
     const target = event.target instanceof Element ? event.target : null;
     if (!event.defaultPrevented && !event.isComposing && !target?.closest("input, textarea, select, [contenteditable], [role=combobox]") &&
-        (event.key === "Backspace" || event.key === "Delete") && interactionMode === "edit" && grounded?.selection.semanticPoint &&
+        (event.key === "Backspace" || event.key === "Delete") && grounded?.selection.semanticPoint &&
         (!grounded.anchor || grounded.anchor.semantic_kind) && !operation.current) {
       event.preventDefault();
       const current = grounded;
@@ -2724,6 +2835,11 @@ function Studio() {
       return;
     }
     const action = getShortcut(event);
+    if (action === "save") {
+      event.preventDefault();
+      if (!event.repeat) flushAutoSave();
+      return;
+    }
     if (!action || activity.current.dialog) return;
     if (action === "zoomIn" || action === "zoomOut" || action === "zoomReset") {
       event.preventDefault();
@@ -2742,13 +2858,6 @@ function Studio() {
       if (!event.repeat) {
         settingsReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
         setSettingsOpen(true);
-      }
-      return;
-    }
-    if (action === "save") {
-      event.preventDefault();
-      if (!event.repeat && !operation.current && doc) {
-        compileCurrent(true, true);
       }
       return;
     }
@@ -2788,7 +2897,7 @@ function Studio() {
     const nativeSelection = window.getSelection();
     if ((action === "copy" || action === "cut") && nativeSelection && !nativeSelection.isCollapsed) return;
     if (!grounded || grounded.document !== doc?.tex_path || grounded.selection.box || !(grounded.selection.text || grounded.selection.semanticPoint)) return;
-    if (action !== "copy" && (interactionMode !== "edit" || doc.doc_mode !== "normal" || operation.current)) return;
+    if (action !== "copy" && (doc.doc_mode !== "normal" || operation.current)) return;
     event.preventDefault();
     if (event.repeat) return;
 
@@ -3058,9 +3167,6 @@ function Studio() {
             }}>
               <SelectTrigger aria-label={t("选择项目 .tex 文件")} className="w-40 min-w-0 flex-1 sm:w-48 sm:flex-none">
                 <SelectValue placeholder={t("选择项目 .tex 文件")} />
-                {turboAvailable && <Zap className="size-3 shrink-0 text-brand" aria-label={t("极速实时引擎")}>
-                  <title>{t("极速实时引擎")}</title>
-                </Zap>}
               </SelectTrigger>
               <SelectContent>
                 {[...new Set([...files, ...(doc ? [doc.tex_path] : [])])].map(file =>
@@ -3070,45 +3176,21 @@ function Studio() {
                 <SelectItem value={manualOption}>{t("手动输入 .tex 路径…")}</SelectItem>
               </SelectContent>
             </Select>
-            <Popover open={compileMenuOpen} onOpenChange={setCompileMenuOpen}>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <span className="inline-flex">
-                    <PopoverTrigger asChild>
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className={cn(
-                          "h-8 w-8 shrink-0 rounded-md text-muted-foreground hover:bg-accent/70 hover:text-foreground [&_svg]:size-4",
-                          (building || compileMenuOpen) && "bg-accent text-foreground"
-                        )}
-                        disabled={!doc || unavailable || building}
-                        aria-label={building ? t("正在编译…") : t("重新编译")}
-                      >
-                        <RefreshCw className={cn("h-4 w-4", building && "animate-spin text-foreground")} strokeWidth={1.75} />
-                      </Button>
-                    </PopoverTrigger>
-                  </span>
-                </TooltipTrigger>
-                <TooltipContent side="bottom">{building ? t("正在后台编译…") : t("重新编译")}</TooltipContent>
-              </Tooltip>
-              <PopoverContent align="start" className="w-56 space-y-1 p-1.5 text-xs">
-                <Button size="sm" variant="ghost" className="h-auto w-full flex-col items-start gap-0.5 py-1.5 text-left font-normal" disabled={!doc || unavailable || building} onClick={() => {
-                  setCompileMenuOpen(false);
-                  compileCurrent(false);
-                }}>
-                  <span className="font-medium text-foreground">{t("立即增量重编")}</span>
-                  <span className="text-[11px] text-muted-foreground">{t("复用缓存快速刷新 PDF（日常自动触发）")}</span>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button variant="ghost" size="icon" data-turbo-status={turboStatus}
+                  className={cn("size-8 shrink-0", turboStatus === "ready" ? "text-brand"
+                    : turboStatus === "checking" ? "animate-pulse text-amber-500" : "text-muted-foreground")}
+                  aria-label={t("极速实时引擎")} disabled={!ready} onClick={() => checkTurboHealth.current(true)}>
+                  {turboStatus === "offline" ? <ZapOff className="size-4" /> : <Zap className="size-4" />}
                 </Button>
-                <Button size="sm" variant="ghost" className="h-auto w-full flex-col items-start gap-0.5 py-1.5 text-left font-normal" disabled={!doc || unavailable || building} onClick={() => {
-                  setCompileMenuOpen(false);
-                  compileCurrent(true);
-                }}>
-                  <span className="font-medium text-foreground">{t("清理缓存并全量重编")}</span>
-                  <span className="text-[11px] text-muted-foreground">{t("清空 .aux / .bbl 从零重跑，修复缓存报错")}</span>
-                </Button>
-              </PopoverContent>
-            </Popover>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">{turboStatus === "ready" ? t("极速实时引擎就绪 · 点击刷新状态")
+                : turboStatus === "checking" ? t("正在检查极速实时引擎…")
+                : [turboHealth?.detail === "session_disconnected" ? t("极速实时引擎连接已断开")
+                    : turboHealth?.detail === "runtime_unavailable" ? t("极速实时引擎不可用")
+                    : turboHealth?.detail || t("极速实时引擎不可用"), t("点击重试连接")].join(" · ")}</TooltipContent>
+            </Tooltip>
           </div>
 
           <Tabs value={doc?.doc_mode ?? "normal"} onValueChange={value => {
@@ -3173,39 +3255,6 @@ function Studio() {
           </Tooltip>
 
           <Separator orientation="vertical" className="mx-0.5 hidden h-5 bg-border sm:block" />
-
-          {/* Zone 2: PDF Pointer Interaction Mode & Search */}
-          <Tabs value={interactionMode} onValueChange={value => {
-            setInteractionMode(value as "annotate" | "edit");
-            setGrounded(undefined);
-            leaveTurboDraft();
-            if (value === "annotate") {
-              setInPlacePara(undefined);
-              setPlainProse(undefined);
-            }
-          }}>
-            <TabsList aria-label={t("PDF 交互模式", "PDF Interaction Mode")}>
-              {([
-                ["annotate", "批注", MessageSquarePlus],
-                ["edit", "直接改", PencilLine],
-              ] as const).map(([modeKey, label, ModeIcon]) => (
-                <Tooltip key={modeKey}>
-                  <TooltipTrigger asChild>
-                    <span className="inline-flex">
-                      <TabsTrigger
-                        value={modeKey}
-                        aria-label={t(label)}
-                        className={cn("h-7 w-7 px-0", interactionMode === modeKey ? toolbarTabActive : toolbarTabInactive)}
-                      >
-                        <ModeIcon className="h-4 w-4 shrink-0" strokeWidth={1.75} />
-                      </TabsTrigger>
-                    </span>
-                  </TooltipTrigger>
-                  <TooltipContent side="bottom">{t(label)}</TooltipContent>
-                </Tooltip>
-              ))}
-            </TabsList>
-          </Tabs>
 
           <Tooltip>
             <TooltipTrigger asChild>
@@ -3513,7 +3562,7 @@ function Studio() {
               return <PdfPageSurface key={`${doc.tex_path}:${target}`} build={doc.build_id!} page={target} fingerprint={doc.page_fps?.[index] ?? ""}
                 size={size} width={width} fitWidth={fitWidth} epoch={epoch} viewport={viewport} scheduler={scheduler}
                 turboFrame={turboFrame}
-                words={state?.text_layer?.[index] ?? emptyWords} directEditMode={interactionMode === "edit"} interactive={!working}
+                words={state?.text_layer?.[index] ?? emptyWords} interactive={!working}
                 inWindow={pageDistance <= 2} isCurrent={pageDistance === 0} pageDistance={pageDistance}
                 matches={searchOverlays.get(target) ?? []}
                 activeMatch={activeMatch?.page === target ? activeMatch.rects : undefined}
@@ -3521,6 +3570,7 @@ function Studio() {
                 onPaperClick={(x, y) => {
                   lookupSeq.current++;
                   setGrounded(undefined);
+                  closePdfEditor();
                   const entry = pageAnnotations.find(note => note.rects_bp?.some(([a, b, w, h]) => x >= a && x <= a + w && y >= b && y <= b + h));
                   if (entry) {
                     setTab("annotations");
@@ -3554,7 +3604,11 @@ function Studio() {
                   setCtxMenu(undefined);
                   setInsertPopup(undefined);
                   setActiveRemark(undefined);
-                  if (fig) setGrounded(undefined);
+                  if (fig) {
+                    lookupSeq.current++;
+                    setGrounded(undefined);
+                    closePdfEditor();
+                  }
                   setReplaceFigOpen(false);
                   setSelectedFigureId(fig?.id);
                 }}
@@ -3572,14 +3626,18 @@ function Studio() {
                 lang={lang}
                 pulse={pulse?.page === target && pulse.build === doc.build_id ? pulse : undefined} onSelect={selectPdf}>
                 {currentAnchor && (() => {
-                  const { anchor, status, error, selection } = currentAnchor;
-                  const editing = interactionMode === "edit";
+                  const { anchor, status, error, selection, annotating } = currentAnchor;
                   const targetSpan = anchor?.phrase_span ?? anchor?.edit_span;
                   const canEdit = !!((anchor?.direct_editable ?? anchor?.editable) && targetSpan);
-                  const isMathEdit = status === "ready" && canEdit && !!anchor?.is_math;
-                  const isCitationEdit = status === "ready" && canEdit && !!anchor?.is_citation;
-                  const isCrossRefEdit = status === "ready" && canEdit && !!anchor?.is_cross_ref;
-                  const isProseFormatPill = editing && status === "ready" && canEdit && !isMathEdit && !isCitationEdit && !isCrossRefEdit && !!anchor;
+                  const field = !!selection.semanticPoint && status === "ready" && canEdit;
+                  const isMathEdit = field && !!anchor?.is_math;
+                  const isCitationEdit = field && !!anchor?.is_citation;
+                  const isCrossRefEdit = field && !!anchor?.is_cross_ref;
+                  const fieldEditor = isMathEdit || isCitationEdit || isCrossRefEdit;
+                  const isProseFormatPill = !annotating && !selection.box && !fieldEditor && !!selection.text &&
+                    (!selection.semanticPoint || status !== "resolving");
+                  const compact = !annotating && !fieldEditor;
+                  const annotate = <SendToAiButton lang={lang} disabled={working} onClick={() => annotateSelection(currentAnchor)} />;
                   const jumpToRefPage = (targetPage: number) => {
                     if (targetPage >= 1 && targetPage <= count) goTo(targetPage);
                   };
@@ -3593,7 +3651,7 @@ function Studio() {
                           data-pdf-selection={anchor?.semantic_kind ?? ""}
                           className={cn(
                             "pointer-events-none absolute rounded-[2px] bg-brand/24",
-                            selection.box && "border border-brand/80 bg-brand/12"
+                            selection.box && "border border-dashed border-brand/80 bg-brand/12"
                           )}
                           style={{ left: `${rx / size[0] * 100}%`, top: `${ry / size[1] * 100}%`, width: `${rw / size[0] * 100}%`, height: `${rh / size[1] * 100}%` }}
                         />
@@ -3603,52 +3661,21 @@ function Studio() {
                       <PopoverAnchor data-pdf-control className="pointer-events-none absolute"
                         style={{ left: `${ax / size[0] * 100}%`, top: `${ay / size[1] * 100}%`, width: `${aw / size[0] * 100}%`, height: `${ah / size[1] * 100}%` }} />
                       <PopoverContent
-                        side={isProseFormatPill ? "top" : undefined}
-                        align={isProseFormatPill ? "center" : "start"}
-                        aria-label={isProseFormatPill ? t("文本样式", "Text formatting") : "PDF 选区"}
-                        onOpenAutoFocus={event => {
-                          event.preventDefault();
-                          if (isProseFormatPill || (editing && selection.semanticPoint)) return;
-                          const el = document.getElementById(editing ? "direct-edit-input" : "annotation");
-                          if (!el) return;
-                          el.focus();
-                          if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
-                            const len = el.value.length;
-                            try { el.setSelectionRange(len, len); } catch { /* ignore */ }
-                          }
-                        }}
-                        onCloseAutoFocus={isProseFormatPill && turboEnabled ? event => event.preventDefault() : undefined}
+                        side={compact ? "top" : undefined}
+                        align={compact ? "center" : "start"}
+                        aria-label={isProseFormatPill ? t("文本样式", "Text formatting") : t("PDF 选区")}
+                        onOpenAutoFocus={event => event.preventDefault()}
+                        onCloseAutoFocus={compact ? event => event.preventDefault() : undefined}
                         className={cn(
-                          isProseFormatPill
-                            ? "w-auto rounded-lg p-1.5 shadow-lg"
+                          compact ? "w-auto rounded-lg p-1 shadow-lg"
                             : "max-h-[var(--radix-popover-content-available-height)] overflow-auto",
-                          !isProseFormatPill && (
-                            editing
-                              ? status === "resolving"
-                                ? "w-auto min-w-36 p-1.5"
-                                : isMathEdit
-                                  ? "w-[min(28rem,calc(100vw-48px))] p-2"
-                                  : isCitationEdit
-                                    ? "w-[min(23rem,calc(100vw-48px))] p-2.5"
-                                    : isCrossRefEdit
-                                      ? "w-[min(25rem,calc(100vw-48px))] p-2.5"
-                                      : "w-auto max-w-64 p-2"
-                              : "w-[min(21rem,calc(100vw-48px))] space-y-2.5"
-                          )
+                          annotating ? "w-[min(21rem,calc(100vw-48px))] space-y-2.5"
+                            : isMathEdit ? "w-[min(28rem,calc(100vw-48px))] p-2"
+                            : isCitationEdit ? "w-[min(23rem,calc(100vw-48px))] p-2.5"
+                            : isCrossRefEdit ? "w-[min(25rem,calc(100vw-48px))] p-2.5" : undefined
                         )}>
-                        {editing ? (
-                          status === "resolving" ? (
-                            <div className="flex items-center gap-1.5 px-1.5 py-1 text-xs text-muted-foreground">
-                              <RefreshCw className="size-3.5 animate-spin text-primary" />
-                              <span>{t("正在定位…")}</span>
-                            </div>
-                          ) : status === "error" || (status === "ready" && !canEdit) ? (
-                            <p className="px-1 py-0.5 text-xs leading-relaxed text-muted-foreground" title={error}>
-                              {status === "error"
-                                ? t("未定位到对应源码")
-                                : (anchor?.direct_edit_reason || t("此处由模板自动生成，无法直接替换"))}
-                            </p>
-                          ) : isMathEdit && anchor ? (
+                        {!annotating ? (
+                          isMathEdit && anchor ? (
                             <VisualMathEditor
                               key={currentAnchor.id}
                               anchor={anchor}
@@ -3671,23 +3698,36 @@ function Studio() {
                                 saveDirectEdit(currentAnchor, replacement, overrideSpan, overrideOriginal)}
                               onJumpPage={jumpToRefPage}
                             />
-                          ) : anchor ? (
+                          ) : isProseFormatPill ? (
                             <ProseFormatPill
                               key={currentAnchor.id}
-                              anchor={anchor}
+                              anchor={canEdit ? anchor : undefined}
                               disabled={working}
                               lang={lang}
                               onSave={({ replacement, overrideSpan, overrideOriginal }) =>
                                 saveDirectEdit(currentAnchor, replacement, overrideSpan, overrideOriginal)}
-                              onTypeReplace={char => typeReplaceFromSelection(currentAnchor, char)}
+                              onAnnotate={() => annotateSelection(currentAnchor)}
+                              onTypeReplace={char => {
+                                void (async () => {
+                                  const editAnchor = anchor ?? await pendingLookup.current;
+                                  if (editAnchor && lookupSeq.current === currentAnchor.id && !operation.current) {
+                                    typeReplaceFromSelection({ ...currentAnchor, anchor: editAnchor }, char);
+                                  }
+                                })();
+                              }}
                               onDismiss={() => {
                                 lookupSeq.current++;
                                 prefetchedParaRef.current = null;
                                 setGrounded(undefined);
                               }}
                             />
-                          ) : null
+                          ) : selection.box ? annotate : (
+                            <p className="px-1.5 py-1 text-xs text-muted-foreground" title={error}>
+                              {status === "resolving" ? t("正在定位…") : t("未定位到对应源码")}
+                            </p>
+                          )
                         ) : <>
+
                         {anchor?.crop_data_uri && <img src={anchor.crop_data_uri} alt="PDF preview" className="max-h-24 max-w-full rounded border border-border object-contain" />}
                         {status === "resolving" && <p className="text-xs text-muted-foreground">{t("正在匹配对应 TeX 源码…")}</p>}
                         {status === "error" && <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
@@ -3696,7 +3736,7 @@ function Studio() {
                             if (!doc?.build_id) return;
                             const reqId = ++lookupSeq.current;
                             setGrounded(prev => prev ? { ...prev, id: reqId, status: "resolving", error: undefined } : prev);
-                            void lookupAnchor(reqId, doc.build_id, currentAnchor.document, target, selection, false);
+                            void lookupAnchor(reqId, doc.build_id, currentAnchor.document, target, selection);
                           }}>{t("重试")}</Button>
                         </div>}
                         {anchor?.tex_snippet ? <details className="text-xs" open={selection.box || undefined}>
@@ -3709,6 +3749,7 @@ function Studio() {
                         </details> : (selection.text && <p className="line-clamp-2 rounded bg-muted px-2 py-1.5 text-xs text-muted-foreground">{selection.text}</p>)}
                         <div className="relative">
                           <Textarea
+                            autoFocus
                             id="annotation"
                             aria-label={t("修改要求", "Revision instruction")}
                             value={comment}
@@ -3781,6 +3822,7 @@ function Studio() {
                           })()}>{t("引用到聊天框")}</Button>}
                         </div>
                         </>}
+                        {!annotating && fieldEditor && <div className="mt-1 flex justify-end">{annotate}</div>}
                       </PopoverContent>
                     </Popover>
                   </>;
@@ -4095,9 +4137,9 @@ function Studio() {
               </PdfPageSurface>;
             })}
           </div>}
-            {plainProse && plainProse.document === doc?.tex_path && interactionMode === "edit" &&
+            {plainProse && plainProse.document === doc?.tex_path &&
               createPortal(
-                <ViewportSafe key={plainProse.id} position={plainProse} role="dialog" aria-label={t("编辑段落")}
+                <ViewportSafe key={plainProse.id} position={plainProse} role="dialog" aria-label={t("原文窗口")}
                   style={{ left: plainProse.x, top: plainProse.y }}
                   className="fixed z-50 w-72 max-w-[calc(100vw-48px)] max-h-[calc(100vh-48px)] overflow-auto rounded-lg border bg-popover p-3 text-foreground shadow-lg"
                   onKeyDown={event => {
@@ -4734,9 +4776,15 @@ function Studio() {
         </>}
       </div>
 
+      {autoSaved && <div role="status"
+        className="pointer-events-none fixed right-6 bottom-6 z-[60] rounded-md border bg-popover px-2.5 py-1.5 text-xs text-muted-foreground shadow-sm">
+        {t("已自动保存")}
+      </div>}
       <SettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen} lang={lang} onLangChange={changeLang}
         turboAvailable={turboAvailable} pageCount={count} documentClass={doc?.document_class}
         documentClassOptions={doc?.document_class_options} copyText={copyText}
+        canRecompile={!!doc && !unavailable && !building}
+        onRecompile={() => { setSettingsOpen(false); compileCurrent(true); }}
         askTemplate={async spec => {
           const text = `Adapt the active LaTeX manuscript to this target template. Verify the venue's instructions, preserve content, citation keys and labels, and compile to check the result.\n${JSON.stringify({ manuscript: doc?.tex_path, documentClass: doc?.document_class, target: spec }, null, 2)}`;
           if (capabilities.message) {
@@ -5240,7 +5288,7 @@ function Studio() {
 
       {ctxMenu && (() => {
         const hasCopy = Boolean(ctxMenu.selectedText);
-        const barW = hasCopy ? 236 : 190;
+        const barW = hasCopy ? 270 : 220;
         const readyToInsert = ctxMenu.status === "ready" && !!ctxMenu.anchor && !working;
         return (
           <div
@@ -5261,6 +5309,7 @@ function Studio() {
               ["formula", "公式", Sigma, false],
               ["figure", "图像", ImagePlus, false],
               ["remark", "备注", StickyNote, true],
+              ["source", "原文窗口", Code2, false],
             ] as const).map(([kind, label, Icon, violet]) => (
               <Tooltip key={kind}>
                 <TooltipTrigger asChild>
@@ -5268,8 +5317,8 @@ function Studio() {
                     type="button"
                     role="menuitem"
                     aria-label={t(label)}
-                    disabled={!readyToInsert}
-                    onClick={() => openInsertKind(kind)}
+                    disabled={kind === "source" ? working : !readyToInsert}
+                    onClick={() => kind === "source" ? openSourceWindow() : openInsertKind(kind)}
                     className={cn(
                       "inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-muted-foreground transition-colors focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-40",
                       violet

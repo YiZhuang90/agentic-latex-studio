@@ -3873,6 +3873,7 @@ def resolve_paragraph_edit_anchor(
     *,
     source_overrides=None,
     live_lines=None,
+    source_window=False,
 ) -> dict:
     """Resolve a single PDF click into a paragraph-level Word-like in-place editing anchor (< 50 ms)."""
     if live_lines is None:
@@ -4027,8 +4028,8 @@ def resolve_paragraph_edit_anchor(
         masked = _without_comments(full_text)
         for table in _TABLE_ENV_RE.finditer(masked):
             if table.start(2) < anchor_e_off and anchor_s_off < table.end(2):
-                scoped = _table_cell_scope(masked, table, anchor_s_off, anchor_e_off,
-                                           query_word, clicked_line, prose_lines, x_bp)
+                scoped = (*table.span(), "table") if source_window else _table_cell_scope(
+                    masked, table, anchor_s_off, anchor_e_off, query_word, clicked_line, prose_lines, x_bp)
                 if scoped is None:
                     return reject("请点击表格单元格中的内容", str(target_file), line_no)
                 break
@@ -4129,6 +4130,11 @@ def resolve_paragraph_edit_anchor(
         )
         if overlap < 0.20 and not ("$" in tex_snippet or _ANY_CITE_RE.search(tex_snippet) or _ANY_REF_RE.search(tex_snippet)):
             return reject("此处由模板自动生成，无法原地编辑", str(target_file), start_line)
+
+    if source_window:
+        return {"direct_editable": True, "file": str(target_file), "line": start_line,
+                "edit_span": [span_start, span_end], "tex_snippet": tex_snippet, "source_sha256": source_sha256,
+                **({"line_ending": "\r\n"} if "\r\n" in full_text else {})}
 
     # 5. Compute rendered PDF paragraph_box_bp, typography, prefix, and cross-page slicing
     base_size = clicked_line["font_size"]

@@ -29,7 +29,7 @@ from server.exporter import (
     collect_pdf_remarks, default_export_path, export_arxiv_zip, export_diff_pdf, export_pdf,
     export_source_zip, normal_build_dir_for, pick_save_path, reveal_in_explorer,
 )
-from server.figures import edit_figure_bytes, locate_rendered_figures, scan_includegraphics
+from server.figures import edit_figure_bytes, figure_source_span, locate_rendered_figures, scan_includegraphics
 from server.layout_guard import alert_delta, analyze_layout
 from server.projects import (
     ProjectRegistry, data_dir, detect_active_agy_workspace, find_project_root,
@@ -47,7 +47,7 @@ from server.superpowers import TITLES, SuperpowerEngine, manuscript_sources
 from server.synctex_engine import (
     _strip_tex_comment, decode_source, is_content_source, resolve_paragraph_edit_anchor, turbo_word_at, utf8_byte_span,
 )
-from server.turbo_bridge import TurboError, TurboSession, is_turbo_available, normalize_text_lines
+from server.turbo_bridge import TurboError, TurboSession, is_turbo_available, normalize_text_lines, poll_turbo_availability
 from server.win_proc import Cancelled, retry_file_op
 
 
@@ -664,7 +664,7 @@ class Studio:
                         return
                     if path.read_bytes() != write.expected:
                         self._turbo_writes.pop(path)
-                        self._turbo_write_errors[path] = "Source changed on disk before the Turbo edit could be saved"
+                        self._turbo_write_errors[path] = (write.main, "Source changed on disk before the Turbo edit could be saved")
                         return
                     with self.lock:
                         record = self.documents.setdefault(write.main, Document())
@@ -690,7 +690,7 @@ class Studio:
         except OSError as exc:
             with self._turbo_lock:
                 if self._turbo_writes.get(path) is write:
-                    self._turbo_write_errors[path] = f"Could not save the Turbo edit: {exc}"
+                    self._turbo_write_errors[path] = (write.main, f"Could not save the Turbo edit: {exc}")
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
@@ -704,7 +704,7 @@ class Studio:
                     write.timer.cancel()
                     self._write_turbo_source(path, write.timer)
                     if path in self._turbo_write_errors:
-                        raise ValueError(self._turbo_write_errors[path])
+                        raise ValueError(self._turbo_write_errors[path][1])
 
     def _queue_turbo_write(self, main, path, disk, updated):
         previous = self._turbo_writes.pop(path, None)
@@ -1016,8 +1016,8 @@ class Studio:
                     previous.timer.cancel()
                     self._turbo_writes.pop(path)
                     session.sync_full_tex(rel, current)
-                    self._turbo_write_errors[path] = "Source changed on disk before the Turbo edit could be saved"
-                    raise ValueError(self._turbo_write_errors[path])
+                    self._turbo_write_errors[path] = (main, "Source changed on disk before the Turbo edit could be saved")
+                    raise ValueError(self._turbo_write_errors[path][1])
                 live = previous.content if previous else current
                 if source_sha256 and hashlib.sha256(live).hexdigest() != source_sha256:
                     raise ValueError("Source changed before the Turbo edit. Select the text again.")
@@ -1393,7 +1393,7 @@ class Studio:
                     if write.main == path and read(source) != write.expected:
                         write.timer.cancel()
                         self._turbo_writes.pop(source)
-                        self._turbo_write_errors[source] = "Source changed on disk before the Turbo edit could be saved"
+                        self._turbo_write_errors[source] = (path, "Source changed on disk before the Turbo edit could be saved")
                         with self.lock:
                             self.documents[path].turbo_previews.clear()
                 pending_revisions = [write.first_revision for write in self._turbo_writes.values() if write.main == path]
@@ -2537,7 +2537,7 @@ class Studio:
             "resolve_insert_anchor", "resolve_paragraph_edit",
             "import_figure", "import_pdf_annotations", "insert_at_anchor",
             "update_figure", "list_figures",
-            "turbo_status", "turbo_prepare", "turbo_edit_frame",
+            "turbo_status", "turbo_health", "turbo_prepare", "turbo_edit_frame", "flush_source",
             "undo", "redo",
         ),
         "tex_path": STRING,
@@ -2570,6 +2570,8 @@ class Studio:
         "clip_band_bp": prop("array", minItems=2, maxItems=2, items=prop("number", minimum=0)),
         "typing": prop("boolean"),
         "flush_source": prop("boolean"),
+        "recheck": prop("boolean", default=False),
+        "source_window": prop("boolean", default=False),
         "doc_mode": choice("normal", "diff"),
     }, ("action",), app=True)
     def app_action(
@@ -2604,15 +2606,44 @@ class Studio:
         source_sha256=None,
         typing=False,
         flush_source=False,
+        recheck=False,
+        source_window=False,
         doc_mode=None,
         pdf_path=None,
     ):
+        if action == "turbo_health":
+            path = self.current_path(tex_path) if tex_path else self.active
+            session = self._turbo_sessions.get(path)
+            if session and session.active:
+                available, status, detail = True, "ready", ""
+            else:
+                available, checking = poll_turbo_availability(recheck)
+                if checking:
+                    status, detail = "checking", ""
+                elif not available:
+                    status, detail = "offline", "runtime_unavailable"
+                elif session:
+                    status, detail = "offline", "session_disconnected"
+                else:
+                    status, detail = "ready", ""
+            return "Instant Engine health", {
+                "turbo_available": bool(available), "turbo_status": status, "detail": detail,
+            }
+        if action == "flush_source":
+            path = self.current_path(tex_path) if tex_path else self.active
+            if path:
+                with self._turbo_lock:
+                    self._flush_turbo_writes(path)
+                    for main, error in self._turbo_write_errors.values():
+                        if main == path:
+                            raise ValueError(error)
+            return "Auto-saved", {"ok": True}
         if action == "turbo_status":
             path = self.current_path(tex_path) if tex_path else self.active
             available = is_turbo_available()
             status = {"turbo_available": available, "turbo_active": available and self._turbo_active(path)}
             if error := self._turbo_write_errors.get(path):
-                status["source_write_error"] = error
+                status["source_write_error"] = error[1]
             return "Instant Engine status", status
         if action == "turbo_prepare":
             available = is_turbo_available()
@@ -2739,10 +2770,32 @@ class Studio:
                 if snapshot is None:
                     raise ValueError("当前文档尚无可用 PDF 快照")
             pending, live_lines = self._lookup_preview(path, snapshot, page)
+            if source_window:
+                with self.lock:
+                    record = self.documents.get(path)
+                    variant = next((kind for kind, key in record.snapshots.items()
+                                    if key == snapshot.build_id), None) if record else None
+                    figures = record.rendered_figures.get(variant, ()) if record else ()
+                for figure in figures:
+                    x0, y0, x1, y1 = figure["box_bp"]
+                    if figure["page"] != page or not (x0 <= x_bp <= x1 and y0 <= y_bp <= y1):
+                        continue
+                    target = Path(figure["file"]).resolve()
+                    if not target.is_relative_to(path.parent) or not is_content_source(target):
+                        continue
+                    raw = pending[target] if target in pending else target.read_bytes()
+                    source, _ = decode_source(raw)
+                    if span := figure_source_span(source, figure["line"], figure["path"]):
+                        return "已解析图像源码", {
+                            "direct_editable": True, "file": str(target), "line": figure["line"],
+                            "edit_span": list(span), "tex_snippet": source[slice(*span)],
+                            "source_sha256": hashlib.sha256(raw).hexdigest(),
+                            **({"line_ending": "\r\n"} if "\r\n" in source else {}),
+                        }
             para_anchor = resolve_paragraph_edit_anchor(
                 snapshot, int(page), float(x_bp), float(y_bp),
                 clicked_word or selected_text or "", project_root, path,
-                source_overrides=pending, live_lines=live_lines,
+                source_overrides=pending, live_lines=live_lines, source_window=source_window,
             )
             return "已解析段落编辑锚点", para_anchor
 

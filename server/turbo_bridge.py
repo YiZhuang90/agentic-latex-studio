@@ -2,7 +2,6 @@
 
 import base64
 from collections import deque
-from functools import cache
 import hashlib
 import inspect
 import json
@@ -181,9 +180,13 @@ class _Disconnected(TurboError):
     pass
 
 
-@cache
-def is_turbo_available() -> bool:
-    """Probe the Ubuntu WSL2 distro and its installed preview executables once."""
+_probe_lock = Lock()
+_probe_result = None
+_probe_retry_at = 0.0
+
+
+def _probe_turbo() -> bool:
+    """Check the Ubuntu WSL2 distro and its installed preview executables."""
     try:
         result = subprocess.run(
             ("wsl", "--list", "--verbose"), capture_output=True, timeout=3,
@@ -201,6 +204,35 @@ def is_turbo_available() -> bool:
         ).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+def _update_turbo_availability():
+    global _probe_result, _probe_retry_at
+    try:
+        _probe_result = _probe_turbo()
+        _probe_retry_at = time.monotonic() + 12
+    finally:
+        _probe_lock.release()
+
+
+def is_turbo_available() -> bool:
+    if _probe_result is None:
+        _probe_lock.acquire()
+        if _probe_result is None:
+            _update_turbo_availability()
+        else:
+            _probe_lock.release()
+    return bool(_probe_result)
+
+
+def poll_turbo_availability(recheck=False):
+    """Refresh installation availability off the request thread."""
+    available = _probe_result
+    if available is None or recheck or time.monotonic() >= _probe_retry_at:
+        if _probe_lock.acquire(blocking=False):
+            Thread(target=_update_turbo_availability, daemon=True).start()
+        return available, True
+    return available, _probe_lock.locked()
 
 
 def _command(verb, *args):

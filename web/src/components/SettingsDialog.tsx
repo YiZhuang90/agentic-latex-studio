@@ -41,13 +41,15 @@ const journals = [
 ] as const;
 
 export function SettingsDialog({ open, onOpenChange, lang, onLangChange, turboAvailable, pageCount, documentClass,
-  documentClassOptions, askTemplate, copyText, onCloseAutoFocus }: {
+  documentClassOptions, askTemplate, copyText, canRecompile, onRecompile, onCloseAutoFocus }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   lang: Lang;
   onLangChange: (lang: Lang) => void;
   turboAvailable: boolean;
   pageCount: number;
+  canRecompile: boolean;
+  onRecompile: () => void;
   documentClass?: string;
   documentClassOptions?: string[];
   askTemplate: (spec: { venue: string; template: string; columns: number | string; citations: string }) => Promise<"sent" | "copied">;
@@ -124,6 +126,11 @@ export function SettingsDialog({ open, onOpenChange, lang, onLangChange, turboAv
               <div className="flex flex-wrap items-center justify-between gap-2 py-4">
                 <dt>{t("撤销历史深度")}</dt>
                 <dd className="text-muted-foreground">{t("10 步")}</dd>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 py-4">
+                <dt>{t("完整重新编译")}</dt>
+                <dd><Button size="sm" variant="outline" className="h-7" disabled={!canRecompile}
+                  onClick={onRecompile}>{t("重新编译")}</Button></dd>
               </div>
             </dl>
           </TabsContent>

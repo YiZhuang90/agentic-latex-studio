@@ -3,8 +3,7 @@ import {
   Bold,
   Check,
   Italic,
-  RemoveFormatting,
-  Strikethrough,
+  MessageSquarePlus,
   Underline,
   X,
 } from "lucide-react";
@@ -14,7 +13,7 @@ import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../components/ui/tooltip";
 import type { Anchor, LabelCategory, LabelOption, ParagraphEditAnchor, PdfLineMetric, RefItem, Size } from "./contracts";
-import type { Lang } from "./i18n";
+import { createTranslator, type Lang } from "./i18n";
 import { headingLevels, type HeadingLevel } from "./shortcuts";
 import { cn } from "./utils";
 
@@ -28,14 +27,7 @@ export interface DirectEditSavePayload {
 /*  Shared Formatting Constants & Helpers                                     */
 /* -------------------------------------------------------------------------- */
 
-const TEXT_COLORS = [
-  { name: "", label: "默认颜色", labelEn: "Default color", hex: "" },
-  { name: "red", label: "红色", labelEn: "Red", hex: "#ef4444" },
-  { name: "blue", label: "蓝色", labelEn: "Blue", hex: "#3b82f6" },
-  { name: "teal", label: "绿色", labelEn: "Green", hex: "#10b981" },
-  { name: "orange", label: "橙色", labelEn: "Orange", hex: "#f97316" },
-  { name: "purple", label: "紫色", labelEn: "Purple", hex: "#a855f7" },
-] as const;
+
 
 const CATEGORY_LABELS: Record<LabelCategory, string> = {
   fig: "图",
@@ -123,7 +115,7 @@ function readBalancedBraces(src: string, start: number): { content: string; end:
   return { content: src.slice(start + 1, i - 1), end: i };
 }
 
-function parseProseNodes(src: string): { nodes: ProseNode[]; supported: boolean } {
+function parseProseNodes(src: string, allowPartial: boolean): { nodes: ProseNode[]; supported: boolean } {
   const nodes: ProseNode[] = [];
   let supported = true;
   let buf = "";
@@ -177,6 +169,13 @@ function parseProseNodes(src: string): { nodes: ProseNode[]; supported: boolean 
       continue;
     }
 
+    if (allowPartial && ch === "%") {
+      flush();
+      const newline = src.indexOf("\n", i);
+      i = newline === -1 ? src.length : newline + 1;
+      continue;
+    }
+
     // Braced color group {\color{red}...}
     if (ch === "{") {
       const m = src.slice(i).match(/^\{\\color\{([^{}]+)\}\s*/);
@@ -186,7 +185,7 @@ function parseProseNodes(src: string): { nodes: ProseNode[]; supported: boolean 
           flush();
           const innerStart = m[0].length;
           const innerContent = src.slice(i + innerStart, balanced.end - 1);
-          const sub = parseProseNodes(innerContent);
+          const sub = parseProseNodes(innerContent, allowPartial);
           if (!sub.supported) supported = false;
           nodes.push({ kind: "style", contentStart: i + innerStart, children: sub.nodes });
           i = balanced.end;
@@ -269,7 +268,7 @@ function parseProseNodes(src: string): { nodes: ProseNode[]; supported: boolean 
         const arg = readBalancedBraces(src, afterCmd);
         if (arg) {
           flush();
-          const sub = parseProseNodes(arg.content);
+          const sub = parseProseNodes(arg.content, allowPartial);
           if (!sub.supported) supported = false;
           nodes.push({ kind: "style", contentStart: afterCmd + 1, children: sub.nodes });
           i = arg.end;
@@ -283,7 +282,7 @@ function parseProseNodes(src: string): { nodes: ProseNode[]; supported: boolean 
           ? { content: src.slice(colorArg.end), end: src.length } : readBalancedBraces(src, colorArg.end));
         if (colorArg && bodyArg) {
           flush();
-          const sub = parseProseNodes(bodyArg.content);
+          const sub = parseProseNodes(bodyArg.content, allowPartial);
           if (!sub.supported) supported = false;
           nodes.push({ kind: "style", contentStart: colorArg.end + Number(cmdName === "textcolor"), children: sub.nodes });
           i = bodyArg.end;
@@ -300,10 +299,23 @@ function parseProseNodes(src: string): { nodes: ProseNode[]; supported: boolean 
         continue;
       }
 
-      // Unknown LaTeX command -> mark unsupported for source caret mapping
+      // Isolate opaque macros so neighboring prose can still align with the PDF.
       supported = false;
-      buf += cmdMatch[0];
-      i = afterCmd;
+      if (allowPartial) {
+        flush();
+        let end = afterCmd;
+        for (;;) {
+          const argStart = end + (src.slice(end).match(/^[ \t]*/)?.[0].length ?? 0);
+          const arg = readBalancedBraces(src, argStart);
+          const optional = src.slice(argStart).match(/^\[[^\]\n]*\]/);
+          if (!arg && !optional) break;
+          end = arg?.end ?? argStart + optional![0].length;
+        }
+        i = end;
+      } else {
+        buf += cmdMatch[0];
+        i = afterCmd;
+      }
       continue;
     }
 
@@ -341,8 +353,8 @@ function texGlyphs(text: string) {
   return [...text.matchAll(/\\(?:text(?:backslash|asciitilde|asciicircum)\{\}|[$&%#_{}]|,|S(?![A-Za-z]))|---|--|``|''|\r\n|[\s\S]/gu)];
 }
 
-function plainTurboRuns(tex: string, includeStyles = false) {
-  const parsed = parseProseNodes(tex);
+function plainTurboRuns(tex: string, includeStyles = false, allowPartial = false) {
+  const parsed = parseProseNodes(tex, allowPartial);
   const collect = (nodes: ProseNode[], base: number): { start: number; end: number; glyphs: ReturnType<typeof texGlyphs> }[] =>
     nodes.flatMap(node => {
       if (node.kind === "style" && includeStyles) return collect(node.children, base + node.contentStart);
@@ -352,7 +364,7 @@ function plainTurboRuns(tex: string, includeStyles = false) {
       const glyphs = texGlyphs(tex.slice(start, end));
       return glyphs.some(g => /^[%$&#_^{}\\]$/.test(g[0])) ? [] : [{ start, end, glyphs }];
     });
-  return parsed.supported ? collect(parsed.nodes, 0) : [];
+  return parsed.supported || allowPartial ? collect(parsed.nodes, 0) : [];
 }
 
 export function turboProseDelta(tex: string, cursor: TurboCursor, action: StageAEdit, lineEnding?: string) {
@@ -376,7 +388,7 @@ export function turboProseDelta(tex: string, cursor: TurboCursor, action: StageA
 }
 
 export function turboCursorAt(tex: string, offset: number): TurboCursor | undefined {
-  const run = plainTurboRuns(tex, true).find(node => node.start <= offset && offset <= node.end);
+  const run = plainTurboRuns(tex, true, true).find(node => node.start <= offset && offset <= node.end);
   return run ? { offset, start: run.start, end: run.end } : undefined;
 }
 
@@ -404,14 +416,15 @@ function glyphProjection<T>(glyphs: { text: string; start: T; end: T }[]) {
   return { text, starts, ends };
 }
 
-export function matchTurboProse(tex: string, lines: PdfLineMetric[], prefix = "", exactParagraph = false, includeStyles = false) {
-  const sourceRuns = plainTurboRuns(tex, includeStyles).map(node => ({
+export function matchTurboProse(tex: string, lines: PdfLineMetric[], prefix = "", exactParagraph = false, includeStyles = false, allowPartial = false) {
+  const sourceRuns = plainTurboRuns(tex, includeStyles, allowPartial).map(node => ({
     ...glyphProjection(node.glyphs.map(g => ({
       text: TURBO_UNESCAPES.get(g[0]) ?? ({ "---": "—", "--": "–", "``": "“", "''": "”", "~": " ", "\\,": " ", "\\S": "§" } as Record<string, string>)[g[0]] ?? g[0],
       start: node.start + g.index, end: node.start + g.index + g[0].length,
     }))),
     start: node.start, end: node.end,
   }));
+  let partial: { caret: PdfCaret; cursor: TurboCursor }[] = [];
   for (const dehyphenate of [false, true]) {
     const pdf = glyphProjection(lines.flatMap((line, lineIdx) => {
       const chars = Array.from(line.text);
@@ -429,29 +442,42 @@ export function matchTurboProse(tex: string, lines: PdfLineMetric[], prefix = ""
     const matches: { caret: PdfCaret; cursor: TurboCursor }[] = [];
     let complete = true;
     for (const run of sourceRuns) {
+      const append = (sourceIndex: number, index: number, length: number) => {
+        for (let i = 0; i <= length; i++) {
+          for (const edge of ["ends", "starts"] as const) {
+            if ((i === 0 && edge === "ends") || (i === length && edge === "starts")) continue;
+            const caret = pdf[edge][index + i];
+            const offset = run[edge][sourceIndex + i];
+            if (caret && offset !== undefined) matches.push({ caret, cursor: { offset, start: run.start, end: run.end } });
+          }
+        }
+        after = index + length;
+      };
       const needle = run.text.trim();
       if (!needle) continue;
       const index = pdf.text.indexOf(needle, after);
-      if (index < 0 || pdf.text.indexOf(needle, index + 1) >= 0 ||
-          (exactParagraph && ((run.start === 0 && pdf.text.slice(0, index).trim()) ||
-            (run.end === tex.length && pdf.text.slice(index + needle.length).trim())))) {
-        complete = false;
-        break;
+      if (index >= 0 && pdf.text.indexOf(needle, index + 1) < 0 &&
+          (!exactParagraph || ((!pdf.text.slice(0, index).trim() || run.start !== 0) &&
+            (!pdf.text.slice(index + needle.length).trim() || run.end !== tex.length)))) {
+        append(run.text.indexOf(needle), index, needle.length);
+        continue;
       }
-      const leading = run.text.startsWith(" ") ? 1 : 0;
-      for (let i = 0; i <= needle.length; i++) {
-        for (const edge of ["ends", "starts"] as const) {
-          if ((i === 0 && edge === "ends") || (i === needle.length && edge === "starts")) continue;
-          const caret = pdf[edge][index + i];
-          const offset = run[edge][leading + i];
-          if (caret && offset !== undefined) matches.push({ caret, cursor: { offset, start: run.start, end: run.end } });
-        }
+      complete = false;
+      if (!allowPartial) break;
+      // A clipped or differently rendered line can still have an unambiguous word.
+      for (const word of run.text.matchAll(/[\p{L}\p{N}]{3,}/gu)) {
+        const token = word[0];
+        const pattern = new RegExp("(?<![\\p{L}\\p{N}])" + token + "(?![\\p{L}\\p{N}])", "gu");
+        const hits = [...pdf.text.matchAll(pattern)];
+        if (hits.length !== 1 || hits[0].index < after) continue;
+        if (sourceRuns.reduce((count, source) => count + [...source.text.matchAll(pattern)].length, 0) !== 1) continue;
+        append(word.index, hits[0].index, token.length);
       }
-      after = index + needle.length;
     }
-    if (complete) return matches;
+    if (complete && matches.length) return matches;
+    if (allowPartial && matches.length > partial.length) partial = matches;
   }
-  return [];
+  return partial;
 }
 
 let chipIdSeq = 0;
@@ -514,16 +540,19 @@ export function ProseFormatPill({
   lang = "zh",
   onSave,
   onTypeReplace,
+  onAnnotate,
   onDismiss,
 }: {
-  anchor: Anchor;
+  anchor?: Anchor;
   disabled: boolean;
   lang?: Lang;
   onSave: (payload: DirectEditSavePayload) => void;
   onTypeReplace?: (char: string) => void;
+  onAnnotate: () => void;
   onDismiss: () => void;
 }) {
-  const styleCtx = anchor.style_context;
+  const styleCtx = anchor?.style_context;
+  const formattingDisabled = disabled || !anchor;
   const initialStyle: PhraseStyle = useMemo(() => ({
     bold: !!styleCtx?.bold,
     italic: !!styleCtx?.italic,
@@ -548,7 +577,7 @@ export function ProseFormatPill({
         onDismiss();
         return;
       }
-      if ((e.key === "Backspace" || e.key === "Delete") && !disabled) {
+      if ((e.key === "Backspace" || e.key === "Delete") && !formattingDisabled) {
         e.preventDefault();
         e.stopPropagation();
         onSave(phraseDeletion(anchor));
@@ -562,10 +591,10 @@ export function ProseFormatPill({
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [anchor, disabled, onDismiss, onSave, onTypeReplace]);
+  }, [anchor, disabled, formattingDisabled, onDismiss, onSave, onTypeReplace]);
 
   function applyAndSave(action: FormatAction) {
-    if (disabled) return;
+    if (formattingDisabled) return;
     const edit = phraseFormatEdit(anchor, action);
     if (edit) onSave(edit);
     else onDismiss();
@@ -582,10 +611,7 @@ export function ProseFormatPill({
     ["bold", lang === "en" ? "Bold" : "加粗", initialStyle.bold, Bold],
     ["italic", lang === "en" ? "Italic" : "斜体", initialStyle.italic, Italic],
     ["underline", lang === "en" ? "Underline" : "下划线", initialStyle.underline, Underline],
-    ["strike", lang === "en" ? "Strikethrough" : "删除线", initialStyle.strike, Strikethrough],
   ] as const;
-
-  const clearLabel = lang === "en" ? "Clear formatting" : "清除样式";
 
   return (
     <div
@@ -593,18 +619,6 @@ export function ProseFormatPill({
       aria-label={lang === "en" ? "Text formatting" : "文本样式"}
       className="flex flex-wrap items-center gap-1"
     >
-      <div role="group" aria-label={lang === "en" ? "Heading level" : "标题级别"} className="inline-flex gap-0.5">
-        {headingLevels.map(level => (
-          <button key={level} type="button" disabled={disabled}
-            aria-pressed={headingCommands[level] === (anchor.heading?.command ?? "")}
-            className={cn(styleBtnCls(headingCommands[level] === (anchor.heading?.command ?? "")), "w-auto px-1")}
-            onMouseDown={event => event.preventDefault()}
-            onClick={() => { const edit = headingEdit(anchor, level); if (edit) onSave(edit); }}>
-            {level === "body" ? (lang === "en" ? "Body" : "正文") : level.toUpperCase()}
-          </button>
-        ))}
-      </div>
-      <span aria-hidden className="mx-0.5 h-3.5 w-px bg-border/80" />
       <div className="inline-flex items-center gap-0.5">
         {fmtButtons.map(([act, label, active, Icon]) => (
           <Tooltip key={act}>
@@ -613,7 +627,7 @@ export function ProseFormatPill({
                 type="button"
                 aria-label={label}
                 aria-pressed={active}
-                disabled={disabled}
+                disabled={formattingDisabled}
                 onMouseDown={e => e.preventDefault()}
                 onClick={() => applyAndSave(act)}
                 className={styleBtnCls(active)}
@@ -627,54 +641,30 @@ export function ProseFormatPill({
       </div>
 
       <span aria-hidden className="mx-0.5 h-3.5 w-px bg-border/80" />
-
-      <div className="inline-flex items-center gap-1" role="group" aria-label={lang === "en" ? "Text color" : "文字颜色"}>
-        {TEXT_COLORS.map(item => {
-          const selected = initialStyle.color.toLowerCase() === item.name;
-          const colorLabel = lang === "en" ? item.labelEn : item.label;
-          return (
-            <Tooltip key={item.name || "default"}>
-              <TooltipTrigger asChild>
-                <button
-                  type="button"
-                  aria-label={colorLabel}
-                  aria-pressed={selected}
-                  disabled={disabled}
-                  onMouseDown={e => e.preventDefault()}
-                  onClick={() => applyAndSave({ color: item.name })}
-                  className={cn(
-                    "inline-flex size-4 cursor-pointer items-center justify-center rounded-full border transition-transform hover:scale-110 focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-45",
-                    item.hex ? "border-black/20 dark:border-white/25" : "border-border bg-card",
-                    selected && "ring-2 ring-brand ring-offset-1 ring-offset-popover"
-                  )}
-                  style={item.hex ? { backgroundColor: item.hex } : undefined}
-                >
-                  {!item.hex && <span className="block h-px w-2.5 -rotate-45 bg-muted-foreground" />}
-                </button>
-              </TooltipTrigger>
-              <TooltipContent side="top">{colorLabel}</TooltipContent>
-            </Tooltip>
-          );
-        })}
-      </div>
-
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <button
-            type="button"
-            aria-label={clearLabel}
-            disabled={disabled}
-            onMouseDown={e => e.preventDefault()}
-            onClick={() => applyAndSave("clear")}
-            className={styleBtnCls(false)}
-          >
-            <RemoveFormatting className="size-3.5" />
+      <div role="group" aria-label={lang === "en" ? "Heading level" : "标题级别"} className="inline-flex gap-0.5">
+        {headingLevels.map(level => (
+          <button key={level} type="button" disabled={formattingDisabled}
+            aria-pressed={headingCommands[level] === (anchor?.heading?.command ?? "")}
+            className={cn(styleBtnCls(headingCommands[level] === (anchor?.heading?.command ?? "")), "w-auto px-1")}
+            onMouseDown={event => event.preventDefault()}
+            onClick={() => { const edit = anchor && headingEdit(anchor, level); if (edit) onSave(edit); }}>
+            {level === "body" ? (lang === "en" ? "Body" : "正文") : level.toUpperCase()}
           </button>
-        </TooltipTrigger>
-        <TooltipContent side="top">{clearLabel}</TooltipContent>
-      </Tooltip>
+        ))}
+      </div>
+      <span aria-hidden className="mx-0.5 h-3.5 w-px bg-border/80" />
+      <SendToAiButton lang={lang} disabled={disabled} onClick={onAnnotate} />
     </div>
   );
+}
+
+export function SendToAiButton({ lang, disabled, onClick }: {
+  lang: Lang; disabled: boolean; onClick: () => void;
+}) {
+  return <Button type="button" size="sm" variant="ghost" disabled={disabled} onClick={onClick}
+    className="h-7 gap-1 px-1.5 text-xs text-brand">
+    <MessageSquarePlus className="size-3.5" />{createTranslator(lang)("发给 AI")}
+  </Button>;
 }
 
 /* -------------------------------------------------------------------------- */

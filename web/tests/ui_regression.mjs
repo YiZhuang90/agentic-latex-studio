@@ -52,11 +52,16 @@ after(async () => {
 
 // `turbo` serves frames that the test releases one at a time. `paragraph` resolves direct-edit clicks.
 function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45, 88, 58], paragraph, words, field,
-                   actionFrames = false, existingAnnotations = [], reviewAnnotations, insertAnchor, heading, figures, documentClass, message = false }) {
+                   actionFrames = false, existingAnnotations = [], reviewAnnotations, insertAnchor, heading, figures, documentClass, message = false, initialAvailability = turbo, deferFigureEdit = false }) {
   let seq = 1;
   let mode = "normal";
   let word = "Sample";
   const directEdits = [];
+  const healthChecks = [];
+  const flushes = [];
+  const compiles = [];
+  let health = { turbo_available: turbo, turbo_status: turbo ? "ready" : "offline",
+    detail: turbo ? "" : "runtime_unavailable" };
   const insertLookups = [];
   const insertions = [];
   const turboRequests = [];
@@ -66,6 +71,7 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
   const remarkActions = [];
   const messages = [];
   const figureEdits = [];
+  let finishFigureEdit;
   const pdfImports = [];
   const exports = [];
   let showRemarks = false;
@@ -81,7 +87,7 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
     build_in_progress: false,
     workspace_dir: "C:/ui-regression",
     available_tex_files: [texPath],
-    ...(turbo ? { turbo_available: true } : {}),
+    turbo_available: initialAvailability,
     active_doc: {
       tex_path: texPath, doc_mode: mode, build_id: buildId(), page_count: 1,
       page_sizes_bp: [[300, 400]], page_fps: [buildId()], timing_ms: 15, show_remarks: showRemarks,
@@ -125,6 +131,14 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
           return ok({ status: "ok", mode: args.mode, output_path: "C:/ui-regression/export.pdf",
             size_bytes: 100, file_count: 1, figure_count: 0, included_files: [], has_bbl: false, warnings: [] });
         case "latex_studio_app_action":
+          if (args.action === "turbo_health") {
+            healthChecks.push(args);
+            return ok(health);
+          }
+          if (args.action === "flush_source") {
+            flushes.push(args);
+            return ok({ ok: true });
+          }
           if (args.action === "resolve_paragraph_edit") return ok(paragraph ?? { direct_editable: false });
           if (args.action === "import_pdf_annotations" && reviewAnnotations) {
             pdfImports.push(args);
@@ -136,7 +150,7 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
             return ok({ annotations: existingAnnotations, imported_count: imported ? reviewAnnotations.length : 0,
               skipped_count: imported ? 0 : reviewAnnotations.length });
           }
-          if (args.action === "turbo_prepare" && turbo) return ok({ turbo_available: true, turbo_active: true });
+          if (args.action === "turbo_prepare") return ok({ turbo_available: health.turbo_available, turbo_active: health.turbo_available });
           if (args.action === "turbo_edit_frame" && turbo) {
             return new Promise(resolve => turboRequests.push({ args, release: frame => resolve(ok({
               ok: true, turbo: true, page: args.page, png_b64: pixel.split(",")[1], page_count: 1, band_bp: null,
@@ -158,6 +172,9 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
           }
           if (args.action === "update_figure" && actionFrames) {
             figureEdits.push(args);
+            if (deferFigureEdit) {
+              return new Promise(resolve => { finishFigureEdit = () => resolve(ok(actionFrame(args))); });
+            }
             return ok(actionFrame(args));
           }
           if (actionFrames && ["toggle_remarks", "update_remark", "delete_remark"].includes(args.action)) {
@@ -187,7 +204,8 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
           seq++;
           return ok(state());
         case "latex_studio_app_compile":
-          mode = args.doc_mode;
+          compiles.push(args);
+          mode = args.doc_mode ?? "normal";
           seq++;
           return ok({ status: "ok", tex_path: texPath, doc_mode: mode });
       }
@@ -198,7 +216,8 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
   }
 
   return { reply, directEdits, insertLookups, insertions, turboRequests, unexpected, lookups, annotations,
-    remarkActions, messages, figureEdits, pdfImports, exports };
+    remarkActions, messages, figureEdits, pdfImports, exports, healthChecks, flushes, compiles,
+    setHealth: next => { health = next; }, finishFigureEdit: () => finishFigureEdit() };
 }
 
 async function withStudio(options, run) {
@@ -214,6 +233,7 @@ async function withStudio(options, run) {
     external.push(url);
     return route.abort();
   });
+  if (options.clock) await page.clock.install();
   await page.exposeFunction("replyToMcp", mock.reply);
   try {
     await page.goto(origin);
@@ -367,15 +387,11 @@ async function assertToolbarHighlight(page, app, listName, selectedName) {
 }
 
 for (const theme of ["light", "dark"]) {
-  test(`toolbar mode highlights survive tooltip close in ${theme} mode`, async () => {
+  test(`document view highlights survive tooltip close in ${theme} mode`, async () => {
     await withStudio({ apiVersion: 2, theme }, async ({ page, app }) => {
       assert.equal(await app.locator("html").evaluate(node => node.classList.contains("dark")), theme === "dark");
-      assert.equal(await tab(app, "直接改").getAttribute("aria-selected"), "true");
-      assert.equal(await app.getByRole("tablist", { name: "PDF 交互模式" }).getByRole("tab").count(), 2);
-      for (const name of ["批注", "直接改"]) {
-        await tab(app, name).click();
-        await assertToolbarHighlight(page, app, "PDF 交互模式", name);
-      }
+      assert.equal(await app.getByRole("tablist", { name: "PDF 交互模式" }).count(), 0);
+      assert.equal(await app.locator("header").getByRole("button", { name: "重新编译", exact: true }).count(), 0);
 
       await tab(app, "对比").click();
       const diff = app.getByRole("dialog", { name: "Diff 对比" });
@@ -396,12 +412,13 @@ async function pagePoint(app) {
   return (x_bp, y_bp) => [bounds.x + bounds.width * x_bp / 300, bounds.y + bounds.height * y_bp / 400];
 }
 
-test("smart annotation selects glyphs natively and boxes blank, structural, and Alt starts", async () => {
-  const words = [[40, 45, 88, 58, "Sample"], [110, 45, 152, 58, "text"], [68, 99, 115, 114, "x=42", true]];
+test("modeless text and box drags expand their AI composer on demand", async () => {
+  const words = [[40, 45, 88, 58, "Sample"], [110, 45, 152, 58, "text"], [68, 99, 115, 114, "x=42", true],
+    [171, 53, 212, 66, "Table cell", true]];
   const existingAnnotations = [{ id: "saved", build_id: "build-1", page: 1, rects_bp: [[55, 150, 40, 13]],
     comment: "Saved annotation", line: 4, status: "open" }];
-  await withStudio({ apiVersion: 4, words, existingAnnotations }, async ({ page, app, mock }) => {
-    await tab(app, "批注").click();
+  const figures = [{ id: "figure-1", file: texPath, page: 1, box_bp: [170, 95, 243, 147] }];
+  await withStudio({ apiVersion: 4, words, figures, existingAnnotations }, async ({ page, app, mock }) => {
     const paper = app.getByLabel("第 1 页", { exact: true });
     const point = await pagePoint(app);
     const cursor = () => paper.evaluate(node => getComputedStyle(node).cursor);
@@ -410,16 +427,21 @@ test("smart annotation selects glyphs natively and boxes blank, structural, and 
     await waitUntil(async () => await cursor() === "text", "text cursor");
     await page.mouse.down();
     await page.mouse.move(...point(150, 51), { steps: 8 });
-    assert.ok(await paper.evaluate(node => node.ownerDocument.getSelection().toString().length), "native drag selection");
+    await paper.locator(".bg-brand\\/24").first().waitFor();
     await page.mouse.up();
+    const format = app.getByRole("toolbar", { name: "文本样式" });
+    await format.getByRole("button", { name: "加粗" }).waitFor();
+    assert.equal(await composer.count(), 0);
+    await format.getByRole("button", { name: "发给 AI" }).click();
     await composer.waitFor();
+    assert.equal(await composer.evaluate(node => node === node.ownerDocument.activeElement), true);
     await waitUntil(() => mock.lookups.length === 1, "text SyncTeX lookup");
     assert.equal(mock.lookups[0].crop_preview, false);
     assert.match(mock.lookups[0].selected_text, /Sample.*text/);
     await page.keyboard.press("Escape");
     await composer.waitFor({ state: "hidden" });
 
-    for (const [start, end, alt] of [[[35, 75], [130, 113], false], [[74, 106], [125, 132], false], [[45, 51], [114, 81], true]]) {
+    for (const [start, end, alt] of [[[35, 75], [130, 113], false], [[74, 106], [125, 132], false], [[175, 58], [227, 81], false], [[177, 112], [222, 142], false], [[45, 51], [114, 81], true]]) {
       const count = mock.lookups.length;
       await page.mouse.move(...point(...start));
       if (alt) await page.keyboard.down("Alt");
@@ -429,6 +451,11 @@ test("smart annotation selects glyphs natively and boxes blank, structural, and 
       await paper.locator(".border-dashed").waitFor();
       await page.mouse.up();
       if (alt) await page.keyboard.up("Alt");
+      const ai = app.getByRole("button", { name: "发给 AI" });
+      await assertInsideViewport(page, ai, "box action");
+      assert.equal(await composer.count(), 0);
+      assert.equal(mock.lookups.length, count);
+      await ai.click();
       await composer.waitFor();
       await waitUntil(() => mock.lookups.length === count + 1, "box SyncTeX lookup");
       assert.equal(mock.lookups.at(-1).crop_preview, true);
@@ -437,52 +464,46 @@ test("smart annotation selects glyphs natively and boxes blank, structural, and 
       await composer.waitFor({ state: "hidden" });
     }
 
-    await page.mouse.move(...point(35, 75));
-    await page.mouse.down();
-    await page.mouse.move(...point(60, 100));
-    await page.keyboard.press("Escape");
-    await page.mouse.up();
-    await page.mouse.click(...point(47, 50));
+    const boxAction = app.getByRole("button", { name: "发给 AI" });
+    for (const dismiss of ["during drag", "Escape", "outside click"]) {
+      await page.mouse.move(...point(35, 75));
+      await page.mouse.down();
+      await page.mouse.move(...point(60, 100));
+      if (dismiss === "during drag") await page.keyboard.press("Escape");
+      await page.mouse.up();
+      if (dismiss !== "during drag") await boxAction.waitFor();
+      if (dismiss === "Escape") await page.keyboard.press("Escape");
+      if (dismiss === "outside click") await page.mouse.click(...point(31, 80));
+      await boxAction.waitFor({ state: "hidden" });
+    }
     await page.mouse.click(...point(37, 76));
     await page.mouse.click(...point(65, 156));
     await app.getByRole("button", { name: "Saved annotation" }).waitFor();
     assert.equal(await composer.count(), 0);
-    assert.equal(mock.lookups.length, 4);
+    assert.equal(mock.lookups.length, 6);
   });
 });
 
-test("annotate mode selects prose with the soft PDF highlight and skips both margins", async () => {
+test("modeless text drag highlights prose and skips both margin numbers", async () => {
   const words = [[15, 45, 26, 58, "97"], [48, 45, 91, 58, "Sample"], [97, 45, 134, 58, "text"],
     [48, 66, 89, 79, "across"], [95, 66, 122, 79, "lines"], [278, 66, 288, 79, "98"]];
   await withStudio({ apiVersion: 4, words }, async ({ page, app, mock }) => {
-    await tab(app, "批注").click();
-    const layer = app.locator(".pdf-text-layer");
-    for (const number of ["97", "98"]) {
-      const style = await layer.getByText(number, { exact: true }).evaluate(node => {
-        const style = getComputedStyle(node);
-        return [style.userSelect, style.pointerEvents];
-      });
-      assert.deepEqual(style, ["none", "none"]);
-    }
-    assert.deepEqual(await layer.getByText("Sample", { exact: true }).evaluate(node => {
-      const style = getComputedStyle(node, "::selection");
-      return [style.backgroundColor, style.color];
-    }), ["rgba(16, 185, 129, 0.24)", "rgba(0, 0, 0, 0)"]);
     const point = await pagePoint(app);
     await page.mouse.move(...point(49, 51));
     await page.mouse.down();
     await page.mouse.move(...point(121, 72), { steps: 10 });
-    const selected = await layer.evaluate(node => node.ownerDocument.getSelection().toString());
-    assert.match(selected, /Sample text\s+across line/);
-    assert.doesNotMatch(selected, /97|98/);
     await page.mouse.up();
-    await waitUntil(() => mock.lookups.length === 1, "annotate prose lookup");
+    const highlight = app.locator(selectionHighlight);
+    await highlight.first().waitFor();
+    const color = await highlight.first().evaluate(node => getComputedStyle(node).backgroundColor);
+    assert.match(color, /(?:0\.24|24%)/, "selection fill remains translucent");
+    await waitUntil(() => mock.lookups.length === 1, "prose lookup");
+    assert.match(mock.lookups[0].selected_text, /Sample text\s+across line/);
     assert.doesNotMatch(mock.lookups[0].selected_text, /97|98/);
   });
 });
 
 async function selectSample(page, app, from = 41, to = 87) {
-  await tab(app, "直接改").click();
   const point = await pagePoint(app);
   await page.mouse.move(...point(from, 51));
   await page.mouse.down();
@@ -616,7 +637,7 @@ test("popover formula edits and committed figure drags paint live frames", async
     box_bp: [80, 152, 210, 255], current_ratio: 0.8, textwidth_bp: 162.5, width_unit: "\\textwidth" }];
   const field = { semantic_kind: "math", is_math: true, selected_text: "x=1", rects_bp: [[40, 45, 48, 13]],
     phrase_tex: "$x=1$", phrase_span: [10, 15], math_delim: ["$", "$"], math_inner: "x=1" };
-  await withStudio({ apiVersion: 4, turbo: true, actionFrames: true, words: [[40, 45, 88, 58, "x=1"]], field, figures },
+  await withStudio({ apiVersion: 4, turbo: true, actionFrames: true, words: [[40, 45, 88, 58, "x=1"]], field, figures, deferFigureEdit: true },
     async ({ page, app, mock }) => {
       const point = await pagePoint(app);
       const liveCanvas = app.locator('article[data-page="1"] canvas[data-turbo-strips="0"]');
@@ -634,6 +655,10 @@ test("popover formula edits and committed figure drags paint live frames", async
       await page.mouse.move(...point(188, 176), { steps: 6 });
       await page.mouse.up();
       await waitUntil(() => mock.figureEdits.length === 1, "figure resize committed");
+      await handle.waitFor({ state: "hidden" });
+      assert.equal(await app.getByText(/Syncing|同步中/).count(), 0);
+      assert.equal(await app.getByRole("button", { name: "发给 AI" }).count(), 0);
+      mock.finishFigureEdit();
       await liveCanvas.waitFor();
       assert.equal(mock.figureEdits[0].page, 1);
       assert.ok(mock.figureEdits[0].new_width_ratio < 0.8);
@@ -675,6 +700,78 @@ test("Settings tabs, feedback links, and keyboard shortcuts", async () => {
     assert.equal(await findButton.getAttribute("aria-pressed"), "true");
     await find.getByRole("button", { name: "关闭查找" }).click();
     await find.waitFor({ state: "hidden" });
+  });
+});
+
+test("Ctrl+S flushes Auto-Save from a text field and General can force a full recompile", async () => {
+  await withStudio({ apiVersion: 4 }, async ({ page, app, mock }) => {
+    const header = app.locator("header");
+    assert.equal(await header.getByRole("button", { name: "重新编译", exact: true }).count(), 0);
+    await header.getByRole("button", { name: "文内搜索" }).click();
+    const input = app.getByRole("search").getByRole("textbox");
+    await input.evaluate(node => node.ownerDocument.defaultView.addEventListener("keydown", event => {
+      if (event.ctrlKey && event.key.toLowerCase() === "s") node.dataset.savePrevented = String(event.defaultPrevented);
+    }));
+    await input.press("Control+s");
+    const saved = app.getByRole("status").filter({ hasText: "已自动保存" });
+    await saved.waitFor();
+    assert.equal(await input.getAttribute("data-save-prevented"), "true");
+    assert.deepEqual(mock.flushes, [{ action: "flush_source", tex_path: texPath }]);
+    assert.equal(mock.compiles.length, 0);
+    await saved.waitFor({ state: "hidden", timeout: 2500 });
+    await page.keyboard.press("Escape");
+    await header.getByRole("button", { name: "设置", exact: true }).click();
+    const settings = app.getByRole("dialog", { name: "设置" });
+    await settings.getByText("立即落盘保存", { exact: true }).waitFor();
+    await tab(settings, "通用").click();
+    await settings.getByText("完整重新编译").waitFor();
+    await settings.getByRole("button", { name: "重新编译", exact: true }).click();
+    await waitUntil(() => mock.compiles.length === 1, "forced full compile");
+    assert.deepEqual([mock.compiles[0].full_clean, mock.compiles[0].recompile], [true, true]);
+  });
+});
+
+test("the standalone Instant Engine button polls when visible, on focus, and on click", async () => {
+  await withStudio({ apiVersion: 4, turbo: true, clock: true }, async ({ page, app, mock }) => {
+    const header = app.locator("header");
+    const status = header.getByRole("button", { name: "极速实时引擎", exact: true });
+    const state = expected => waitUntil(async () => await status.getAttribute("data-turbo-status") === expected, expected);
+    await state("ready");
+    assert.equal(await status.evaluate(button => button.previousElementSibling.getAttribute("role")), "combobox");
+    assert.equal(await header.getByRole("combobox").locator("svg.lucide-zap").count(), 0);
+    await status.hover();
+    await app.getByRole("tooltip").filter({ hasText: "极速实时引擎就绪 · 点击刷新状态" }).waitFor();
+
+    const offline = { turbo_available: false, turbo_status: "offline", detail: "runtime_unavailable" };
+    mock.setHealth(offline);
+    await page.clock.fastForward(15_000);
+    await state("offline");
+    await status.hover();
+    await app.getByRole("tooltip").filter({ hasText: "点击重试连接" }).waitFor();
+    let checks = mock.healthChecks.length;
+    await app.locator("html").evaluate(node => {
+      Object.defineProperty(node.ownerDocument, "hidden", { configurable: true, value: true });
+      node.ownerDocument.defaultView.dispatchEvent(new Event("focus"));
+    });
+    await page.clock.fastForward(15_000);
+    assert.equal(mock.healthChecks.length, checks);
+
+    mock.setHealth({ turbo_available: true, turbo_status: "ready", detail: "" });
+    await app.locator("html").evaluate(node => {
+      Reflect.deleteProperty(node.ownerDocument, "hidden");
+      node.ownerDocument.defaultView.dispatchEvent(new Event("focus"));
+    });
+    await state("ready");
+    assert.ok(mock.healthChecks.length > checks);
+
+    checks = mock.healthChecks.length;
+    mock.setHealth({ turbo_available: true, turbo_status: "checking", detail: "" });
+    await status.click();
+    await state("checking");
+    await waitUntil(() => mock.healthChecks.slice(checks).some(request => request.recheck), "manual status check");
+    mock.setHealth(offline);
+    await page.clock.fastForward(600);
+    await state("offline");
   });
 });
 
@@ -801,23 +898,25 @@ test("a single direct-edit click opens the display formula editor", async () => 
   });
 });
 
-test("plain-text fallback preserves LaTeX and edits only on confirmation", async () => {
+test("right-click Source preserves LaTeX and uses the Turbo frame or full-build fallback", async () => {
   const box = [40, 45, 136, 58];
-  for (const [tex, rendered, replacement] of [
-    ["Test Author\\aff{1}", "Test Author1", "Test Editor\\aff{1}"],
-    ["\\textcolor{red}{laminar flow}", "laminar flow", "\\textcolor{red}{turbulent flow}"],
+  for (const [turbo, tex, rendered, replacement] of [
+    [true, "Test Author\\aff{1}", "Test Author1", "Test Editor\\aff{1}"],
+    [false, "\\textcolor{red}{laminar flow}", "laminar flow", "\\textcolor{red}{turbulent flow}"],
   ]) {
     const paragraph = stageAParagraph({ tex, box, chars: Array.from(rendered) });
-    await withStudio({ apiVersion: 4, words: [[...box, rendered]], paragraph }, async ({ page, app, mock }) => {
+    await withStudio({ apiVersion: 4, turbo, actionFrames: turbo, words: [[...box, rendered]], paragraph }, async ({ page, app, mock }) => {
       const point = (await pagePoint(app))(60, 51);
-      const popup = app.getByRole("dialog", { name: "编辑段落" });
+      const popup = app.getByRole("dialog", { name: "原文窗口" });
       const input = popup.getByRole("textbox", { name: "段落 LaTeX 源文" });
-      await page.mouse.click(...point);
+      await page.mouse.click(...point, { button: "right" });
+      await app.getByRole("menuitem", { name: "原文窗口" }).click();
       assert.equal(await input.inputValue(), tex);
       await input.fill("discarded");
       await popup.getByRole("button", { name: "取消" }).click();
       await popup.waitFor({ state: "hidden" });
-      await page.mouse.click(...point);
+      await page.mouse.click(...point, { button: "right" });
+      await app.getByRole("menuitem", { name: "原文窗口" }).click();
       assert.equal(await input.inputValue(), tex);
       await input.fill(replacement);
       assert.equal(mock.directEdits.length, 0);
@@ -827,7 +926,8 @@ test("plain-text fallback preserves LaTeX and edits only on confirmation", async
       assert.equal(mock.directEdits.length, 1);
       assert.deepEqual(mock.directEdits[0], { page: 1, tex_path: texPath, target_file: texPath,
         source_sha256: "sha-0", edit_span: paragraph.edit_span, original_snippet: tex,
-        replacement, show_remarks: false, force_pdflatex: true });
+        replacement, show_remarks: false, doc_mode: "normal" });
+      if (turbo) await app.locator('canvas[data-turbo-strips="0"]').waitFor();
     });
   }
 });
@@ -848,8 +948,9 @@ test("popovers, bars, and dialogs keep 24 px from every viewport edge", async ()
 
     // The plain-text editor stays within the safe viewport even at the edge of the page.
     const point = await pagePoint(app);
-    await page.mouse.click(...point(260, 51));
-    const plain = app.getByRole("dialog", { name: "编辑段落" });
+    await page.mouse.click(...point(260, 51), { button: "right" });
+    await app.getByRole("menuitem", { name: "原文窗口" }).click();
+    const plain = app.getByRole("dialog", { name: "原文窗口" });
     const plainBox = await assertInsideViewport(page, plain, "plain-text paragraph editor");
     assert.ok(760 - plainBox.x - plainBox.width >= 23.5);
     assert.ok(plainBox.x >= 23.5 && plainBox.y >= 23.5 && 620 - plainBox.y - plainBox.height >= 23.5);
@@ -871,11 +972,34 @@ test("popovers, bars, and dialogs keep 24 px from every viewport edge", async ()
   });
 });
 
+test("a modeless click edits prose next to a macro while engine health is still checking", async () => {
+  const tex = "A turbulent flow \\custom{X} continues.";
+  const rendered = "A turbulent flow * continues.";
+  const box = [40, 45, 272, 58];
+  const paragraph = { ...stageAParagraph({ tex, box, chars: Array.from(rendered) }), clicked_char_in_line: 11 };
+  await withStudio({ apiVersion: 4, turbo: true, initialAvailability: false, paragraph, words: [[...box, rendered]] },
+    async ({ page, app, mock }) => {
+      mock.setHealth({ turbo_available: false, turbo_status: "checking", detail: "" });
+      await app.getByRole("button", { name: "极速实时引擎" }).click();
+      await waitUntil(() => mock.healthChecks.some(request => request.recheck), "transient engine check");
+      await page.mouse.click(...(await pagePoint(app))(115, 51));
+      await app.locator(visualCaret).waitFor();
+      assert.equal(await app.getByRole("dialog", { name: "原文窗口" }).count(), 0);
+      await page.keyboard.type("!");
+      await waitUntil(() => mock.turboRequests.length === 1, "live edit next to a macro");
+      const { insert_text, byte_offset, delete_len } = mock.turboRequests[0].args;
+      assert.deepEqual([insert_text, byte_offset, delete_len], ["!", paragraph.byte_span[0] + 11, 0]);
+      mock.turboRequests[0].release({});
+      await page.keyboard.press("Control+s");
+      await waitUntil(() => mock.flushes.length === 1, "flush while the caret is active");
+      assert.equal(mock.compiles.length, 0);
+    });
+});
+
 test("Turbo typing sends fast band frames, echoes at 0 ms, and settles at 144 DPI", async () => {
   const paragraph = stageAParagraph({ tex: "Sample", box: [40, 45, 88, 58] });
   await withStudio({ apiVersion: 3, turbo: true, paragraph }, async ({ page, app, mock }) => {
-    await tab(app, "直接改").click();
-    const point = await pagePoint(app);
+      const point = await pagePoint(app);
     await page.mouse.click(...point(64, 51));
     const input = app.getByRole("textbox", { name: "原位光标输入" });
     await input.waitFor({ state: "attached" });
@@ -948,8 +1072,7 @@ for (const [label, original, index, typed] of [
     const paragraph = stageAParagraph({ tex: original, box: sampleBox });
     paragraph.clicked_char_in_line = paragraph.caret_text_offset = index;
     await withStudio({ apiVersion: 3, turbo: true, paragraph }, async ({ page, app, mock }) => {
-      await tab(app, "直接改").click();
-      await page.mouse.click(...(await pagePoint(app))(40 + 8 * index, 51));
+          await page.mouse.click(...(await pagePoint(app))(40 + 8 * index, 51));
       await app.locator(stageA).waitFor({ state: "attached" });
       const caret = app.locator(visualCaret);
       const echo = app.locator(echoStrip);
@@ -997,8 +1120,7 @@ for (const [label, original, index, typed] of [
 
 test("Turbo queues a burst-time click, arrow and edit without falling back", async () => {
   await withStudio({ apiVersion: 3, turbo: true, paragraph: stageAParagraph({ tex: "Sample", box: sampleBox }) }, async ({ page, app, mock }) => {
-    await tab(app, "直接改").click();
-    const point = await pagePoint(app);
+      const point = await pagePoint(app);
     await page.mouse.click(...point(86, 51));
     await app.locator(stageA).waitFor({ state: "attached" });
     await page.keyboard.press("a");
@@ -1014,7 +1136,7 @@ test("Turbo queues a burst-time click, arrow and edit without falling back", asy
     mock.turboRequests[2].release({ text_lines: [metric("Samplea")] });
     await waitUntil(() => mock.turboRequests.length === 4, "queued edit in Turbo");
     assert.deepEqual([mock.turboRequests[3].args.byte_offset, mock.turboRequests[3].args.insert_text], [101, "z"]);
-    assert.equal(await app.getByRole("dialog", { name: "编辑段落" }).count(), 0);
+    assert.equal(await app.getByRole("dialog", { name: "原文窗口" }).count(), 0);
     assert.equal(mock.directEdits.length, 0);
     mock.turboRequests[3].release({});
     await waitUntil(() => mock.turboRequests.length === 5, "settle queued edit");
@@ -1026,7 +1148,6 @@ test("a genuine Turbo failure logs its reason and persists accepted typing throu
   await withStudio({ apiVersion: 3, turbo: true, paragraph: stageAParagraph({ tex: "Sample", box: sampleBox }) }, async ({ page, app, mock }) => {
     const traces = [];
     page.on("console", event => { if (event.text().includes("[turbo-trace]")) traces.push(event.text()); });
-    await tab(app, "直接改").click();
     await page.mouse.click(...(await pagePoint(app))(86, 51));
     await app.locator(stageA).waitFor({ state: "attached" });
     await page.keyboard.press("d");
@@ -1037,6 +1158,10 @@ test("a genuine Turbo failure logs its reason and persists accepted typing throu
     assert.equal(mock.directEdits[0].force_pdflatex, true);
     assert.ok(traces.some(trace => trace.includes("XeTeX engine unavailable")));
     await app.locator(stageA).waitFor({ state: "detached" });
+    mock.setHealth({ turbo_available: false, turbo_status: "offline", detail: "runtime_unavailable" });
+    const engine = app.getByRole("button", { name: "极速实时引擎" });
+    await engine.click();
+    await waitUntil(async () => await engine.getAttribute("data-turbo-status") === "offline", "offline engine");
     await page.mouse.click(...(await pagePoint(app))(55, 51));
     await app.getByRole("textbox", { name: "段落 LaTeX 源文" }).waitFor();
     assert.equal(mock.turboRequests.length, 1);
@@ -1090,8 +1215,7 @@ test("the annotations drawer imports reviewed PDFs and dispatches author-tagged 
 
 test("window blur hides the Stage A caret and clears PDF selection after pointer departure", async () => {
   await withStudio({ apiVersion: 4, turbo: true, paragraph: stageAParagraph({ tex: "Sample", box: sampleBox }) }, async ({ page, app, mock }) => {
-    await tab(app, "直接改").click();
-    const point = await pagePoint(app);
+      const point = await pagePoint(app);
     const blur = () => app.locator("html").evaluate(node => node.ownerDocument.defaultView.dispatchEvent(new Event("blur")));
     await page.mouse.click(...point(86, 51));
     await app.locator(stageA).waitFor({ state: "attached" });
@@ -1140,14 +1264,14 @@ for (const [kind, selected, tex, words, rects, point] of [
   ["ref", "section 2.1", "section~\\ref{sec}", [[40, 45, 84, 58, "section"], [89, 45, 105, 58, "2.1"]],
     [[40, 45, 65, 13]], [95, 51]],
 ]) {
-  test(`double-click selects the full field ${selected.replace("\n", " / ")} in both modes`, async () => {
+  test(`double-click selects the full field ${selected.replace("\n", " / ")}`, async () => {
     const field = { semantic_kind: kind, rects_bp: rects, selected_text: selected, phrase_tex: tex, phrase_span: [10, 10 + tex.length],
       is_math: kind === "math", is_citation: kind === "cite", is_cross_ref: kind === "ref",
       cite_cmd: "citep", cite_keys: ["author"], math_delim: ["$", "$"], math_inner: "x = 1" };
     await withStudio({ apiVersion: 4, words, field }, async ({ page, app, mock }) => {
       const absolute = (await pagePoint(app))(...point);
-      await tab(app, "批注").click();
       await page.mouse.dblclick(...absolute);
+      await app.getByRole("button", { name: "发给 AI" }).click();
       const annotation = app.locator("#annotation");
       await annotation.fill("Review this field");
       await waitUntil(() => mock.lookups.some(request => request.semantic_field), "semantic lookup");
@@ -1157,8 +1281,7 @@ for (const [kind, selected, tex, words, rects, point] of [
       assert.equal(mock.annotations[0].selected_text, selected);
       assert.deepEqual(mock.annotations[0].rects_bp, rects);
 
-      await tab(app, "直接改").click();
-      await page.mouse.dblclick(...absolute);
+        await page.mouse.dblclick(...absolute);
       await waitUntil(() => mock.lookups.filter(request => request.semantic_field).length === 2, "direct field lookup");
       await app.locator(`[data-pdf-selection="${kind}"]`).first().waitFor();
       await app.locator("html").evaluate(node => {

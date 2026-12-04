@@ -35,6 +35,25 @@ test("word boundaries at line wraps retain both visible edges without snapping b
   assert.deepEqual(reconcileTurboCaret(matches, turboCursorAt(tex, 13), tex).caret, { lineIdx: 1, charIdx: 0 });
 });
 
+test("partial matching keeps prose beside opaque macros and ignores mismatched lines", () => {
+  const tex = "Earlier copy. \\custom{turbulent} A turbulent flow persists.";
+  const lines = [{ text: "content from the previous line" }, { text: "∗ A turbulent flow persists." }];
+  const matches = matchTurboProse(tex, lines, "", true, true, true);
+  const edge = matches.find(match => match.caret.lineIdx === 1 && match.caret.charIdx === 13);
+  assert.equal(edge.cursor.offset, tex.lastIndexOf("turbulent") + "turbulent".length);
+  assert.equal(turboProseDelta(tex, edge.cursor, { type: "insert", text: "!" }).tex,
+    "Earlier copy. \\custom{turbulent} A turbulent! flow persists.");
+  assert.equal(matches.some(match => match.caret.lineIdx === 0), false);
+});
+
+test("a unique visible word can anchor a click in a partial paragraph", () => {
+  const tex = "Earlier text continues. A turbulent flow persists.";
+  const matches = matchTurboProse(tex, [{ text: "A turbulent flow" }], "", true, true, true);
+  const edge = matches.find(match => match.caret.charIdx === 11);
+  assert.equal(edge.cursor.offset, tex.indexOf("turbulent") + "turbulent".length);
+  assert.equal(matchTurboProse("turbulent turbulent", [{ text: "turbulent" }], "", true, true, true).length, 0);
+});
+
 test("heading controls promote prose and preserve attached labels, nested text and optional titles", () => {
   const label = "\\label{sec:lifetimes}";
   const heading = "\\subsection[Short]{Measured \\emph{lifetimes}}";

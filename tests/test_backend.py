@@ -22,7 +22,7 @@ import time
 from types import SimpleNamespace
 import unicodedata
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zlib
 
 import pymupdf as fitz
@@ -327,8 +327,11 @@ class TurboTests(TemporaryCase):
             bridge.render_page_png.assert_not_called()
 
     def test_turbo_detection_is_cached_and_requires_wsl2(self):
-        is_turbo_available.cache_clear()
-        self.addCleanup(is_turbo_available.cache_clear)
+        from server import turbo_bridge
+
+        patcher = patch("server.turbo_bridge._probe_result", None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         listing = SimpleNamespace(stdout="  NAME       STATE    VERSION\r\n* Ubuntu     Running  2\r\n".encode("utf-16-le"))
         with patch("server.turbo_bridge.subprocess.run", side_effect=[listing, SimpleNamespace(returncode=0)]) as run:
             self.assertTrue(is_turbo_available())
@@ -338,17 +341,17 @@ class TurboTests(TemporaryCase):
             self.assertIn("/texpresso/build/texpresso", probe)
             self.assertIn("/texpresso/build/texpresso-xetex", probe)
             self.assertIn("/bin/tectonic", probe)
-        is_turbo_available.cache_clear()
+        turbo_bridge._probe_result = None
         with patch("server.turbo_bridge.subprocess.run", side_effect=[listing, SimpleNamespace(returncode=1)]):
             self.assertFalse(is_turbo_available())
             probe = run.call_args.args[0][-1]
             for binary in ("build/texpresso", "build/texpresso-xetex", "bin/tectonic"):
                 self.assertIn(f'{binary}"', probe)
-        is_turbo_available.cache_clear()
+        turbo_bridge._probe_result = None
         with patch("server.turbo_bridge.subprocess.run", return_value=SimpleNamespace(stdout=b"* Ubuntu Running 1")) as run:
             self.assertFalse(is_turbo_available())
             run.assert_called_once()
-        is_turbo_available.cache_clear()
+        turbo_bridge._probe_result = None
         with patch("server.turbo_bridge.subprocess.run", side_effect=FileNotFoundError):
             self.assertFalse(is_turbo_available())
 
@@ -368,6 +371,53 @@ class TurboTests(TemporaryCase):
             self.assertEqual(response["structuredContent"], {"ok": False, "turbo_available": False,
                                                            "turbo_active": False, "fallback": "pdflatex"})
             session.assert_not_called()
+
+    def test_turbo_health_reads_session_without_starting_one(self):
+        main = self.directory / "main.tex"
+        main.touch()
+        studio = Studio(self.directory / "studio")
+        self.addCleanup(studio.close)
+        with patch("server.mcp_server.poll_turbo_availability",
+                   side_effect=[(None, True), (False, False), (True, False), (True, False)]) as probe:
+            def health():
+                return studio.app_action("turbo_health", tex_path=main)[1]
+
+            self.assertEqual(health()["turbo_status"], "checking")
+            self.assertEqual(health(), {"turbo_available": False, "turbo_status": "offline",
+                                        "detail": "runtime_unavailable"})
+            self.assertEqual(health(), {"turbo_available": True, "turbo_status": "ready", "detail": ""})
+            studio._turbo_sessions[main] = SimpleNamespace(active=False)
+            self.assertEqual(health()["detail"], "session_disconnected")
+            studio._turbo_sessions[main].active = True
+            self.assertEqual(health()["turbo_status"], "ready")
+            self.assertEqual(probe.call_count, 4)
+            studio._turbo_sessions.clear()
+
+    def test_flush_source_writes_pending_changes_without_a_build(self):
+        main = self.directory / "main.tex"
+        section = self.directory / "section.tex"
+        main.write_bytes(b"old main")
+        section.write_bytes(b"old section")
+        studio = Studio(self.directory / "studio")
+        self.addCleanup(studio.close)
+        with patch.object(studio, "build") as build, patch("server.mcp_server.TURBO_WRITE_DELAY", 60):
+            session = Mock()
+            studio._turbo_sessions[main] = session
+            studio._queue_turbo_write(main, main, b"old main", b"new main")
+            studio._queue_turbo_write(main, section, b"old section", b"new section")
+            for _ in range(2):
+                self.assertEqual(studio.app_action("flush_source", tex_path=main)[1], {"ok": True})
+            self.assertEqual((main.read_bytes(), section.read_bytes()), (b"new main", b"new section"))
+            self.assertEqual(session.source_written.call_count, 2)
+            self.assertFalse(studio._turbo_writes)
+
+            studio._queue_turbo_write(main, section, b"new section", b"another edit")
+            section.write_bytes(b"external")
+            for _ in range(2):
+                with self.assertRaisesRegex(ValueError, "changed on disk"):
+                    studio.app_action("flush_source", tex_path=main)
+            self.assertEqual(section.read_bytes(), b"external")
+            build.assert_not_called()
 
     def test_turbo_writeback_preserves_external_edits(self):
         source = self.directory / "main.tex"
@@ -3272,6 +3322,16 @@ class PDFTests(TemporaryCase):
         self.assertEqual(f1["current_ratio"], 0.8)
         w1 = f1["box_bp"][2] - f1["box_bp"][0]
         self.assertGreater(w1, 150.0)
+
+        _, source = studio.app_action(
+            "resolve_paragraph_edit", tex_path=tex, source_window=True, page=1,
+            x_bp=(f1["box_bp"][0] + f1["box_bp"][2]) / 2,
+            y_bp=(f1["box_bp"][1] + f1["box_bp"][3]) / 2,
+        )
+        self.assertTrue(source["direct_editable"])
+        self.assertTrue(source["tex_snippet"].startswith(r"\begin{figure}"))
+        self.assertIn(r"\caption{Sample plot.}", source["tex_snippet"])
+        self.assertEqual(tex.read_bytes().decode("utf-8")[slice(*source["edit_span"])], source["tex_snippet"])
 
         res_list = dispatch(studio, "tools/call", {
             "name": "latex_studio_app_action",

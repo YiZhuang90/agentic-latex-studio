@@ -34,7 +34,6 @@ interface Props {
   scheduler: Scheduler;
   words: Word[];
   turboFrame?: TurboPageFrame;
-  directEditMode?: boolean;
   interactive: boolean;
   inWindow: boolean;
   isCurrent: boolean;
@@ -246,7 +245,6 @@ export function PdfPageSurface({
   scheduler,
   words,
   turboFrame: liveTurbo,
-  directEditMode,
   interactive,
   inWindow,
   isCurrent,
@@ -273,7 +271,7 @@ export function PdfPageSurface({
   children,
 }: Props) {
   const [hoveredRemarkId, setHoveredRemarkId] = useState<string | null>(null);
-  const figClickStart = useRef<[number, number] | null>(null);
+  const clickStart = useRef<{ client: [number, number]; alt: boolean } | null>(null);
   const figCropRef = useRef<{ key: string; dataUrl: string } | null>(null);
   const [figDrag, setFigDrag] = useState<{
     fig: RenderedFigure;
@@ -313,12 +311,12 @@ export function PdfPageSurface({
   const useTiles = width >= fitWidth * 2.2;
 
   useEffect(() => {
-    if (!shouldRender || directEditMode) return;
+    if (!shouldRender) return;
     const keys = (event: KeyboardEvent) => {
       setAltHeld(event.altKey);
       if (event.key === "Escape") {
         drag.current = null;
-        figClickStart.current = null;
+        clickStart.current = null;
         setBox(null);
       }
     };
@@ -331,7 +329,7 @@ export function PdfPageSurface({
       window.removeEventListener("keyup", keys);
       window.removeEventListener("blur", blur);
     };
-  }, [directEditMode, shouldRender]);
+  }, [shouldRender]);
 
   useEffect(() => {
     if (!shouldRender) {
@@ -406,7 +404,7 @@ export function PdfPageSurface({
 
   useEffect(() => {
     const onBlur = () => {
-      figClickStart.current = null;
+      clickStart.current = null;
       if (drag.current) { drag.current = null; setBox(null); }
       if (textDrag.current) cancelTextDrag();
     };
@@ -619,22 +617,15 @@ export function PdfPageSurface({
     if (event.ctrlKey) return;
 
     const point = coordinates(event.clientX, event.clientY, event.currentTarget);
-    figClickStart.current = [event.clientX, event.clientY];
-    if (event.altKey || (!directEditMode && !onText(...point))) {
-      event.preventDefault();
-      window.getSelection()?.removeAllRanges();
+    clickStart.current = { client: [event.clientX, event.clientY], alt: event.altKey };
+    event.preventDefault();
+    event.currentTarget.focus({ preventScroll: true });
+    event.currentTarget.setPointerCapture(event.pointerId);
+    const hit = !event.altKey && onText(...point) ? hitTestPageLines(lines, ...point, 5) : null;
+    if (!hit) {
       cancelTextDrag();
       drag.current = { id: event.pointerId, start: point };
-      event.currentTarget.setPointerCapture(event.pointerId);
-      setBox([...point, 0, 0]);
       return;
-    }
-
-    const hit = hitTestPageLines(lines, point[0], point[1], 16);
-    if (!hit) return;
-    if (directEditMode) {
-      event.preventDefault();
-      event.currentTarget.focus({ preventScroll: true });
     }
     cancelTextDrag();
     textDrag.current = {
@@ -648,13 +639,14 @@ export function PdfPageSurface({
       lastTime: performance.now(),
       raf: 0,
     };
-    if (directEditMode) event.currentTarget.setPointerCapture(event.pointerId);
   }
 
   function onText(x: number, y: number) {
     const hasGlyph = ([x0, y0, x1, y1]: Word) => x0 <= x && x <= x1 && y0 <= y && y <= y1;
-    return visibleWords.some(word => !marginNumbers.has(word) && hasGlyph(word)) &&
-      !words.some(word => word[5] && hasGlyph(word)) && !hitTestFigure(x, y);
+    if (words.some(word => word[5] && hasGlyph(word)) || hitTestFigure(x, y)) return false;
+    return lines.some(line => line.top <= y && y <= line.bottom &&
+      line.words.some((word, i) => x >= word.x0 &&
+        (x <= word.x1 || (i + 1 < line.words.length && x < line.words[i + 1].x0 && x - word.x1 <= 8))));
   }
 
   function move(event: PointerEvent<HTMLElement>) {
@@ -667,7 +659,7 @@ export function PdfPageSurface({
     const td = textDrag.current;
     if (td?.id === event.pointerId) {
       if (!event.buttons) { cancelTextDrag(); return; }
-      if (!td.moved && Math.hypot(event.clientX - td.startClient[0], event.clientY - td.startClient[1]) >= (directEditMode ? 3 : 6)) {
+      if (!td.moved && Math.hypot(event.clientX - td.startClient[0], event.clientY - td.startClient[1]) >= 6) {
         td.moved = true;
       }
       const nextHead = hitTestPageLines(lines, point[0], point[1]);
@@ -679,14 +671,14 @@ export function PdfPageSurface({
         td.visX = entryX + (nextHead.pullX - entryX) * 0.38;
       }
       td.head = nextHead;
-      if (td.moved && directEditMode) {
+      if (td.moved) {
         setLiveRibbons(buildSelectionRibbons(lines, td.anchor, td.visLineIdx, td.visX, true));
         scheduleViscousTick();
       }
       return;
     }
     if (interactive) {
-      const nearWord = directEditMode ? hitTestPageLines(lines, point[0], point[1], 5) !== null : onText(...point);
+      const nearWord = onText(...point);
       if (nearWord !== overText) setOverText(nearWord);
     }
   }
@@ -700,8 +692,6 @@ export function PdfPageSurface({
       const rect = rectBetween(...drag.current.start, ...point);
       drag.current = null;
       setBox(null);
-      const [sx, sy] = figClickStart.current ?? [event.clientX, event.clientY];
-      figClickStart.current = null;
       if (rect[2] * width / size[0] >= 12 && rect[3] * width / size[0] >= 12) {
         const selectedWords = visibleWords.filter(word => {
           if (marginNumbers.has(word)) return false;
@@ -711,24 +701,23 @@ export function PdfPageSurface({
           const wordH = y1 - y;
           return overlapX > 0 && overlapY > 0 && (wordH <= 0 || overlapY >= wordH * 0.35);
         }).map(word => word[4]).join(" ");
+        clickStart.current = null;
         onSelect(page, { rect, rects: [rect], anchorRect: rect, text: selectedWords, box: true, jump: false });
-      } else if (!directEditMode && Math.hypot(event.clientX - sx, event.clientY - sy) < 6) {
-        onPaperClick(...point);
+        return;
       }
-      return;
     }
 
     const td = textDrag.current;
     if (td?.id === event.pointerId) {
       const finalHead = hitTestPageLines(lines, point[0], point[1]) ?? td.head;
-      const moved = td.moved;
+      const moved = td.moved || Math.hypot(event.clientX - td.startClient[0], event.clientY - td.startClient[1]) >= 6;
       const anchor = td.anchor;
       cancelTextDrag();
       if (moved) {
-        figClickStart.current = null;
+        clickStart.current = null;
         const committed = buildSelectionRibbons(lines, anchor, finalHead.lineIdx, finalHead.snapX, false);
         const selectedText = extractTextBetweenHits(lines, anchor, finalHead);
-        if (selectedText && committed.length && (directEditMode || window.getSelection()?.toString().trim())) {
+        if (selectedText && committed.length) {
           const rects = committed.map(r => r.rect);
           const anchorRect = committed[committed.length - 1].rect;
           const { contextBefore, contextAfter } = extractSurroundingContext(lines, anchor, finalHead);
@@ -747,36 +736,25 @@ export function PdfPageSurface({
       }
     }
 
-    if (figClickStart.current && !event.ctrlKey) {
-      const [sx, sy] = figClickStart.current;
-      figClickStart.current = null;
-      if (Math.hypot(event.clientX - sx, event.clientY - sy) < 6) {
-        if (!directEditMode) {
-          window.getSelection()?.removeAllRanges();
-          onPaperClick(...point);
-          return;
-        }
-        const hitFig = hitTestFigure(point[0], point[1]);
-        if (hitFig) {
-          onSelectFigure?.(hitFig);
-          return;
-        }
-        if (selectedFigureId) onSelectFigure?.(undefined);
-        if (directEditMode && onClickProse) {
-          const hitWord = hitTestPageLines(lines, point[0], point[1], 10);
-          if (hitWord) {
-            const clickedWord = lines[hitWord.lineIdx]?.words[hitWord.wordIdx]?.text ?? "";
-            onClickProse({ page, x_bp: point[0], y_bp: point[1], clicked_word: clickedWord, clientX: event.clientX, clientY: event.clientY });
-            return;
-          }
-          if (lines.length === 0) {
-            onClickProse({ page, x_bp: point[0], y_bp: point[1], clicked_word: "", clientX: event.clientX, clientY: event.clientY });
-            return;
-          }
-        }
+    const click = clickStart.current;
+    clickStart.current = null;
+    if (click && !click.alt && !event.ctrlKey &&
+        Math.hypot(event.clientX - click.client[0], event.clientY - click.client[1]) < 6) {
+      const fig = hitTestFigure(...point);
+      if (fig) {
+        onSelectFigure?.(fig);
+        return;
       }
-    } else {
-      figClickStart.current = null;
+      if (selectedFigureId) onSelectFigure?.(undefined);
+      const structural = words.some(([x0, y0, x1, y1, , region]) =>
+        region && x0 <= point[0] && point[0] <= x1 && y0 <= point[1] && point[1] <= y1);
+      const hit = (onText(...point) || structural) ? hitTestPageLines(lines, ...point, 5) : null;
+      if (onClickProse && (hit || lines.length === 0)) {
+        const clicked_word = hit ? lines[hit.lineIdx].words[hit.wordIdx].text : "";
+        onClickProse({ page, x_bp: point[0], y_bp: point[1], clicked_word, clientX: event.clientX, clientY: event.clientY });
+      } else {
+        onPaperClick(...point);
+      }
     }
 
     if (event.ctrlKey) {
@@ -836,7 +814,7 @@ export function PdfPageSurface({
       tabIndex={0}
       aria-label={lang === "en" ? `Page ${page}` : `第 ${page} 页`}
       className={`relative shrink-0 touch-none select-none bg-card shadow-sm outline outline-border focus-visible:outline-2 focus-visible:outline-ring ${
-        overText && !altHeld && !box ? "cursor-text" : directEditMode ? "cursor-default" : "cursor-crosshair"
+        overText && !altHeld && !box ? "cursor-text" : "cursor-crosshair"
       }`}
       style={{ width, height: width * size[1] / size[0] }}
       onPointerDown={start}
@@ -845,32 +823,16 @@ export function PdfPageSurface({
       onDoubleClick={doubleClick}
       onContextMenu={contextMenu}
       onPointerLeave={() => { if (!textDrag.current && overText) setOverText(false); }}
-      onLostPointerCapture={() => { drag.current = null; setBox(null); cancelTextDrag(); }}
+      onLostPointerCapture={event => {
+        if (event.target !== event.currentTarget) return;
+        drag.current = null;
+        clickStart.current = null;
+        setBox(null);
+        cancelTextDrag();
+      }}
     >
       {shouldRender && <canvas ref={canvas} className="pointer-events-none absolute inset-0 size-full" aria-hidden
         data-turbo-strips={liveTurbo ? liveTurbo.strips.length : undefined} />}
-      {!directEditMode && interactive && lines.length > 0 && (
-        <div aria-hidden className="pdf-text-layer pointer-events-none absolute inset-0 select-text">
-          {[...marginNumbers].map(([x0, y0, x1, y1, text], i) => (
-            <span key={i} className="pointer-events-none absolute select-none" style={position([x0, y0, x1 - x0, y1 - y0], size)}>{text}</span>
-          ))}
-          {lines.map(line => {
-            const scale = width / size[0];
-            const height = (line.bottom - line.top) * scale;
-            const glyphWidth = height * 0.48;
-            return <div key={line.index} className="pointer-events-auto absolute whitespace-pre" style={{
-              left: line.x0 * scale, top: line.top * scale, lineHeight: `${height}px`, fontSize: height * 0.8,
-            }}>{line.words.map((word, i) => {
-              const next = line.words[i + 1];
-              const advance = (word.x1 - word.x0) * scale / word.chars.length;
-              return <span key={i} style={{ letterSpacing: advance - glyphWidth,
-                wordSpacing: next ? (next.x0 - word.x1) * scale - advance : 0 }}>
-                {word.text}{" "}
-              </span>;
-            })}</div>;
-          })}
-        </div>
-      )}
       {liveTurbo && <div ref={settleWash} aria-hidden className="pointer-events-none absolute inset-0 bg-white opacity-0" />}
       {activeTile && <canvas ref={tileCanvas} className="pointer-events-none absolute" style={position(activeTile.clip, size)} aria-hidden />}
       {!image && <div className="pointer-events-none absolute inset-0 grid place-items-center text-muted-foreground">
@@ -1040,7 +1002,7 @@ export function PdfPageSurface({
                   {activeDrag.ratio >= 0.995 ? `1.00${unit}` : `${activeDrag.ratio.toFixed(2)}${unit}`} ({Math.round(activeDrag.ratio * 100)}%)
                 </ViewportSafe>
               )}
-              {activePending && (
+              {activePending?.replacing && (
                 <ViewportSafe position={frame.join()} className={
                   showLivePixelResize
                     ? "pointer-events-none absolute top-1.5 right-1.5 flex items-center gap-1 rounded-full border border-brand/35 bg-popover/92 px-2 py-0.5 text-[10px] font-medium whitespace-nowrap text-brand shadow-xs"

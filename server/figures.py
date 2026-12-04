@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 import tempfile
 
-from .synctex_engine import _strip_tex_comment, decode_source, is_content_source
+from .synctex_engine import _strip_tex_comment, _without_comments, decode_source, is_content_source
 from .win_proc import retry_file_op
 
 
@@ -131,6 +131,20 @@ def scan_includegraphics(tex_path: Path, project_root: Path | None = None) -> li
                         del subfig_stack[p]
                         break
     return figures
+
+
+def figure_source_span(text, line, path):
+    """Resolve a rendered graphic to its editable float or include command."""
+    masked = _without_comments(text)
+    matches = [match for match in _INCLUDEGRAPHICS_RE.finditer(masked)
+               if match["path"].strip() == path and masked.count("\n", 0, match.start()) + 1 == line]
+    if len(matches) != 1:
+        return None
+    include = matches[0]
+    for block in re.finditer(r"\\begin\s*\{(figure\*?)\}.*?\\end\s*\{\1\}", masked, re.S):
+        if block.start() <= include.start() and include.end() <= block.end():
+            return block.span()
+    return include.span()
 
 
 def _strip_pdf_comments_and_strings(stream: str) -> str:

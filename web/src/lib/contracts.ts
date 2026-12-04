@@ -350,6 +350,12 @@ export interface ProjectListResponse {
   agy_projects?: AgyProjectItem[];
   default_parent: string;
 }
+export type TurboHealth = {
+  turbo_available: boolean;
+  turbo_status: "ready" | "checking" | "offline";
+  detail: string;
+};
+
 export interface StudioState extends StateStamp {
   backend_api_version?: number;
   turbo_available?: boolean;
