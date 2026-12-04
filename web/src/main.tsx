@@ -26,7 +26,7 @@ import type { ImportPdfAnnotationsResponse } from "./lib/contracts";
 import type { AgentFixItem, AgyProjectItem, Anchor, Annotation, BBox, CheckpointEntry, CheckpointListResponse, ExportMode, ExportResponse, FixDiagnosticsResponse, Focus, InsertAnchor, InsertKind, LocalReplacementItem, ParagraphEditAnchor, PdfLineMetric, ProjectListResponse, Projection, ProofreadCategory, ProofreadResponse, Rect, RenderedFigure, RenderedRemark, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, TurboEditFrameResponse, TurboHealth, WarningItem, Word } from "./lib/contracts";
 import { createTranslator, loadLang, saveLang, SUPERPOWER_DESC_EN, type Lang } from "./lib/i18n";
 import { CitationEditor, VisualMathEditor } from "./lib/mathEdit";
-import { CrossRefEditor, headingDepth, headingEdit, InstantProseEditor, matchTurboProse, phraseDeletion, phraseFormatEdit, ProseFormatPill, reconcileTurboCaret, SendToAiButton, SourceEditor, turboCursorAt, turboProseDelta, turboProseText, type PdfCaret, type ProseEditorControls, type StageAEdit, type TurboCursor } from "./lib/proseEdit";
+import { CrossRefEditor, headingDepth, headingEdit, InstantProseEditor, matchTurboProse, medianProseHeight, phraseDeletion, phraseFormatEdit, ProseFormatPill, reconcileTurboCaret, SendToAiButton, SourceEditor, turboCursorAt, turboProseDelta, turboProseText, type PdfCaret, type ProseEditorControls, type StageAEdit, type TurboCursor } from "./lib/proseEdit";
 import { Scheduler } from "./lib/scheduler";
 import { anchorMarkdown, filename, formatOutline, projectLabel, searchPage } from "./lib/selection";
 import { getShortcut, headingConflict, headingLevels, type HeadingLevel } from "./lib/shortcuts";
@@ -207,7 +207,8 @@ function turboWords(lines: PdfLineMetric[]): Word[] {
       if (/\s/.test(chars[i])) { i++; continue; }
       const start = i;
       while (i < chars.length && !/\s/.test(chars[i])) i++;
-      if (xs) words.push([xs[start], line.y0_bp, xs[i] ?? line.x1_bp, line.y1_bp, chars.slice(start, i).join("")]);
+      if (xs) words.push([xs[start], line.y0_bp, line.char_rights_bp?.[i - 1] ?? xs[i] ?? line.x1_bp,
+        line.y1_bp, chars.slice(start, i).join("")]);
     }
     return words;
   });
@@ -1974,7 +1975,7 @@ function Studio() {
       line.x1_bp > x0 && line.y1_bp >= y0 - margin && line.y0_bp <= y1 + margin);
     const matches = lines ? matchTurboProse(tex, nearby, draft.anchor.prefix_text, false, true, true) : [];
     const closest = draft.cursor && reconcileTurboCaret(matches, draft.cursor, tex);
-    if (closest) {
+    if (closest && lines) {
       const first = Math.min(...matches.map(match => match.caret.lineIdx));
       const last = Math.max(...matches.map(match => match.caret.lineIdx));
       const paragraph = nearby.slice(first, last + 1);
@@ -1986,6 +1987,7 @@ function Studio() {
       draft.anchor = { ...draft.anchor, pdf_lines: paragraph, clicked_line_index: draft.caret.lineIdx,
         clicked_char_in_line: draft.caret.charIdx, caret_text_offset: caretOffset + draft.caret.charIdx,
         first_baseline_y_bp: paragraph[0].baseline_y_bp, line_count: paragraph.length,
+        median_line_h_bp: medianProseHeight(lines, draft.anchor.median_line_h_bp ?? draft.anchor.font_size_bp * 1.08),
         paragraph_box_bp: [Math.min(x0, ...paragraph.map(line => line.x0_bp)), paragraph[0].y0_bp,
           Math.max(x1, ...paragraph.map(line => line.x1_bp)), paragraph.at(-1)!.y1_bp] };
     }
@@ -2873,13 +2875,15 @@ function Studio() {
       const span: [number, number] = Array.isArray(anchor.edit_span)
         ? anchor.edit_span
         : [anchor.edit_span.start, anchor.edit_span.end];
-      if (anchor.block_kind === "math") {
+      const semanticKind = anchor.semantic_kind ?? (anchor.block_kind === "math" ? "math" : undefined);
+      if (semanticKind) {
         const [x, y, x1, y1] = anchor.paragraph_box_bp;
         const rects: Rect[] = anchor.rects_bp?.length ? anchor.rects_bp : [[x, y, x1 - x, y1 - y]];
         const text = anchor.selected_text ?? anchor.tex_snippet;
         setGrounded({ id: ++lookupSeq.current, page: info.page, document: doc.tex_path, status: "ready",
-          selection: { text, rect: rects[0], rects, box: false, jump: false, semanticPoint: [info.x_bp, info.y_bp] },
-          anchor: { ...anchor, edit_span: span, phrase_byte_span: anchor.byte_span, is_math: true, semantic_kind: "math",
+          selection: { text, rect: rects[0], rects, anchorRect: rects[0], box: false, jump: false, semanticPoint: [info.x_bp, info.y_bp] },
+          anchor: { ...anchor, edit_span: span, phrase_byte_span: anchor.byte_span, phrase_tex: anchor.tex_snippet,
+            is_math: semanticKind === "math", semantic_kind: semanticKind,
             line_start: anchor.line, line_end: anchor.line, file_uri: "", confidence: 1,
             source_sha256: anchor.source_sha256 ?? "", selected_text: text, build_id: doc.build_id! },
         });

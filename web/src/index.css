@@ -230,13 +230,13 @@
 }
 .agent-jar-firefly {
   position: absolute;
-  width: 5px;
-  height: 5px;
-  margin: -2.5px 0 0 -2.5px;
+  width: 9px;
+  height: 9px;
+  margin: -4.5px 0 0 -4.5px;
   border-radius: 50%;
   pointer-events: none;
-  background: radial-gradient(circle, #fffbe0 0%, #f6d96b 45%, var(--brand) 100%);
-  box-shadow: 0 0 4px rgba(246,217,107,.55), 0 0 7px color-mix(in srgb, var(--brand) 55%, transparent);
+  background: radial-gradient(circle, rgba(255,252,224,.68) 0%, rgba(246,217,107,.34) 38%, color-mix(in srgb, var(--brand) 22%, transparent) 66%, transparent 100%);
+  box-shadow: 0 0 8px rgba(246,217,107,.28), 0 0 14px color-mix(in srgb, var(--brand) 25%, transparent);
   animation: jar-drift var(--drift-dur, 5.2s) ease-in-out infinite alternate, jar-depth var(--depth-dur, 6s) ease-in-out infinite;
 }
 @keyframes jar-drift {
@@ -244,8 +244,8 @@
   50% { translate: var(--dx) calc(var(--dy) * -0.6); }
   to { translate: calc(var(--dx) * -0.7) var(--dy); }
 }
-/* Near the glass: big, sharp and soft-lit. Deep inside: small, frosted and dim. */
+/* The glass diffuses the light at every depth. */
 @keyframes jar-depth {
-  0%, 100% { scale: 0.48; filter: blur(1.8px); opacity: .18; }
-  50% { scale: 1.4; filter: blur(0); opacity: .52; }
+  0%, 100% { scale: .65; filter: blur(3px); opacity: .22; }
+  50% { scale: 1.35; filter: blur(1.3px); opacity: .62; }
 }

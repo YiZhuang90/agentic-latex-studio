@@ -7,11 +7,27 @@ import unittest
 import unicodedata
 
 from server.annotations import Annotations
-from server.synctex_engine import SyncIndex, pdf_line_metric, resolve_paragraph_edit_anchor, semantic_pdf_field
+from server.synctex_engine import (
+    SyncIndex, _extract_pdf_lines_fast, pdf_line_metric, resolve_paragraph_edit_anchor, semantic_pdf_field,
+)
+from server.turbo_bridge import normalize_text_lines
 
 
 def metric(text, x=40, y=45):
     return pdf_line_metric({"text": text, "bbox": (x, y, x + 8 * len(text), y + 13), "baseline_y": y + 10})
+
+
+def live_metric(text, x=40, y=45, *, tall="", spaces=None, alternate_text=None):
+    glyphs = []
+    start_x = x
+    for i, char in enumerate(text):
+        width = (spaces or {}).get(i, 3 if char.isspace() else 4 if char.isdecimal() else 5)
+        top, bottom = (y - 7, y + 15) if char in tall else (y, y + 11)
+        glyphs.append(dict(c=ord(char), x0=x, y0=top, x1=x + width, y1=bottom))
+        x += width
+    return normalize_text_lines([dict(text=alternate_text or text, chars=glyphs, x0=start_x, x1=x,
+                                      y0=min(g["y0"] for g in glyphs), y1=max(g["y1"] for g in glyphs),
+                                      baseline_y=y + 8)])[0]
 
 
 class SemanticFields(unittest.TestCase):
@@ -118,6 +134,85 @@ class SemanticFields(unittest.TestCase):
         self.assertEqual(field["selected_text"], "2.5 × 10³")
         self.assertEqual(field["rects_bp"], [[88, 45, 72, 13]])
 
+    def test_screenshot_math_fields_follow_exact_glyphs_and_stop_before_the_next_line(self):
+        cases = [
+            ("perceptible, to ", r"$2.5\times10^{-3}$", "2.5 × 10−3", ". Puffs persist", "in the Reynolds number"),
+            ("sensitive to curvatures of order ", r"$10^{-4}$", "10−4", " that leave", "their longer measurements"),
+            ("without altering ", r"\(e = m \times c^2\)", "e = m × c²", " its nature", "tive to curvatures"),
+            ("the two balance, at ", r"$\mathrm{Re} \approx 2040$", "Re ≈2040", ", and", "at this critical point"),
+        ]
+        for before, tex, printed, after, next_text in cases:
+            with self.subTest(formula=tex):
+                # The line payload can expand a ligature and trim whitespace.
+                # Neither transformation should alter the glyph offsets used for the result.
+                prefix = "  Hﬀ " + before
+                text = prefix + printed + after
+                row = live_metric(text, tall="−³²≈", alternate_text=text.strip().replace("ﬀ", "ff"))
+                next_row = live_metric(next_text, y=56)
+                rows = [live_metric("A plain preceding prose line", y=31), row, next_row]
+                start, end = len(prefix), len(prefix) + len(printed)
+                left, right = row["char_xs_bp"][start], row["char_rights_bp"][end - 1]
+                source = "Hff " + before + tex + after + "\n" + next_text
+                self.assertEqual(row["text"], text)
+                self.assertEqual(len(row["char_xs_bp"]), len(text) + 1)
+                for x in (left + 1, right - 1):
+                    field = self.field(source, rows, (x, 51), live=True)
+                    self.assertEqual((field["phrase_tex"], field["selected_text"]), (tex, printed))
+                    self.assertEqual(field["rects_bp"], [[left, 45, right - left, 10.5]])
+                if after[0] in ".,":
+                    self.assertIsNone(self.field(source, rows, (right + 1, 51), live=True))
+
+    def test_screenshot_citations_bound_opening_and_closing_glyphs(self):
+        cases = [
+            ("to lower values. ", "(Avila et al. 2011)", r"\citep{avila2011}"),
+            ("advective time units. ", "Hof (2023)", r"\citet{hof2023directed}"),
+            ("decay or split into two ", "(Nishi et al. 2008; Shimizu et al. 2014)", r"\citep{nishi2008laminar,shimizu2014splitting}"),
+        ]
+        for before, printed, tex in cases:
+            with self.subTest(citation=printed):
+                row = live_metric("An eﬀect " + before + printed + ", then proceed.")
+                start = row["text"].index(printed)
+                end = start + len(printed)
+                left, right = row["char_xs_bp"][start], row["char_rights_bp"][end - 1]
+                source = "An effect " + before + tex + ", then proceed."
+                for x in (left + 1, right - 1):
+                    field = self.field(source, [row], (x, 51), live=True)
+                    self.assertEqual((field["phrase_tex"], field["selected_text"]), (tex, printed))
+                    self.assertEqual(field["rects_bp"], [[left, 45, right - left, 11]])
+                self.assertIsNone(self.field(source, [row], (left - 4, 51), live=True))
+
+    def test_wrapped_puff_citation_ignores_fused_left_and_detached_right_margin_numbers(self):
+        first = live_metric("30 the splitting time decreasing (Hof et al. 2008;", x=17, spaces={2: 15})
+        second = live_metric("Avila et al. 2011). Sustained turbulence.", y=56)
+        right_margin = live_metric("31", x=300, y=56)
+        third = live_metric("The critical point is reached.", y=68)
+        rows = [first, second, right_margin, third]
+        tex = r"\citep{hof2008repeller,avila2011}"
+        source = "the splitting time decreasing " + tex + ". Sustained turbulence. The critical point is reached."
+        left, right = first["char_xs_bp"][first["text"].index("(")], first["x1_bp"]
+        end = second["char_rights_bp"][second["text"].index(")")]
+        for point in ((left + 1, 51), (end - 1, 61)):
+            field = self.field(source, rows, point, live=True)
+            self.assertEqual((field["phrase_tex"], field["selected_text"]), (tex, "(Hof et al. 2008; Avila et al. 2011)"))
+            self.assertEqual(field["rects_bp"], [[left, 45, right - left, 10.5], [40, 56, end - 40, 11]])
+        for point in ((20, 50), (302, 62)):
+            self.assertIsNone(self.field(source, rows, point, live=True))
+
+    def test_vector_radical_uses_space_after_source_neighbor_and_includes_exponent(self):
+        before, printed, after = "remain super-exponential ", "20⁵", " in the Reynolds number."
+        prose = live_metric(before.rstrip())
+        left = prose["x1_bp"] + 3
+        inline = live_metric(before + printed + after, spaces={len(before) - 1: 10}, tall="⁵")
+        split = live_metric(printed + after, x=prose["x1_bp"] + 11, tall="⁵")
+        for rows, start in (([inline], len(before)), ([prose, split], 0)):
+            row = rows[-1]
+            right = row["char_rights_bp"][start + len(printed) - 1]
+            self.assertLess(left, row["char_xs_bp"][start])
+            for x in (left + 2, right - 1):
+                field = self.field(before + r"$\sqrt{20^5}$" + after, rows, (x, 51), live=True)
+                self.assertEqual(field["math_inner"], r"\sqrt{20^5}")
+                self.assertEqual(field["rects_bp"], [[left, 45, right - left, 11]])
+
     def test_inline_root_with_or_without_a_pdf_radical_glyph(self):
         for rendered, expected in (("Take √4 now.", r"\sqrt{4}"), ("Take 4 now.", r"\sqrt{4}"),
                                    ("Take sqrt now.", "sqrt")):
@@ -219,7 +314,7 @@ class SemanticFields(unittest.TestCase):
                 field = self.field(prose + r" $\sqrt{f}$", rows, point, live=live)
                 self.assertEqual(field["math_inner"], r"\sqrt{f}")
                 self.assertTrue(field["selected_text"].startswith("√"))
-                self.assertEqual(field["rects_bp"], [[x + 3, top, width, 13], [radicand, 45, 8, 13]])
+                self.assertEqual(field["rects_bp"], [[x + 3, 45, width, 13], [radicand, 45, 8, 13]])
 
     @unittest.skipUnless(Path(r"D:\Projects\Puff\main_v2.tex").is_file() and shutil.which("pdflatex"),
                          "Puff source fixture or pdflatex is unavailable")
@@ -267,12 +362,59 @@ class SemanticFields(unittest.TestCase):
                         rects = field["rects_bp"]
                         self.assertAlmostEqual(min(rect[0] for rect in rects), min(b.x0 for b in glyphs.values()), delta=0.3)
                         self.assertAlmostEqual(max(rx + rw for rx, _, rw, _ in rects), max(b.x1 for b in glyphs.values()), delta=0.3)
-                        self.assertTrue(any(rx - 0.3 <= x <= rx + rw + 0.3 and ry - 0.3 <= y <= ry + rh + 0.3
-                                            for rx, ry, rw, rh in rects), rects)
+                        self.assertTrue(any(rx - 0.3 <= x <= rx + rw + 0.3 for rx, _, rw, _ in rects), rects)
+                        self.assertTrue(all(height <= prose_box.height * 1.15 for _, _, _, height in rects), rects)
                         paragraph = resolve_paragraph_edit_anchor(snapshot, page.number + 1, x, y, char, root, source)
                         self.assertEqual((paragraph["block_kind"], paragraph.get("math_inner")), ("math", formula), paragraph)
                         self.assertTrue(paragraph["direct_editable"])
                         self.assertEqual(paragraph["rects_bp"], rects)
+
+        rows, margins, *_ = _extract_pdf_lines_fast(snapshot.pdf, 1, keep_math_glyphs=True)
+        live_rows = [pdf_line_metric(row, semantic=True) for row in rows + margins]
+        cases = [
+            (r"$2.5\times10^{-3}$", ("to ", "2.5 × 10−3")),
+            (r"$10^{-4}$", ("", "10−4")),
+            (r"$e = m \times c^{2}$", ("altering ", "𝑒= 𝑚× 𝑐2")),
+            (r"$\Rey \approx 2040$", ("at ", "Re ≈2040")),
+            (r"$\sqrt{20^{5}}$", ("super-exponential ", "205")),
+            (r"\citep{avila2011}", ("values. ", "(Avila et al. 2011)")),
+            (r"\citet{hof2023directed}", ("units. ", "Hof (2023)")),
+            (r"\citep{nishi2008laminar,shimizu2014splitting}", ("two ", "(Nishi et al. 2008; Shimizu et al. 2014)")),
+            (r"\citep{hof2008repeller,avila2011}", ("decreasing ", "(Hof et al. 2008;"), ("", "Avila et al. 2011)")),
+        ]
+        for expected_tex, *parts in cases:
+            with self.subTest(field=expected_tex):
+                expected_bounds, points = [], []
+                line_y = 0
+                for before, printed in parts:
+                    row = next(row for row in rows if before + printed in row["text"] and row["baseline_y"] > line_y)
+                    line_y = row["baseline_y"]
+                    start = row["text"].index(before + printed) + len(before)
+                    glyphs = row["char_boxes"][start:start + len(printed)]
+                    left, right = glyphs[0][1], glyphs[-1][2]
+                    if expected_tex.startswith(r"$\sqrt"):
+                        radical = next(stub for stub in rows if stub["text"].startswith("√")
+                                       and 0 < left - stub["bbox"][0] < 14 and 0 < line_y - stub["baseline_y"] < 12)
+                        left = radical["bbox"][0]
+                    points.append(((glyphs[0][1] + glyphs[0][2]) / 2, line_y - 4))
+                    next_top = next((ln["bbox"][1] for ln in rows if ln["baseline_y"] > line_y + 5
+                                     and len(ln["text"]) >= 12), float("inf"))
+                    expected_bounds.append((left, right, next_top))
+                for x, y in points:
+                    field = snapshot.inverse(1, x, y, semantic=True)
+                    self.assertEqual(field.get("phrase_tex"), expected_tex, field)
+                    self.assertEqual(len(field["rects_bp"]), len(parts), field)
+                    for live in (None, live_rows):
+                        paragraph = resolve_paragraph_edit_anchor(snapshot, 1, x, y, "", root, source, live_lines=live)
+                        self.assertEqual(paragraph.get("rects_bp"), field["rects_bp"],
+                                         (paragraph.get("block_kind"), paragraph.get("tex_snippet")))
+                    for (left, right, next_top), (x0, y0, width, height) in zip(expected_bounds, field["rects_bp"]):
+                        self.assertAlmostEqual(x0, left, delta=0.3)
+                        self.assertAlmostEqual(x0 + width, right, delta=0.3)
+                        self.assertLessEqual(y0 + height, next_top - 0.49)
+                        self.assertLessEqual(height, 12.1)
+                        self.assertTrue(all(x0 > margin["bbox"][2] for margin in margins
+                                            if margin["text"].isdecimal() and y0 <= margin["baseline_y"] <= y0 + height))
 
     @unittest.skipUnless(Path(r"D:\Projects\Puff\main_v2.pdf").is_file(), "Puff PDF fixture is unavailable")
     def test_dean_formula_and_prose_height_on_a_puff_pdf_copy(self):

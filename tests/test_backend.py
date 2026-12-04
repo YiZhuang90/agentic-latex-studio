@@ -490,6 +490,7 @@ class TurboTests(TemporaryCase):
             self.assertEqual(second["text_lines"], [{
                 "text": "茶😀", "x0_bp": 10, "x1_bp": 30, "y0_bp": 40, "y1_bp": 52,
                 "baseline_y_bp": 49, "width_bp": 20, "char_xs_bp": [10, 20, 30],
+            "char_rights_bp": [18, 30],
             }])
             studio._flush_turbo_writes(source)
             self.assertEqual(source.read_bytes(), expected)

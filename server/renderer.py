@@ -16,7 +16,7 @@ from threading import Lock, RLock
 import time
 import uuid
 
-from .synctex_engine import SyncIndex, _extract_pdf_lines_fast, pdf_line_metric, region_only_boxes, semantic_pdf_field
+from .synctex_engine import SyncIndex, _extract_pdf_lines_fast, lookup_semantic_pdf_field, pdf_line_metric, region_only_boxes
 from .win_proc import retry_file_op
 
 
@@ -123,28 +123,19 @@ class Snapshot:
             )
 
         if semantic:
-            # A fragment such as a citation year can match the bibliography better than the clicked source.
-            result = lookup("" if live_lines is None else live_word or "", None)
-            field_x, field_y = page_x, page_y
-            metrics = live_lines
             if live_lines is None:
                 with MUPDF_LOCK:
-                    lines, margins, *_ = _extract_pdf_lines_fast(self.pdf, page, keep_math_glyphs=True)
-                metrics = [pdf_line_metric(line, semantic=True) for line in lines + margins]
-                field_x, field_y = x, y
-            field = semantic_pdf_field(self.index, result, page, field_x, field_y, metrics, source_overrides,
-                                       live=live_lines is not None)
-            if field and "phrase_span" not in field:
-                # Wrapped PDF text sometimes points to a neighbouring source line or a generated .bbl entry.
-                refined = lookup(field["selected_text"], None)
-                resolved = semantic_pdf_field(self.index, refined, page, field_x, field_y, metrics, source_overrides,
-                                              live=live_lines is not None)
-                if resolved and "phrase_span" in resolved:
-                    result, field = refined, resolved
-            if field:
-                if live_lines is None:
-                    field["rects_bp"] = [transform_rect(rotation, box) for box in field["rects_bp"]]
-                result.update(field)
+                    lines, _, *_ = _extract_pdf_lines_fast(self.pdf, page, keep_math_glyphs=True)
+                metrics = [pdf_line_metric(line, semantic=True) for line in lines]
+                result = lookup_semantic_pdf_field(self.index, page, x, y, metrics, source_overrides=source_overrides,
+                                                   context_before=context_before, context_after=context_after)
+                if result:
+                    result["rects_bp"] = [transform_rect(rotation, box) for box in result["rects_bp"]]
+            else:
+                result = lookup_semantic_pdf_field(self.index, page, page_x, page_y, live_lines,
+                                                   source_overrides=source_overrides, live_word=live_word or "",
+                                                   sync_point=(x, y), context_before=context_before, context_after=context_after)
+            if result:
                 return result
         result = lookup(selected_text or (self.word_at(page, x, y) if live_word is None else live_word))
         result["selected_text"] = selected_text

@@ -49,6 +49,8 @@ export interface PdfLineMetric {
   baseline_y_bp: number;
   width_bp: number;
   char_xs_bp?: number[];
+  char_rights_bp?: number[];
+  text_band_bp?: [number, number];
 }
 export type HeadingDepth = 0 | 1 | 2 | 3;
 
@@ -76,6 +78,7 @@ export interface ParagraphEditAnchor extends HeadingContext {
   font_ascent_bp?: number;
   font_size_bp: number;
   line_height_bp: number;
+  median_line_h_bp?: number;
   line_count?: number;
   last_line_width_ratio?: number;
   first_line_indent_bp: number;
@@ -84,6 +87,12 @@ export interface ParagraphEditAnchor extends HeadingContext {
   block_kind?: "prose" | "heading" | "caption" | "title" | "metadata" | "cell" | "math";
   math_delim?: [string, string];
   math_inner?: string;
+  semantic_kind?: Anchor["semantic_kind"];
+  is_citation?: boolean;
+  cite_cmd?: string;
+  cite_keys?: string[];
+  is_cross_ref?: boolean;
+  ref_items?: RefItem[];
   rects_bp?: Rect[];
   selected_text?: string;
   prefix_text?: string;

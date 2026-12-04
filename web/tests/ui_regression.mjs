@@ -1008,6 +1008,38 @@ test("a single direct-edit click opens the display formula editor", async () => 
   });
 });
 
+test("Stage A keeps the page prose caret height beside a 22 bp inline formula", async () => {
+  const tex = "Plain prose here.\nMore prose beside $e = m \\times c^2$.";
+  const plain = [40, 45, 123, 56];
+  const formula = [40, 59, 210, 81];
+  const cleanLine = stageAParagraph({ tex, box: plain, chars: Array.from("Plain prose here.") }).pdf_lines[0];
+  const mathLine = { ...stageAParagraph({ tex, box: formula, chars: Array.from("More prose beside e = m × c².") }).pdf_lines[0],
+    baseline_y_bp: 73, text_band_bp: [65, 76] };
+  const paragraph = args => ({
+    ...stageAParagraph({ tex, box: [40, 45, 210, 81] }),
+    pdf_lines: [cleanLine, mathLine],
+    clicked_line_index: args.y_bp >= 59 ? 1 : 0, clicked_char_in_line: 3,
+    // The old per-paragraph font estimate would produce a much taller caret.
+    font_size_bp: args.y_bp >= 59 ? 22 : 10, median_line_h_bp: 11,
+  });
+  await withStudio({ apiVersion: 4, turbo: true, paragraph,
+    words: [[...plain, "Plain prose here."], [40, 65, 142, 76, "More prose beside"], [145, 59, 210, 81, "e = m × c²."]],
+  }, async ({ page, app }) => {
+    const point = await pagePoint(app);
+    const caret = app.locator("[data-stage-a-caret-visual]");
+    await page.mouse.click(...point(57, 50));
+    await caret.waitFor();
+    const first = await caret.boundingBox();
+    await page.mouse.click(...point(57, 70));
+    await waitUntil(async () => (await caret.boundingBox())?.y > first.y + 5, "caret on the formula line");
+    const second = await caret.boundingBox();
+    const elevenBp = point(0, 11)[1] - point(0, 0)[1];
+    assert.ok(Math.abs(first.height - elevenBp) < 1, "plain-line caret uses the page prose height");
+    assert.ok(Math.abs(second.height - first.height) <= first.height * 0.15);
+    assert.ok(Math.abs(second.y + second.height / 2 - point(0, 70.5)[1]) < 1, "caret is centered on the prose band");
+  });
+});
+
 test("a single or double click on either trailing script opens the full inline formula", async () => {
   const words = [[40, 45, 176, 58, "identical throughout."], [180, 45, 185, 58, "5"], [185, 36, 189, 44, "6"]];
   const tex = "$5^{6}$";
@@ -1038,6 +1070,27 @@ test("a single or double click on either trailing script opens the full inline f
         await page.keyboard.press("Escape");
         await editor.waitFor({ state: "hidden" });
       }
+    }
+  });
+});
+
+test("the editor opens on a radical drawn between PDF text spans", async () => {
+  const tex = "$\\sqrt{20^5}$";
+  const rects_bp = [[123, 45, 26, 11]];
+  const field = { is_math: true, semantic_kind: "math", math_delim: ["$", "$"], math_inner: "\\sqrt{20^5}",
+    phrase_span: [0, tex.length], phrase_tex: tex, selected_text: "20⁵", rects_bp };
+  const paragraph = { ...stageAParagraph({ tex, box: [123, 45, 149, 56] }), ...field, block_kind: "math" };
+  await withStudio({ apiVersion: 4, words: [[40, 45, 120, 56, "super-exponential"], [132, 45, 149, 56, "20⁵"]],
+    field, paragraph }, async ({ page, app }) => {
+    const point = await pagePoint(app);
+    const editor = app.getByRole("dialog", { name: "公式编辑器" });
+    for (const method of ["click", "dblclick"]) {
+      await page.mouse[method](...point(129, 50));
+      await editor.waitFor();
+      const highlight = await app.locator('[data-pdf-selection="math"]').boundingBox();
+      assert.ok(Math.abs(highlight.x - point(123, 45)[0]) < 1);
+      await page.keyboard.press("Escape");
+      await editor.waitFor({ state: "hidden" });
     }
   });
 });
@@ -1443,8 +1496,20 @@ test("text and box selections fly into the left Agent Queue and edited instructi
       await orb.first().waitFor({ state: "detached" });
       await badge.filter({ hasText: new RegExp(`^${i + 1}$`) }).waitFor();
       assert.equal(await tray.locator("[data-jar-firefly]").count(), i + 1, "each queued item adds a drifting firefly");
-      const depth = await tray.locator("[data-jar-firefly]").first().evaluate(node => getComputedStyle(node).animationName);
-      assert.match(depth, /jar-depth/, "fireflies cycle near and far in depth");
+      if (i === 0) {
+        const { width, background, depth } = await tray.locator("[data-jar-firefly]").first().evaluate(node => ({
+          width: getComputedStyle(node).width, background: getComputedStyle(node).backgroundImage,
+          depth: node.getAnimations().find(animation => animation.animationName === "jar-depth").effect.getKeyframes()
+            .map(({ offset, filter, opacity, scale }) => ({ offset, filter, opacity, scale })),
+        }));
+        assert.equal(width, "9px");
+        assert.match(background, /radial-gradient\(circle.*(?:transparent|rgba\(0, 0, 0, 0\)) 100%\)/);
+        assert.deepEqual(depth, [
+          { offset: 0, filter: "blur(3px)", opacity: "0.22", scale: "0.65" },
+          { offset: 0.5, filter: "blur(1.3px)", opacity: "0.62", scale: "1.35" },
+          { offset: 1, filter: "blur(3px)", opacity: "0.22", scale: "0.65" },
+        ]);
+      }
     }
     assert.equal(await drawer.count(), 0);
     assert.equal(mock.annotations[0].crop_box_bp, undefined);
@@ -1607,7 +1672,7 @@ for (const [kind, selected, tex, words, rects, point] of [
   ["ref", "section 2.1", "section~\\ref{sec}", [[40, 45, 84, 58, "section"], [89, 45, 105, 58, "2.1"]],
     [[40, 45, 65, 13]], [95, 51]],
 ]) {
-  test(`double-click highlights the field and opens its editor for ${selected.replace("\n", " / ")}`, async () => {
+  test(`single and double clicks highlight the field and open its editor for ${selected.replace("\n", " / ")}`, async () => {
     const citeKey = "wygnanski1973transition";
     const field = { semantic_kind: kind, rects_bp: rects, selected_text: selected, phrase_tex: tex, phrase_span: [10, 10 + tex.length],
       is_math: kind === "math", is_citation: kind === "cite", is_cross_ref: kind === "ref",
@@ -1617,11 +1682,36 @@ for (const [kind, selected, tex, words, rects, point] of [
         { key: "sec:results", number: "3", category: "sec", title: "Results" }],
       math_delim: tex.startsWith("$") ? ["$", "$"] : ["\\begin{align}", "\\end{align}"],
       math_inner: tex.startsWith("$") ? tex.slice(1, -1) : "x&=1\\\\y&=2" };
-    await withStudio({ apiVersion: 4, words, field, viewport: { width: 760, height: 620 } }, async ({ page, app, mock }) => {
+    const paragraph = { ...stageAParagraph({ tex, box: [point[0], point[1], point[0] + 40, point[1] + 13] }),
+      ...field, block_kind: kind === "math" ? "math" : "prose", edit_span: field.phrase_span };
+    await withStudio({ apiVersion: 4, words, field, paragraph, viewport: { width: 760, height: 620 } }, async ({ page, app, mock }) => {
       const absolute = (await pagePoint(app))(...point);
-      await page.mouse.dblclick(...absolute);
       const editorName = { cite: "文献引用编辑器", math: "公式编辑器", ref: "交叉引用编辑器" }[kind];
       const editor = app.getByRole("dialog", { name: editorName });
+      const highlights = app.locator(`[data-pdf-selection="${kind}"]`);
+      async function assertHighlightStyle() {
+        await waitUntil(async () => await highlights.count() === rects.length, "every field rect highlighted");
+        for (const highlight of await highlights.all()) {
+          for (const token of ["rounded-[4px]", "border-brand/75", "bg-brand/15"]) {
+            assert.ok((await highlight.getAttribute("class")).split(/\s+/).includes(token));
+          }
+          const style = await highlight.evaluate(node => {
+            const { borderRadius, borderTopWidth, borderTopStyle } = getComputedStyle(node);
+            return { borderRadius, borderTopWidth, borderTopStyle };
+          });
+          assert.deepEqual(style, { borderRadius: "4px", borderTopWidth: "1px", borderTopStyle: "solid" });
+          const bounds = await highlight.boundingBox();
+          const position = await pagePoint(app);
+          const proseHeight = position(0, 13)[1] - position(0, 0)[1];
+          assert.ok(bounds.height <= proseHeight * 1.25);
+        }
+      }
+      await page.mouse.click(...absolute);
+      await editor.waitFor();
+      await assertHighlightStyle();
+      await page.keyboard.press("Escape");
+      await editor.waitFor({ state: "hidden" });
+      await page.mouse.dblclick(...absolute);
       await editor.waitFor();
       assert.equal(await app.getByRole("toolbar", { name: "文本样式" }).count(), 0);
       assert.equal(await app.locator("html").evaluate(node => node.ownerDocument.getSelection().toString()), "");
@@ -1636,8 +1726,7 @@ for (const [kind, selected, tex, words, rects, point] of [
       const input = editor.getByRole("textbox", { name: contents });
       if (!await input.count()) await editor.getByRole("button", { name: "TeX", exact: true }).click();
       assert.equal(await input.inputValue(), kind === "math" ? field.math_inner : tex);
-      const highlights = app.locator(`[data-pdf-selection="${kind}"]`);
-      await waitUntil(async () => await highlights.count() === rects.length, "every field rect highlighted");
+      await assertHighlightStyle();
       const position = await pagePoint(app);
       const nextLine = words.find(word => word[4] === "Reynolds");
       for (const [i, [x, y, width, height]] of rects.entries()) {
@@ -1648,14 +1737,6 @@ for (const [kind, selected, tex, words, rects, point] of [
         assert.ok(Math.abs(bounds.x - left) < 1 && Math.abs(bounds.x + bounds.width - right) < 1);
         assert.ok(Math.abs(bounds.y - top) < 1 && Math.abs(bounds.y + bounds.height - bottom) < 1);
         if (nextLine) assert.ok(bounds.y + bounds.height < position(0, nextLine[1])[1]);
-        for (const token of ["rounded-[4px]", "border-brand/75", "bg-brand/15"]) {
-          assert.ok((await highlight.getAttribute("class")).split(/\s+/).includes(token));
-        }
-        const style = await highlight.evaluate(node => {
-          const { borderRadius, borderTopWidth, borderTopStyle } = getComputedStyle(node);
-          return { borderRadius, borderTopWidth, borderTopStyle };
-        });
-        assert.deepEqual(style, { borderRadius: "4px", borderTopWidth: "1px", borderTopStyle: "solid" });
       }
       if (selected.startsWith("De =")) {
         const lookup = mock.lookups.find(request => request.semantic_field);

@@ -139,8 +139,8 @@ export function PdfSelectionHighlight({ rect, size, kind, box }: {
   rect: Rect; size: Size; kind?: string; box: boolean;
 }) {
   if (rect[2] <= 0 || rect[3] <= 0) return null;
-  const style = box ? "rounded-[2px] border border-dashed border-brand/80 bg-brand/12" :
-    kind ? "rounded-[4px] border border-brand/75 bg-brand/15" : "rounded-[2px] bg-brand/24";
+  const style = kind ? "rounded-[4px] border border-brand/75 bg-brand/15" :
+    box ? "rounded-[2px] border border-dashed border-brand/80 bg-brand/12" : "rounded-[2px] bg-brand/24";
   return <div data-pdf-selection={kind ?? ""} className={`pointer-events-none absolute ${style}`} style={position(rect, size)} />;
 }
 
@@ -655,12 +655,12 @@ export function PdfPageSurface({
     };
   }
 
-  function onText(x: number, y: number) {
+  function onText(x: number, y: number, wordGap = 8) {
     const hasGlyph = ([x0, y0, x1, y1]: Word) => x0 <= x && x <= x1 && y0 <= y && y <= y1;
     if (words.some(word => word[5] && hasGlyph(word)) || hitTestFigure(x, y)) return false;
     return lines.some(line => line.top <= y && y <= line.bottom &&
       line.words.some((word, i) => x >= word.x0 &&
-        (x <= word.x1 || (i + 1 < line.words.length && x < line.words[i + 1].x0 && x - word.x1 <= 8))));
+        (x <= word.x1 || (i + 1 < line.words.length && x < line.words[i + 1].x0 && x - word.x1 <= wordGap))));
   }
 
   function move(event: PointerEvent<HTMLElement>) {
@@ -762,9 +762,10 @@ export function PdfPageSurface({
       if (selectedFigureId) onSelectFigure?.(undefined);
       const rawWord = visibleWords.find(word => !marginNumbers.has(word) &&
         word[0] <= point[0] && point[0] <= word[2] && word[1] <= point[1] && point[1] <= word[3]);
-      const hit = onText(...point) ? hitTestPageLines(lines, ...point, 5) : null;
-      // Shifted scripts can sit outside the line bands used for dragging prose.
-      if (onClickProse && (rawWord || hit || lines.length === 0)) {
+      const inProse = onText(...point, 12);
+      const hit = inProse ? hitTestPageLines(lines, ...point, 5) : null;
+      // Scripts can sit outside the prose band and vector radicals can sit between text spans.
+      if (onClickProse && (rawWord || inProse || lines.length === 0)) {
         const clicked_word = rawWord?.[4] ?? (hit ? lines[hit.lineIdx].words[hit.wordIdx].text : "");
         onClickProse({ page, x_bp: point[0], y_bp: point[1], clicked_word, clientX: event.clientX, clientY: event.clientY });
       } else {

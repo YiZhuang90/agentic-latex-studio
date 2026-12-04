@@ -1239,6 +1239,16 @@ export interface ProseEditorControls {
   caret: () => { x_bp: number; y_bp: number; pdfCaret: PdfCaret } | undefined;
 }
 
+export function medianProseHeight(lines: PdfLineMetric[], fallback: number) {
+  const heights = lines.flatMap(line => {
+    const [top, bottom] = line.text_band_bp ?? [line.y0_bp, line.y1_bp];
+    const height = bottom - top;
+    return (line.text_band_bp || /\p{L}{2,}/u.test(line.text)) && height > 0 && height <= 1.5 * fallback ? [height] : [];
+  }).sort((a, b) => a - b);
+  const middle = Math.floor(heights.length / 2);
+  return heights.length ? (heights[middle] + heights[Math.floor((heights.length - 1) / 2)]) / 2 : fallback;
+}
+
 export function InstantProseEditor({
   anchor, pageSize, pageWidthPx, onClose, onContextMenu, turboCaret, turboPainted,
   turboGeometry, deactivated, onStageAEdit, onStageASettle, onStageAMove, controls,
@@ -1261,6 +1271,8 @@ export function InstantProseEditor({
   controls: RefObject<ProseEditorControls | null>;
 }) {
   const pdfLines = anchor.pdf_lines ?? [];
+  const caretHeightBp = useMemo(() => anchor.median_line_h_bp ??
+    medianProseHeight(pdfLines, anchor.font_size_bp * 1.08), [pdfLines, anchor.median_line_h_bp, anchor.font_size_bp]);
   const prefixLen = Array.from(anchor.prefix_text ?? "").length;
   const lineLength = (li: number) => Array.from(pdfLines[li]?.text ?? "").length;
   const minCharForLine = (li: number) => (li === 0 && prefixLen > 0 ? Math.min(prefixLen, lineLength(0)) : 0);
@@ -1452,13 +1464,9 @@ export function InstantProseEditor({
   const caretX = echo.caretX;
   const echoTop = Math.min(line.y0_bp, line.baseline_y_bp - anchor.font_size_bp * 0.92);
   const echoHeight = Math.max(line.y1_bp, line.baseline_y_bp + anchor.font_size_bp * 0.3) - echoTop;
-  const ascentBp = anchor.font_ascent_bp && anchor.font_ascent_bp > 0
-    ? anchor.font_ascent_bp
-    : anchor.font_size_bp * 0.85;
-  const topOffsetBp = Math.max(ascentBp, anchor.font_size_bp * 0.84) + anchor.font_size_bp * 0.06;
-  const caretTopBp = line.baseline_y_bp - topOffsetBp;
-  const caretHeightBp = anchor.font_size_bp * 1.08;
-  const caretCenterY = line.baseline_y_bp - anchor.font_size_bp * 0.35;
+  const band = line.text_band_bp;
+  const caretCenterY = band ? (band[0] + band[1]) / 2 : line.baseline_y_bp - caretHeightBp * 0.28;
+  const caretTopBp = caretCenterY - caretHeightBp / 2;
   return (
     <div
       data-inplace-editor=""

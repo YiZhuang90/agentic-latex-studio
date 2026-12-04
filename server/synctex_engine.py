@@ -3126,7 +3126,7 @@ def _build_char_xs_bp(line_info: dict) -> list[float]:
     if n == 0:
         return [lx0]
     cboxes = line_info.get("char_boxes") or []
-    if len(cboxes) == n:
+    if len(cboxes) == n and all(char == box[0] for char, box in zip(txt, cboxes)):
         cur = round(float(cboxes[0][1]), 2)
         xs = [cur]
         for i in range(1, n):
@@ -3135,7 +3135,7 @@ def _build_char_xs_bp(line_info: dict) -> list[float]:
                 nx = cur
             xs.append(nx)
             cur = nx
-        end_x = round(max(float(cboxes[-1][2]), lx1), 2)
+        end_x = round(max(float(box[2]) for box in cboxes), 2)
         if end_x < cur:
             end_x = cur
         xs.append(end_x)
@@ -3160,15 +3160,103 @@ def pdf_line_metric(line, *, semantic=False):
         "baseline_y_bp": round(line["baseline_y"], 2), "width_bp": round(max(0.0, x1 - x0), 2),
         "char_xs_bp": _build_char_xs_bp(line),
     }
-    if semantic:
-        metric["char_rights_bp"] = [round(box[2], 2) for box in line["char_boxes"]]
-        # The extraction bbox includes shifted math fonts, scripts, and synthesized spaces.
-        prose = [span["bbox"] for span in line["spans"] if re.search(r"[^\W\d_]{2}", span["text"])
-                 and abs(span.get("origin", (0, float("inf")))[1] - line["baseline_y"]) <= 1]
-        if prose:
-            metric["text_band_bp"] = [_median_float([box[edge] for box in prose], metric[key])
-                                      for edge, key in ((1, "y0_bp"), (3, "y1_bp"))]
+    boxes = line.get("char_boxes", ())
+    if semantic and len(boxes) == len(metric["text"]) and all(c == box[0] for c, box in zip(metric["text"], boxes)):
+        metric["char_rights_bp"] = [round(box[2], 2) for box in boxes]
+    # Weight running prose more heavily than short math spans that contain letters.
+    prose = [(span, sum(len(word) for word in _PROSE_WORD.findall(span["text"])))
+             for span in line.get("spans", ()) if "origin" in span]
+    if prose and max(weight for _, weight in prose) > 0:
+        reference = max(prose, key=lambda item: item[1])[0]["origin"][1]
+        line_band = [span["bbox"] for span, weight in prose if abs(span["origin"][1] - reference) <= 1
+                     for _ in range(weight)]
+        metric["baseline_y_bp"] = round(reference, 2)
+        metric["text_band_bp"] = [round(_median_float([box[i] for box in line_band], metric[key]), 2)
+                                  for i, key in ((1, "y0_bp"), (3, "y1_bp"))]
+    elif "text_band_bp" in line:
+        metric["text_band_bp"] = line["text_band_bp"]
     return metric
+
+
+_PROSE_WORD = re.compile(r"[^\W\d_]{2,}")
+
+
+def _page_prose_band(rows):
+    bands = [(row, row["text_band_bp"]) for row in rows if "text_band_bp" in row]
+    if not bands:
+        bands = [(row, (row["y0_bp"], row["y1_bp"])) for row in rows
+                 if _PROSE_WORD.search(row["text"]) and 0 < row["y1_bp"] - row["y0_bp"] <= 18]
+    if not bands:
+        bands = [(row, (row["y0_bp"], row["y1_bp"])) for row in rows if 0 < row["y1_bp"] - row["y0_bp"] <= 18]
+    height = _median_float([bottom - top for _, (top, bottom) in bands if top < bottom], 11.0)
+    below = _median_float([bottom - row["baseline_y_bp"] for row, (top, bottom) in bands
+                           if 0 < bottom - top <= 1.15 * height], height * 0.24)
+    return height, max(0.0, min(below, height * 0.5))
+
+
+def _prose_band(row, page_band):
+    height, below = page_band
+    top, bottom = row.get("text_band_bp", (row["y0_bp"], row["y1_bp"]))
+    if height * 0.85 <= bottom - top <= height * 1.15:
+        return top, bottom
+    if "text_band_bp" in row:
+        center = (top + bottom) / 2
+        return center - height / 2, center + height / 2
+    bottom = row["baseline_y_bp"] + below
+    return bottom - height, bottom
+
+
+def _field_band(row, following, page_band):
+    top, bottom = _prose_band(row, page_band)
+    for next_row in following:
+        next_top = _prose_band(next_row, page_band)[0]
+        if next_top > top and next_row["baseline_y_bp"] - row["baseline_y_bp"] > 5:
+            bottom = min(bottom, next_top - 0.5)
+            if next_row["y0_bp"] > top:
+                bottom = min(bottom, next_row["y0_bp"] - 0.5)
+    return top, max(top, bottom)
+
+
+def _semantic_page_rows(metrics):
+    """Remove margin numbers before hit testing or building any searchable text."""
+    rows = [row for row in metrics if row["text"].strip() and len(row["char_xs_bp"]) == len(row["text"]) + 1]
+    edges = {}
+    for row in rows:
+        tokens = list(re.finditer(r"\S+", row["text"]))
+        rights = row.get("char_rights_bp")
+        if len(tokens) < 2 or not rights:
+            edges[id(row)] = (0, len(row["text"]))
+            continue
+        first, last = tokens[0], tokens[-1]
+        xs = row["char_xs_bp"]
+        # A line number joined by extraction still has a gutter between it and the prose.
+        a = tokens[1].start() if first[0].isdecimal() and xs[tokens[1].start()] - rights[first.end() - 1] >= 8 else 0
+        b = tokens[-2].end() if last[0].isdecimal() and xs[last.start()] - rights[tokens[-2].end() - 1] >= 8 else len(row["text"])
+        edges[id(row)] = (a, b) if a < b else (0, len(row["text"]))
+    body = [row for row in rows if len(_PROSE_WORD.findall(row["text"])) >= 3]
+    if not body:
+        return rows
+    left = min(row["char_xs_bp"][edges[id(row)][0]] for row in body)
+    right = max(row["char_xs_bp"][edges[id(row)][1]] for row in body)
+    prose = []
+    for row in rows:
+        if (row["text"].strip().isdecimal() and (row["x1_bp"] <= left - 2 or row["x0_bp"] >= right + 2)
+                and any(abs(row["baseline_y_bp"] - line["baseline_y_bp"]) <= 2.5 for line in body)):
+            continue
+        a, b = edges.get(id(row), (0, len(row["text"])))
+        xs = row["char_xs_bp"]
+        if a and row["char_rights_bp"][len(row["text"][:a].rstrip()) - 1] >= left - 2:
+            a = 0
+        margin_start = b + len(row["text"][b:]) - len(row["text"][b:].lstrip())
+        if b < len(row["text"]) and xs[margin_start] <= right + 2:
+            b = len(row["text"])
+        if a or b < len(row["text"]):
+            rights = row["char_rights_bp"][a:b]
+            end = min(xs[b], max(rights))
+            row = {**row, "text": row["text"][a:b], "char_xs_bp": [*xs[a:b], end],
+                   "char_rights_bp": rights, "x0_bp": xs[a], "x1_bp": end, "width_bp": end - xs[a]}
+        prose.append(row)
+    return prose
 
 
 _PDF_CITATION = re.compile(
@@ -3181,37 +3269,33 @@ _PDF_REFERENCE = re.compile(
 )
 
 
-def _semantic_row_text(row, radicals):
-    """Reinsert detached radical glyphs into their horizontal gap in the text layer."""
-    text = list(row["text"])
-    xs = row["char_xs_bp"]
-    for radical in radicals:
-        if not (0 < row["baseline_y_bp"] - radical["baseline_y_bp"] <= 12 and radical["y1_bp"] >= row["y0_bp"]):
-            continue
+def _radical_gap(row, radical):
+    if 0 < row["baseline_y_bp"] - radical["baseline_y_bp"] <= 12 and radical["y1_bp"] >= row["y0_bp"]:
         center = (radical["x0_bp"] + radical["x1_bp"]) / 2
-        i = bisect_right(xs, center) - 1
-        if 0 <= i < len(text) and text[i].isspace():
-            text[i] = "√"
-    return "".join(text)
+        i = bisect_right(row["char_xs_bp"], center) - 1
+        if 0 <= i < len(row["text"]) and row["text"][i].isspace():
+            return i
+    return None
 
 
 def _is_radical_row(row):
     return re.fullmatch(r"√[\ufe00-\ufe0f]*", row["text"]) is not None
 
 
-def _semantic_rows(metrics, hit, *, live=False):
+def _semantic_rows(metrics, hit, page_band, *, live=False):
     """Read contiguous PDF spans in visual order, including nearby wrapped lines in the same column."""
     near = [row for row in metrics if abs(row["baseline_y_bp"] - hit["baseline_y_bp"]) <= 72]
     # A radical can be overlaid on a space in a text span or be a separate span
     # in the gap between the prose and radicand (sometimes with a variation selector).
     overlaid = {}
+    radicals_by_row = defaultdict(dict)
     for radical in (row for row in near if _is_radical_row(row)):
-        host = next((row for row in near if not _is_radical_row(row) and
-                     _semantic_row_text(row, [radical]) != row["text"]), None)
-        if host is not None:
-            overlaid[id(radical)] = (radical, host)
-    if id(hit) in overlaid:
-        hit = overlaid[id(hit)][1]
+        for row in near:
+            if (i := _radical_gap(row, radical)) is not None:
+                overlaid[id(radical)] = row
+                radicals_by_row[id(row)][i] = radical["x0_bp"]
+                break
+    hit = overlaid.get(id(hit), hit)
     lines = []
     for row in sorted((row for row in near if id(row) not in overlaid), key=lambda row: row["x0_bp"]):
         for line in lines:
@@ -3231,8 +3315,7 @@ def _semantic_rows(metrics, hit, *, live=False):
     left, right = clicked[0]["x0_bp"], clicked[-1]["x1_bp"]
     baseline = clicked[0]["baseline_y_bp"]
     aligned = [line[0]["baseline_y_bp"] for line in lines if line[0]["x0_bp"] < right and line[-1]["x1_bp"] > left]
-    offsets = []
-    rendered = ""
+    visual_lines = []
     for line in sorted(lines, key=lambda line: line[0]["baseline_y_bp"]):
         line_y = line[0]["baseline_y_bp"]
         if line[0]["x0_bp"] >= right or line[-1]["x1_bp"] <= left:
@@ -3241,15 +3324,24 @@ def _semantic_rows(metrics, hit, *, live=False):
                      6 < baseline - line_y <= 22 and line[0]["x0_bp"] >= right)
             if not wraps or any(abs(line_y - other_y) <= 2.5 for other_y in aligned):
                 continue
-        rendered += "\n" if rendered else ""
+        visual_lines.append(line)
+    offsets = []
+    rendered = ""
+    main_rows = []
+    for line in visual_lines:
         main = max(line, key=lambda row: ("text_band_bp" in row, row["width_bp"]))
-        band = main.get("text_band_bp", (main["y0_bp"], main["y1_bp"]))
+        main_rows.append(main)
+    for line, main in zip(visual_lines, main_rows):
+        rendered += "\n" if rendered else ""
+        band = _field_band(main, main_rows, page_band)
         for i, row in enumerate(line):
             if i and row["x0_bp"] - line[i - 1]["x1_bp"] > 1:
                 rendered += " "
-            offsets.append((row, len(rendered), band))
-            rendered += _semantic_row_text(row, [radical for radical, host in overlaid.values() if host is row])
-    return rendered, offsets
+            radicals = radicals_by_row.get(id(row), {})
+            offsets.append((row, len(rendered), band, radicals))
+            rendered += "".join("√" if j in radicals else ch for j, ch in enumerate(row["text"]))
+    hit_band = next((band for row, _, band, _ in offsets if row is hit), None)
+    return rendered, offsets, hit_band
 
 
 def _semantic_edge_tokens(text):
@@ -3295,8 +3387,11 @@ def _inline_math_bounds(rendered, left, right, prefix, suffix, root_prefix, sour
     before_start = max(0, left - 120)
     before = _semantic_edge_tokens(rendered[before_start:left])
     after = _semantic_edge_tokens(rendered[right:right + 120])
-    left_matches = bool(source_before and before and source_before[-1][0].casefold() == before[-1][0].casefold())
-    right_matches = bool(source_after and after and source_after[0][0].casefold() == after[0][0].casefold())
+    def key(token):
+        return "".join(ch for ch in unicodedata.normalize("NFKD", token[0].casefold()) if not unicodedata.combining(ch))
+
+    left_matches = bool(source_before and before and key(source_before[-1]) == key(before[-1]))
+    right_matches = bool(source_after and after and key(source_after[0]) == key(after[0]))
     if left_matches:
         left = before_start + before[-1].end()
     elif not source_before:
@@ -3311,9 +3406,17 @@ def _inline_math_bounds(rendered, left, right, prefix, suffix, root_prefix, sour
 
 def semantic_pdf_field(index, anchor, page, x, y, metrics, source_overrides=None, *, live=False):
     """Find a field containing the PDF point and return its rendered rects and exact TeX span."""
+    metrics = _semantic_page_rows(metrics)
+    page_band = _page_prose_band(metrics)
     hit = min((row for row in metrics if row["x0_bp"] - 2 <= x <= row["x1_bp"] + 2
                and row["y0_bp"] - 2 <= y <= row["y1_bp"] + 2),
-              key=lambda row: abs(row["baseline_y_bp"] - y), default=None)
+              key=lambda row: abs(sum(_prose_band(row, page_band)) / 2 - y), default=None)
+    if hit is None:
+        # An unencoded radical can occupy the gap between two PDF text spans.
+        hit = min((row for row in metrics if row["x0_bp"] - 12 <= x <= row["x1_bp"] + 12
+                   and row["y0_bp"] <= y <= row["y1_bp"]),
+                  key=lambda row: max(row["x0_bp"] - x, x - row["x1_bp"], 0)
+                  + abs(sum(_prose_band(row, page_band)) / 2 - y), default=None)
     if hit is None:
         return None
     path = Path(anchor["file"])
@@ -3322,20 +3425,23 @@ def semantic_pdf_field(index, anchor, page, x, y, metrics, source_overrides=None
     except OSError:
         return None
     offsets = [0, *(m.end() for m in re.finditer("\n", source)), len(source)]
-    first, last = anchor["line_start"], anchor["line_end"]
+    first = anchor["line_start"]
+    last = anchor.get("line_end", first)
     start = offsets[max(0, first - 1)]
     stop = offsets[min(last, len(offsets) - 1)]
     macros = anchor.get("math_macros") or extract_math_macros(source)
     labels = index._get_label_map()
     bib = index._get_bib_map()
 
-    def rect(row, a=0, b=None, band=None):
+    def rect(row, a=0, b=None, band=None, left_edge=None):
         xs = row["char_xs_bp"]
         if b is None:
             left, right = row["x0_bp"], row["x1_bp"]
         else:
             rights = row.get("char_rights_bp")
-            left, right = xs[a], min(xs[b], rights[b - 1]) if rights else xs[b]
+            left, right = xs[a], min(xs[b], max(rights[a:b])) if rights else xs[b]
+            if left_edge is not None:
+                left = left_edge
         top, bottom = band or (row["y0_bp"], row["y1_bp"])
         return [left, top, right - left, bottom - top]
 
@@ -3385,23 +3491,57 @@ def semantic_pdf_field(index, anchor, page, x, y, metrics, source_overrides=None
                      any(abs(row["baseline_y_bp"] - math_row["baseline_y_bp"]) <= 2.5 for math_row in rows)]
         if hit in rows:
             rows.sort(key=lambda row: (round(row["baseline_y_bp"] / 3), row["x0_bp"]))
-            return result("math", "\n".join(row["text"] for row in rows), list(map(rect, rows)), block.span())
+            rects = [rect(row, band=_field_band(row, (other for other in metrics
+                           if row["x0_bp"] < other["x1_bp"] and other["x0_bp"] < row["x1_bp"]), page_band))
+                     for row in rows]
+            return result("math", "\n".join(row["text"] for row in rows), rects, block.span())
 
     # Include nearby lines in the same column so wrapped citations keep both fragments.
-    rendered, offsets_in_pdf = _semantic_rows(metrics, hit, live=live)
+    rendered, offsets_in_pdf, hit_band = _semantic_rows(metrics, hit, page_band, live=live)
 
-    def fragments(a, b, *, glyph_bands=False):
-        return [rect(row, max(0, a - off), min(len(row["text"]), b - off), None if glyph_bands else band)
-                for row, off, band in offsets_in_pdf if a < off + len(row["text"]) and b > off]
+    def fragments(a, b, *, vector_root=False, merge_lines=False, clicked_line=False):
+        rects = []
+        for i, (row, off, band, radicals) in enumerate(offsets_in_pdf):
+            if clicked_line and band is not hit_band:
+                continue
+            part = rendered[max(a, off):min(b, off + len(row["text"]))]
+            if not part.strip():
+                continue
+            left = max(a - off, 0) + len(part) - len(part.lstrip())
+            right = max(a - off, 0) + len(part.rstrip())
+            root_x = radicals.get(left)
+            if vector_root and off + left == a:
+                previous, stop = row, left
+                if not row["text"][:left].strip() and i and offsets_in_pdf[i - 1][2] is band:
+                    previous = offsets_in_pdf[i - 1][0]
+                    stop = len(previous["text"])
+                preceding = len(previous["text"][:stop].rstrip()) - 1
+                if preceding >= 0:
+                    rights = previous.get("char_rights_bp")
+                    edge = rights[preceding] if rights else previous["char_xs_bp"][preceding + 1]
+                    xs = row["char_xs_bp"]
+                    spaces = [xs[j + 1] - xs[j] for j, char in enumerate(row["text"])
+                              if char.isspace() and (previous is not row or not preceding < j < stop) and xs[j + 1] > xs[j]]
+                    space = _median_float(spaces, page_band[0] * 0.22)
+                    root_x = min(xs[left], edge + space)
+            box = rect(row, left, right, band, root_x)
+            if merge_lines and rects and rects[-1][1::2] == box[1::2]:
+                rects[-1][2] = box[0] + box[2] - rects[-1][0]
+            else:
+                rects.append(box)
+        return rects
 
-    def contains(a, b):
+    def contains(a, b, *, vector_root=False):
         # Use the raw glyph row for hit testing, including exponent clicks outside the prose band.
-        for row, off, band in offsets_in_pdf:
-            if a < off + len(row["text"]) and b > off and row["y0_bp"] - 1 <= y <= row["y1_bp"] + 1:
-                rx, _, rw, _ = rect(row, max(0, a - off), min(len(row["text"]), b - off), band)
-                if rx - 1 <= x <= rx + rw + 1:
+        for row, off, band, radicals in offsets_in_pdf:
+            if (band is hit_band and a < off + len(row["text"]) and b > off
+                    and row["y0_bp"] - 1 <= y <= row["y1_bp"] + 1):
+                left = max(0, a - off)
+                rx, _, rw, _ = rect(row, left, min(len(row["text"]), b - off), band, radicals.get(left))
+                if rx <= x < rx + rw:
                     return True
-        return False
+        return vector_root and any(rx <= x <= rx + rw and ry - 1 <= y <= ry + rh + 1
+                                   for rx, ry, rw, rh in fragments(a, b, vector_root=True, clicked_line=True))
 
     # SyncTeX can report an adjacent source line when PDF prose wraps or joins source lines.
     start = offsets[max(0, first - 2)]
@@ -3447,7 +3587,8 @@ def semantic_pdf_field(index, anchor, page, x, y, metrics, source_overrides=None
                 if len(literal) == 1:
                     span = literal[0].span()
             absolute = tuple(start + pos for pos in span) if span else None
-            return result(kind, " ".join(match[0].split()), fragments(*match.span()), absolute)
+            return result(kind, " ".join(match[0].split()),
+                          fragments(*match.span(), merge_lines=kind == "cite" and "\n" in match[0]), absolute)
 
     bare_refs = defaultdict(list)
     for ref in refs:
@@ -3504,18 +3645,42 @@ def semantic_pdf_field(index, anchor, page, x, y, metrics, source_overrides=None
             if bounds is None:
                 continue
             left, right, anchors = bounds
-            if contains(left, right):
+            vector_root = root_prefix is not None and rendered[left:left + 1] not in ("√", "\ufffd")
+            if contains(left, right, vector_root=vector_root):
                 candidates.append((context(a, b, left, right) + 3 * anchors, len(match[0]), left, right, a, b,
-                                   not source_before or not source_after))
+                                   vector_root))
     if candidates:
         best = max(candidates)
-        _, _, left, right, a, b, edge = best
+        _, _, left, right, a, b, vector_root = best
         span = None if any(candidate[:4] == best[:4] and candidate != best for candidate in candidates) else (start + a, start + b)
         selected = rendered[left:right]
         if live and span and r"\sqrt" in snippet[a:b]:
             selected = selected.replace("\ufffd", "√", snippet[a:b].count(r"\sqrt"))
-        return result("math", selected, fragments(left, right, glyph_bands=edge), span)
+        return result("math", selected, fragments(left, right, vector_root=vector_root), span)
     return None
+
+
+def lookup_semantic_pdf_field(index, page, x, y, metrics, *, source_overrides=None, live_word=None,
+                              sync_point=None, context_before="", context_after=""):
+    live = live_word is not None
+    sync_x, sync_y = sync_point if sync_point is not None else (x, y)
+
+    def lookup(hint):
+        anchor = index.inverse(page, sync_x, sync_y, None, hint, source_overrides=source_overrides,
+                               context_before=context_before, context_after=context_after, live_layout=live)
+        field = semantic_pdf_field(index, anchor, page, x, y, metrics, source_overrides, live=live)
+        return anchor, field
+
+    anchor, field = lookup("")
+    if not field or "phrase_span" not in field:
+        # A nearby word can recover an anchor after live reflow. When a field is visible,
+        # use its complete text so a citation year cannot lead to the bibliography.
+        hint = field["selected_text"] if field else live_word
+        if hint:
+            anchored, refined = lookup(hint)
+            if refined and "phrase_span" in refined:
+                anchor, field = anchored, refined
+    return {**anchor, **field} if field else None
 
 
 def _split_margin_lines(lines, pw, ph, body_x0, body_x1):
@@ -3667,10 +3832,11 @@ def _extract_pdf_lines_fast(pdf_bytes: bytes, page_num: int, *, keep_math_glyphs
                 continue
         merged.append(ln)
 
-    if keep_math_glyphs:
-        return merged, margin_lines, pw, ph, body_x0, body_x1
+    return (merged if keep_math_glyphs else _without_math_stubs(merged)), margin_lines, pw, ph, body_x0, body_x1
 
-    # Drop/absorb tiny floating inline math glyph stubs (e.g. TeX \sqrt radical '√' floating above its host line)
+
+def _without_math_stubs(merged):
+    # The prose editor skips tiny inline math stubs (such as a separate radical above its host line).
     cleaned: list[dict] = []
     n_merged = len(merged)
     for idx, ln in enumerate(merged):
@@ -3701,7 +3867,7 @@ def _extract_pdf_lines_fast(pdf_bytes: bytes, page_num: int, *, keep_math_glyphs
                 continue
         cleaned.append(ln)
 
-    return cleaned, margin_lines, pw, ph, body_x0, body_x1
+    return cleaned
 
 
 def _find_enclosing_scoped_command(full_text: str, line_start_off: int, line_end_off: int, word: str,
@@ -4171,7 +4337,8 @@ def resolve_paragraph_edit_anchor(
 ) -> dict:
     """Resolve a single PDF click into a paragraph-level Word-like in-place editing anchor (< 50 ms)."""
     if live_lines is None:
-        prose_lines, margin_lines, _, _, body_x0, body_x1 = _extract_pdf_lines_fast(snapshot.pdf, page)
+        rows, margin_lines, _, _, body_x0, body_x1 = _extract_pdf_lines_fast(snapshot.pdf, page, keep_math_glyphs=True)
+        prose_lines = _without_math_stubs(rows)
     else:
         pw, ph = snapshot.page_sizes[page - 1]
         lines = [_turbo_line(line) for line in live_lines if line["text"].strip()]
@@ -4264,11 +4431,32 @@ def resolve_paragraph_edit_anchor(
         inferred_word, char_in_line = _word_at_x(clicked_line, x_bp)
     query_word = (inferred_word if live_lines is not None else "") or (clicked_word or "").strip() or inferred_word
 
-    # 3. SyncTeX inverse lookup
-    inv = snapshot.index.inverse(page, x_bp, y_bp, None, query_word,
-                                 source_overrides=source_overrides, live_layout=live_lines is not None)
     root = Path(project_root).resolve()
     main_path = Path(main_tex_path).resolve()
+    if not source_window and not running_title:
+        metrics = live_lines
+        if metrics is None:
+            metrics = [pdf_line_metric(row, semantic=True) for row in rows]
+        field = lookup_semantic_pdf_field(snapshot.index, page, x_bp, y_bp, metrics, source_overrides=source_overrides,
+                                          live_word=query_word if live_lines is not None else None)
+        if field and field.get("direct_editable") and field.get("phrase_span"):
+            field_file = Path(field["file"]).resolve()
+            if field_file.is_relative_to(root) and field_file.suffix.lower() in (".tex", ".ltx") and is_content_source(field_file):
+                raw = _source_bytes(field_file, source_overrides)
+                source = decode_source(raw)[0]
+                a, b = field["phrase_span"]
+                rects = field["rects_bp"]
+                return {**field, "block_kind": "math" if field.get("is_math") else "prose", "file": str(field_file),
+                        "line": source.count("\n", 0, a) + 1, "edit_span": [a, b],
+                        "byte_span": field.get("phrase_byte_span"), "tex_snippet": field["phrase_tex"],
+                        "source_sha256": hashlib.sha256(raw).hexdigest(),
+                        "paragraph_box_bp": [min(rx for rx, _, _, _ in rects), min(ry for _, ry, _, _ in rects),
+                                             max(rx + rw for rx, _, rw, _ in rects), max(ry + rh for _, ry, _, rh in rects)],
+                        **({"line_ending": "\r\n"} if "\r\n" in source else {})}
+
+    # 3. Resolve the prose or structural source span using the clicked word as a hint.
+    inv = snapshot.index.inverse(page, x_bp, y_bp, None, query_word,
+                                 source_overrides=source_overrides, live_layout=live_lines is not None)
     raw_file = Path(inv["file"]).resolve()
     target_file = raw_file if (not running_title and raw_file.is_relative_to(root) and raw_file.is_file()) else main_path
 
@@ -4404,25 +4592,6 @@ def resolve_paragraph_edit_anchor(
 
     para_start, para_end = span_start, span_end
     tex_snippet = full_text[span_start:span_end]
-    if not source_window and block_kind == "prose" and ("$" in tex_snippet or r"\(" in tex_snippet):
-        metrics = live_lines
-        if metrics is None:
-            rows, _, *_ = _extract_pdf_lines_fast(snapshot.pdf, page, keep_math_glyphs=True)
-            metrics = [pdf_line_metric(row, semantic=True) for row in rows]
-        field = semantic_pdf_field(snapshot.index, {**inv, "file": str(target_file),
-            "line_start": line_no, "line_end": line_no, "editable": True},
-            page, x_bp, y_bp, metrics, source_overrides, live=live_lines is not None)
-        if field and field.get("is_math") and field["math_delim"] in (["$", "$"], [r"\(", r"\)"]):
-            a, b = field["phrase_span"]
-            if span_start <= a < b <= span_end:
-                rects = field["rects_bp"]
-                return {**field, "block_kind": "math", "file": str(target_file),
-                        "line": full_text.count("\n", 0, a) + 1, "edit_span": [a, b],
-                        "byte_span": field.get("phrase_byte_span"), "tex_snippet": field["phrase_tex"],
-                        "source_sha256": source_sha256, "math_macros": inv.get("math_macros", {}),
-                        "paragraph_box_bp": [min(rx for rx, _, _, _ in rects), min(ry for _, ry, _, _ in rects),
-                                             max(rx + rw for rx, _, rw, _ in rects), max(ry + rh for _, ry, _, rh in rects)],
-                        **({"line_ending": "\r\n"} if "\r\n" in full_text else {})}
     if block_kind == "cell":
         # PyMuPDF sometimes emits several adjacent cells as one line.
         plain = plain_text(tex_snippet, strip_numbers=False).strip()
@@ -4637,6 +4806,7 @@ def resolve_paragraph_edit_anchor(
             first_line_indent_bp = 0.0
 
     pdf_lines = [pdf_line_metric(ln) for ln in para_lines]
+    median_line_h_bp, _ = _page_prose_band([pdf_line_metric(ln) for ln in prose_lines])
     paragraph_box_bp = [round(px0, 2), round(py0, 2), round(px1, 2), round(py1, 2)]
     last_ln_w = max(0.0, para_lines[-1]["bbox"][2] - para_lines[-1]["bbox"][0])
     last_line_width_ratio = round(max(0.0, min(1.0, last_ln_w / max(1.0, px1 - px0))), 3)
@@ -4685,6 +4855,7 @@ def resolve_paragraph_edit_anchor(
         "paragraph_box_bp": paragraph_box_bp,
         "font_size_bp": font_size_bp,
         "line_height_bp": line_height_bp,
+        "median_line_h_bp": median_line_h_bp,
         "first_baseline_y_bp": first_baseline_y_bp,
         "font_ascent_bp": font_ascent_bp,
         "line_count": line_count,

@@ -1,7 +1,7 @@
 """Persistent WSL2 TeXpresso preview sessions. Project files are read-only here."""
 
 import base64
-from collections import deque
+from collections import Counter, deque
 import hashlib
 import inspect
 import json
@@ -258,11 +258,23 @@ def _page_index(page):
 
 
 def normalize_text_lines(lines):
-    return [pdf_line_metric({
-        "text": line["text"], "bbox": (line["x0"], line["y0"], line["x1"], line["y1"]),
-        "baseline_y": line["baseline_y"],
-        "char_boxes": [(char["c"], char["x0"], char["x1"]) for char in line["chars"]],
-    }) for line in lines]
+    metrics = []
+    for line in lines:
+        glyphs = line["chars"]
+        chars = [chr(glyph["c"]) if isinstance(glyph["c"], int) else glyph["c"] for glyph in glyphs]
+        text = "".join(chars)
+        # Build text and all its edges from the same glyph stream. The line's
+        # separately supplied text may differ in spaces or ligature expansion.
+        boxes = [(char, glyph["x0"], glyph["x1"]) for char, glyph in zip(chars, glyphs)]
+        info = {"text": text, "bbox": (line["x0"], line["y0"], line["x1"], line["y1"]),
+                "baseline_y": line["baseline_y"], "char_boxes": boxes}
+        bands = Counter((round(glyph["y0"], 2), round(glyph["y1"], 2))
+                        for word in re.finditer(r"[^\W\d_]{2,}", text)
+                        for glyph in glyphs[word.start():word.end()] if "y0" in glyph and "y1" in glyph)
+        if bands:
+            info["text_band_bp"] = list(bands.most_common(1)[0][0])
+        metrics.append(pdf_line_metric(info, semantic=True))
+    return metrics
 
 
 def _primer_pair(directory, stem):
