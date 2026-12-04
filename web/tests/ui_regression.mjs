@@ -1416,7 +1416,7 @@ test("text and box selections fly into the left Agent Queue and edited instructi
     assert.equal(trayBox.height, 36, "the frosted-glass orb keeps the 36px circle");
     assert.equal(trayBox.width, 36);
     assert.match(await tray.locator("svg path").first().getAttribute("d"), /^M12 2\.5C12\.55 8\.1/, "the Gemini four-pointed star outline");
-    assert.match(await tray.evaluate(node => getComputedStyle(node, "::before").backgroundImage), /conic-gradient/, "the rainbow neon ring sits behind the button");
+    assert.equal(await tray.evaluate(node => getComputedStyle(node, "::before").content), "none", "no rainbow ring around the button");
     assert.equal(await tray.locator("[data-jar-firefly]").count(), 0, "an empty orb holds no fireflies");
 
     for (const [i, [start, end, comment]] of [
@@ -1443,6 +1443,8 @@ test("text and box selections fly into the left Agent Queue and edited instructi
       await orb.first().waitFor({ state: "detached" });
       await badge.filter({ hasText: new RegExp(`^${i + 1}$`) }).waitFor();
       assert.equal(await tray.locator("[data-jar-firefly]").count(), i + 1, "each queued item adds a drifting firefly");
+      const depth = await tray.locator("[data-jar-firefly]").first().evaluate(node => getComputedStyle(node).animationName);
+      assert.match(depth, /jar-depth/, "fireflies cycle near and far in depth");
     }
     assert.equal(await drawer.count(), 0);
     assert.equal(mock.annotations[0].crop_box_bp, undefined);
