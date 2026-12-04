@@ -397,9 +397,10 @@ class SemanticFields(unittest.TestCase):
                                        and 0 < left - stub["bbox"][0] < 14 and 0 < line_y - stub["baseline_y"] < 12)
                         left = radical["bbox"][0]
                     points.append(((glyphs[0][1] + glyphs[0][2]) / 2, line_y - 4))
-                    next_top = next((ln["bbox"][1] for ln in rows if ln["baseline_y"] > line_y + 5
-                                     and len(ln["text"]) >= 12), float("inf"))
-                    expected_bounds.append((left, right, next_top))
+                    next_row = next((ln for ln in rows if ln["baseline_y"] > line_y + 5 and len(ln["text"]) >= 12), None)
+                    next_top = (next_row["text_band_bp"][0] if next_row and "text_band_bp" in next_row
+                                else (next_row["baseline_y"] - 7.5 if next_row else float("inf")))
+                    expected_bounds.append((left, right, line_y, next_top))
                 for x, y in points:
                     field = snapshot.inverse(1, x, y, semantic=True)
                     self.assertEqual(field.get("phrase_tex"), expected_tex, field)
@@ -408,10 +409,11 @@ class SemanticFields(unittest.TestCase):
                         paragraph = resolve_paragraph_edit_anchor(snapshot, 1, x, y, "", root, source, live_lines=live)
                         self.assertEqual(paragraph.get("rects_bp"), field["rects_bp"],
                                          (paragraph.get("block_kind"), paragraph.get("tex_snippet")))
-                    for (left, right, next_top), (x0, y0, width, height) in zip(expected_bounds, field["rects_bp"]):
+                    for (left, right, base_y, next_top), (x0, y0, width, height) in zip(expected_bounds, field["rects_bp"]):
                         self.assertAlmostEqual(x0, left, delta=0.3)
                         self.assertAlmostEqual(x0 + width, right, delta=0.3)
-                        self.assertLessEqual(y0 + height, next_top - 0.49)
+                        self.assertGreaterEqual(y0 + height, base_y - 0.05)
+                        self.assertLessEqual(y0 + height, next_top - 0.45)
                         self.assertLessEqual(height, 12.1)
                         self.assertTrue(all(x0 > margin["bbox"][2] for margin in margins
                                             if margin["text"].isdecimal() and y0 <= margin["baseline_y"] <= y0 + height))

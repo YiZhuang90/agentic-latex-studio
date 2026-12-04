@@ -3212,8 +3212,6 @@ def _field_band(row, following, page_band):
         next_top = _prose_band(next_row, page_band)[0]
         if next_top > top and next_row["baseline_y_bp"] - row["baseline_y_bp"] > 5:
             bottom = min(bottom, next_top - 0.5)
-            if next_row["y0_bp"] > top:
-                bottom = min(bottom, next_row["y0_bp"] - 0.5)
     return top, max(top, bottom)
 
 
