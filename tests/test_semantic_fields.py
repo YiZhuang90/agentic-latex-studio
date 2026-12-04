@@ -435,6 +435,34 @@ class SemanticFields(unittest.TestCase):
                 self.assertTrue(clicked["direct_editable"], clicked)
                 self.assertEqual(tuple(clicked[k] for k in keys), expected)
 
+    def test_demoted_heading_with_label_round_trips_to_a_clean_promote(self):
+        index = SyncIndex(self.source, self.source.parent / "unused.synctex.gz")
+        label = r"\label{sec:facility}"
+        original = "\\section{Experimental method}\n\\subsection{Facility}" + label + "\nBody prose.\n"
+        demoted = "\\section{Experimental method}\nFacility" + label + "\nBody prose.\n"
+        for source, line in ((original, 2), (demoted, 2), (demoted.replace("\n", "\r\n"), 2)):
+            with self.subTest(heading=source.startswith("\\section") and "\\subsection" in source):
+                self.source.write_bytes(source.encode())
+                index.by_page[1] = [(1, str(self.source), line, (40, 90, 80, 13), "h")]
+                result = index.inverse(1, 70, 97, selected_text="Facility")
+                self.assertTrue(result["direct_editable"], result)
+                self.assertEqual(result["phrase_tex"], "Facility")
+                self.assertEqual(source[slice(*result["phrase_span"])], "Facility")
+                self.assertEqual(result["attached_label"]["tex"], label)
+                self.assertEqual(result["attached_label"]["keys"], ["sec:facility"])
+                a, b = result["attached_label"]["span"]
+                self.assertEqual(source[a:b], label)
+                if "\\subsection" in source:
+                    self.assertEqual(result["heading_level"], 2)
+                    self.assertEqual(result["heading"]["tex"], r"\subsection{Facility}")
+                else:
+                    # Demoted body text still knows the section above it, so H2 is a legal promote target.
+                    self.assertEqual((result["heading_level"], result["preceding_heading_level"]), (0, 1))
+                    start, end = result["phrase_span"]
+                    promoted = source[:start] + r"\subsection{Facility}" + source[end:]
+                    self.assertIn(r"\subsection{Facility}" + label, promoted)
+                    self.assertNotIn("{Facility" + label, promoted)
+
     def test_facility_phrase_keeps_outer_heading_command_and_excludes_label(self):
         index = SyncIndex(self.source, self.source.parent / "unused.synctex.gz")
         prefix = "\\section{Methods}\r\n"

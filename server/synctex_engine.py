@@ -3019,6 +3019,29 @@ _HEADING_LEVELS = {"section": 1, "subsection": 2, "subsubsection": 3}
 _HEADING_LABELS_RE = re.compile(r"\s*(?:\\label\s*\{[^{}]*\}\s*)*")
 
 
+_LABEL_RUN_RE = re.compile(r"(?:[ \t]*\\label\s*\{[^{}]*\})+")
+_LABEL_TAIL_RE = re.compile(r"(?:[ \t]*\\label\s*\{[^{}]*\})+[ \t]*$")
+
+
+def _attached_label(source, start, end, heading_last=None):
+    """Return the \\label{...} run attached to a heading or a plain-prose heading candidate.
+
+    So Facility\\label{sec:facility} (a demoted \\subsection) exposes the clean editable text and
+    its label, letting a promote wrap only "Facility" and keep the label outside the braces.
+    """
+    if heading_last is not None:
+        match = _LABEL_RUN_RE.match(source, heading_last)
+    else:
+        tail = _LABEL_TAIL_RE.search(source, start, end)
+        match = tail if tail and tail.start() > start else _LABEL_RUN_RE.match(source, end)
+    if not match or match.end() <= match.start():
+        return None
+    first = match.start() + (len(match.group(0)) - len(match.group(0).lstrip()))
+    text = source[first:match.end()].rstrip()
+    keys = re.findall(r"\\label\s*\{([^{}]*)\}", text)
+    return {"tex": text, "span": [first, first + len(text)], "keys": keys} if keys else None
+
+
 def _heading_context(source, start, end, selected_text=""):
     masked = _without_comments(source)
     start += len(masked[start:end]) - len(masked[start:end].lstrip())
@@ -3056,6 +3079,11 @@ def _heading_context(source, start, end, selected_text=""):
         level, first, last, body, command = current
         out.update(heading_level=level,
                    heading={"command": command, "span": [first, last], "tex": source[first:last], "body": body})
+        label = _attached_label(masked, first, end, last)
+    else:
+        label = _attached_label(masked, start, end)
+    if label:
+        out["attached_label"] = label
     return out
 
 

@@ -103,7 +103,12 @@ export function headingEdit(anchor: Anchor, level: HeadingLevel): DirectEditSave
   }
   if (anchor.heading_level) return;
   const phrase = anchor.phrase_tex ?? anchor.tex_snippet;
-  if (command && phrase.trim()) return { replacement: phrase.replace(/\S[\s\S]*\S|\S/, text => `\\${command}{${text}}`) };
+  if (!command) return;
+  // Keep trailing \label{...} outside the heading braces: `Facility\label{x}` -> `\subsection{Facility}\label{x}`.
+  const labels = phrase.match(/(?:\s*\\label\s*\{[^{}]*\})+\s*$/)?.[0] ?? "";
+  const prose = labels ? phrase.slice(0, phrase.length - labels.length) : phrase;
+  if (!prose.trim()) return;
+  return { replacement: prose.replace(/\S[\s\S]*\S|\S/, text => `\\${command}{${text}}`) + labels };
 }
 
 function headingTarget(anchor: Anchor): Anchor["heading"] {

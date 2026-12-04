@@ -5,6 +5,8 @@ import { cn } from "../../lib/utils";
 interface ResizableHandleProps {
   /** "vertical" splits left/right (width adjustable); "horizontal" splits top/bottom (height adjustable). */
   orientation: "vertical" | "horizontal";
+  /** Side the drawer is docked on; a left drawer grows when the handle moves right. Defaults to right/bottom. */
+  edge?: "left" | "right";
   value: number;
   min: number;
   max: number;
@@ -15,6 +17,7 @@ interface ResizableHandleProps {
 
 export function ResizableHandle({
   orientation,
+  edge = "right",
   value,
   min,
   max,
@@ -44,7 +47,7 @@ export function ResizableHandle({
     if (!dragging) return;
     const current = isVertical ? event.clientX : event.clientY;
     // Drawer sits on the right (vertical) or bottom (horizontal), so moving left/up grows the drawer.
-    const delta = startPos.current - current;
+    const delta = edge === "left" ? current - startPos.current : startPos.current - current;
     onChange(clamp(startVal.current + delta));
   }
 
@@ -60,10 +63,10 @@ export function ResizableHandle({
 
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     const step = event.shiftKey ? 48 : 16;
-    if (isVertical && event.key === "ArrowLeft") {
+    if (isVertical && event.key === (edge === "left" ? "ArrowRight" : "ArrowLeft")) {
       event.preventDefault();
       onChange(clamp(value + step));
-    } else if (isVertical && event.key === "ArrowRight") {
+    } else if (isVertical && event.key === (edge === "left" ? "ArrowLeft" : "ArrowRight")) {
       event.preventDefault();
       onChange(clamp(value - step));
     } else if (!isVertical && event.key === "ArrowUp") {

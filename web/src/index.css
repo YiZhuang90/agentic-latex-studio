@@ -171,13 +171,20 @@
 .agent-queue-orb {
   position: fixed;
   z-index: 50;
-  width: 9px;
-  height: 9px;
-  margin: -4.5px 0 0 -4.5px;
+  width: 16px;
+  height: 16px;
+  margin: -8px 0 0 -8px;
   border-radius: 50%;
   pointer-events: none;
+  background: radial-gradient(circle, #f2fffa 0%, color-mix(in srgb, var(--brand) 55%, #ffffff) 38%, var(--brand) 100%);
+  box-shadow: 0 0 18px var(--brand), 0 0 38px var(--brand);
+}
+.agent-queue-orb-trail {
+  width: 12px;
+  height: 12px;
+  margin: -6px 0 0 -6px;
   background: var(--brand);
-  box-shadow: 0 0 12px var(--brand), 0 0 24px color-mix(in srgb, var(--brand) 50%, transparent);
+  box-shadow: 0 0 14px var(--brand);
 }
 
 @keyframes agent-queue-enter {
@@ -207,4 +214,29 @@
 .pdf-text-layer ::selection {
   background: rgba(16, 185, 129, 0.24);
   color: transparent;
+}
+
+/* Glass jar Agent Queue: fireflies drift and twinkle inside while items are queued. */
+
+.agent-jar-glass { background: radial-gradient(circle at 28% 22%, rgba(255,255,255,.28), transparent 52%); }
+.agent-jar[data-held] .agent-jar-glass { box-shadow: inset 0 0 12px color-mix(in srgb, var(--brand) 45%, transparent); }
+.agent-jar-firefly {
+  position: absolute;
+  width: 5px;
+  height: 5px;
+  margin: -2.5px 0 0 -2.5px;
+  border-radius: 50%;
+  pointer-events: none;
+  background: radial-gradient(circle, #fffbe0 0%, #f6d96b 45%, var(--brand) 100%);
+  box-shadow: 0 0 6px #f6d96b, 0 0 10px var(--brand);
+  animation: jar-drift 5.2s ease-in-out infinite alternate, jar-twinkle 1.7s ease-in-out infinite;
+}
+@keyframes jar-drift {
+  from { transform: translate(0, 0); }
+  50% { transform: translate(var(--dx), calc(var(--dy) * -0.6)); }
+  to { transform: translate(calc(var(--dx) * -0.7), var(--dy)); }
+}
+@keyframes jar-twinkle {
+  0%, 100% { opacity: .95; }
+  50% { opacity: .45; }
 }

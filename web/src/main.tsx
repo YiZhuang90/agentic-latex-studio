@@ -144,9 +144,9 @@ const toolbarTabActive = "bg-background text-brand shadow-xs ring-1 ring-brand/3
 const toolbarTabInactive = "text-muted-foreground hover:text-foreground";
 const turboPageKey = (path: string, page: number) => `${path}:${page}`;
 
-// Typing frames skip text, render at 108 DPI, and crop to the edited band once the page shows a Turbo base.
-// 250 ms after the last keystroke a 144 DPI full-page frame with text_lines settles the page.
-const TURBO_TYPING_DPI = 108;
+// Typing frames skip text, render at the same 144 DPI as resting pages, and crop to the edited band once the page
+// shows a Turbo base. 250 ms after the last keystroke a full-page frame with text_lines settles the page.
+const TURBO_TYPING_DPI = 144;
 const TURBO_SETTLE_DPI = 144;
 const TURBO_SETTLE_MS = 250;
 const TURBO_BAND_PAD_BP = 48;
@@ -237,6 +237,8 @@ const unresolved = (entry: Annotation) => entry.status !== "resolved" && !entry.
 const annotationComment = (entry: Annotation, fallback = "") =>
   (entry.author ? "[PDF · " + entry.author + "] " : "") + ((entry.comment ?? entry.instruction) || fallback);
 
+const AGENT_ORB_MS = 950;
+
 async function flyToAgentTray(origin: DOMRect, tray: HTMLButtonElement | null) {
   if (!tray || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
   const target = tray.getBoundingClientRect();
@@ -244,30 +246,48 @@ async function flyToAgentTray(origin: DOMRect, tray: HTMLButtonElement | null) {
   const y = origin.top + origin.height / 2;
   const dx = target.left + target.width / 2 - x;
   const dy = target.top + target.height / 2 - y;
-  const lift = Math.min(110, Math.hypot(dx, dy) * 0.32);
-  const orb = document.createElement("span");
-  orb.dataset.agentOrb = "";
-  orb.className = "agent-queue-orb";
-  orb.setAttribute("aria-hidden", "true");
-  orb.style.left = `${x}px`;
-  orb.style.top = `${y}px`;
-  document.body.append(orb);
+  const lift = Math.min(170, Math.hypot(dx, dy) * 0.42);
+  const spawn = (className: string) => {
+    const el = document.createElement("span");
+    el.dataset.agentOrb = "";
+    el.className = className;
+    el.setAttribute("aria-hidden", "true");
+    el.style.left = `${x}px`;
+    el.style.top = `${y}px`;
+    document.body.append(el);
+    return el;
+  };
+  const orb = spawn("agent-queue-orb");
+  const trails = [0.07, 0.14, 0.21, 0.28].map((lag, i) => {
+    const el = spawn("agent-queue-orb agent-queue-orb-trail");
+    el.style.opacity = String(0.6 - i * 0.13);
+    return { el, lag };
+  });
+  const arc = (lag: number, endScale: number) => Array.from({ length: 25 }, (_, i) => {
+    const t = Math.max(0, i / 24 - lag) / (1 - lag);
+    // A gentle firefly flutter: a small sine wobble that fades out on arrival.
+    const flutter = Math.sin(t * Math.PI * 5) * 9 * (1 - t);
+    return { transform: `translate3d(${dx * t + flutter}px, ${dy * t - 2 * lift * t * (1 - t) + flutter * 0.6}px, 0) scale(${1 - (1 - endScale) * t})`, opacity: 0.78 + 0.22 * Math.sin(t * Math.PI * 9) };
+  });
+  const options = { duration: AGENT_ORB_MS, easing: "cubic-bezier(.3,0,.25,1)", fill: "forwards" as const };
   try {
-    const frames = Array.from({ length: 13 }, (_, i) => {
-      const t = i / 12;
-      return { transform: `translate3d(${dx * t}px, ${dy * t - 2 * lift * t * (1 - t)}px, 0) scale(${1 - 0.45 * t})` };
-    });
-    await orb.animate(frames, { duration: 420, easing: "cubic-bezier(.35,0,.2,1)" }).finished;
+    await Promise.all([
+      orb.animate(arc(0, 0.55), options).finished,
+      ...trails.map(({ el, lag }) => el.animate(arc(lag, 0.3), options).finished),
+    ]);
   } catch {
     return;
   } finally {
     orb.remove();
+    trails.forEach(({ el }) => el.remove());
   }
-  if (tray.isConnected) tray.animate([
-    { scale: "1", boxShadow: "0 0 0 0 var(--brand-soft)" },
-    { scale: "1.18", boxShadow: "0 0 0 5px var(--brand-soft), 0 0 16px var(--brand)" },
-    { scale: "1", boxShadow: "0 0 0 9px transparent" },
-  ], { duration: 220, easing: "ease-out" });
+  if (tray.isConnected) {
+    tray.animate([
+      { scale: "1", filter: "drop-shadow(0 0 0 var(--brand))" },
+      { scale: "1.16", filter: "drop-shadow(0 0 10px var(--brand))" },
+      { scale: "1", filter: "drop-shadow(0 0 0 transparent)" },
+    ], { duration: 360, easing: "ease-out" });
+  }
 }
 
 function cleanPathInput(raw: string): string {
@@ -575,6 +595,13 @@ function Studio() {
   }>(null);
   const [drawer, setDrawer] = useState(false);
   const [drawerWidth, setDrawerWidth] = useState(336);
+  const [queueWidth, setQueueWidthState] = useState(() => {
+    try { const saved = Number(window.localStorage.getItem("agentic-latex-studio-queue-width")); return saved >= 260 && saved <= 560 ? saved : 340; } catch { return 340; }
+  });
+  const setQueueWidth = (next: number) => {
+    setQueueWidthState(next);
+    try { window.localStorage.setItem("agentic-latex-studio-queue-width", String(next)); } catch { /* ignore */ }
+  };
   const [drawerHeight, setDrawerHeight] = useState(260);
   const [isSideLayout, setIsSideLayout] = useState(() => window.matchMedia("(min-width: 850px)").matches);
   const [bodySize, setBodySize] = useState({ width: 960, height: 640 });
@@ -1814,7 +1841,8 @@ function Studio() {
         if (!band) return { ...prev, [key]: { image, strips: [], words } };
         if (!previous) return prev;
         return { ...prev, [key]: { ...previous, words,
-          strips: [...previous.strips, { image, band, pageHeightBp: frame.page_height_bp! }] } };
+          strips: [...previous.strips, { image, band, pageHeightBp: frame.page_height_bp!,
+            bandPx: frame.band_px ?? undefined, pagePx: frame.page_px ?? undefined }] } };
       });
       onPaint?.();
       return true;
@@ -1824,8 +1852,29 @@ function Studio() {
     }
   }
 
-  function applyHistory(action: "undo" | "redo", stageA: boolean) {
-    const active = latest.current?.active_doc;
+  /** After a structural edit on page `after`, later pages renumber: refresh the nearby ones with fresh Instant Engine frames. */
+  async function refreshPagesAfter(document: string, after: number, file: string) {
+    const total = latest.current?.active_doc?.page_count ?? 0;
+    const last = Math.min(total, Math.max(after + 3, page + 1));
+    for (let target = after + 1; target <= last; target++) {
+      const seq = markTurboEdit(document, target);
+      let frame: TurboEditFrameResponse;
+      try {
+        frame = await scheduler.call<TurboEditFrameResponse>(tool.action, {
+          action: "turbo_render_page", tex_path: document, file, page: target, dpi: TURBO_SETTLE_DPI, include_text: true,
+        });
+      } catch {
+        frame = { ok: false };
+      }
+      if (frame.ok) await presentTurbo(document, target, seq, frame);
+      else {
+        const key = turboPageKey(document, target);
+        if (turboPageSeq.current.get(key) === seq) turboPageSeq.current.delete(key);
+      }
+    }
+  }
+
+  function applyHistory(action: "undo" | "redo", stageA: boolean) {    const active = latest.current?.active_doc;
     if (!active || operation.current) return;
     const target = page;
     const size = active.page_sizes_bp?.[target - 1];
@@ -2109,6 +2158,7 @@ function Studio() {
     overrideSpan?: [number, number],
     overrideOriginal?: string,
     headingWarning?: string,
+    structural = false,
   ) {
     const anchor = current.anchor;
     const targetSpan = overrideSpan ?? anchor?.phrase_span ?? anchor?.edit_span;
@@ -2128,8 +2178,11 @@ function Studio() {
       queueTurbo(async () => {
         const edit = bytes ? { byte_offset: bytes[0], delete_len: bytes[1] - bytes[0] } : { char_span: targetSpan };
         const frame = await requestTurbo(current.document, current.page, anchor.file, anchor.source_sha256, { ...edit, insert_text: replacement });
-        if (frame.ok) presentTurbo(current.document, current.page, seq, frame);
-        else {
+        if (frame.ok) {
+          void presentTurbo(current.document, current.page, seq, frame);
+          const after = frame.invalidate_after_page ?? (structural || frame.structural_change ? current.page : null);
+          if (after != null) void refreshPagesAfter(current.document, after, anchor.file);
+        } else {
           const key = turboPageKey(current.document, current.page);
           if (turboPageSeq.current.get(key) === seq) turboPageSeq.current.delete(key);
           if (!frame.edit_applied) await persistTurboFallback(current.document, current.page, anchor.file, targetSpan, anchor.source_sha256, originSnippet, replacement);
@@ -2177,7 +2230,7 @@ function Studio() {
     if (!edit) return;
     const warning = anchor.has_child_headings && (level === "body" || headingLevels.indexOf(level) > headingDepth(anchor));
     saveDirectEdit(current, edit.replacement, edit.overrideSpan, edit.overrideOriginal,
-      warning ? t("已调整标题层级，请注意下方子标题编号变化") : undefined);
+      warning ? t("已调整标题层级，请注意下方子标题编号变化") : undefined, true);
   }
 
   function typeReplaceFromSelection(current: NonNullable<typeof grounded>, char: string) {
@@ -2325,6 +2378,8 @@ function Studio() {
   const maxDrawerWidth = Math.max(220, Math.min(680, Math.floor(bodySize.width * 0.65)));
   const maxDrawerHeight = Math.max(150, Math.floor(bodySize.height * 0.72));
   const effectiveDrawerWidth = Math.min(Math.max(drawerWidth, 200), maxDrawerWidth);
+  const maxQueueWidth = Math.max(260, Math.min(560, Math.floor(bodySize.width * 0.5)));
+  const effectiveQueueWidth = Math.min(Math.max(queueWidth, 260), maxQueueWidth);
   const effectiveDrawerHeight = Math.min(Math.max(drawerHeight, 130), maxDrawerHeight);
   const overfullBoxes = diagnostics?.overfull_boxes.filter(item => item.excess_pt > 2) ?? [];
   const allWarnings: WarningItem[] = diagnostics?.warnings ?? [];
@@ -3447,6 +3502,77 @@ function Studio() {
       )}
 
       <div ref={bodyFrame} className="flex min-h-0 flex-1 flex-col min-[850px]:flex-row">
+          {agentQueueOpen && doc && (
+            <aside ref={agentQueuePanel} id="agent-queue" role="complementary" tabIndex={-1} aria-label={t("待发送给 Agent")}
+              style={isSideLayout ? { width: effectiveQueueWidth } : { height: 240 }}
+className="agent-queue-panel flex shrink-0 flex-col overflow-hidden bg-card"
+              onKeyDown={event => {
+                if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+                  event.stopPropagation();
+                  setAgentQueueOpen(false);
+                  agentTray.current?.focus();
+                }
+              }}>
+              <header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-3 py-2">
+                <h2 className="text-sm font-semibold">{t("待发送给 Agent")}</h2>
+                <Badge variant="accent" className="tabular-nums">{pending.length}</Badge>
+                <Button size="sm" variant="outline" className="ml-auto" disabled={working || !doc.build_id} onClick={importPdfAnnotations}>
+                  <FolderOpen />{t("导入 PDF")}
+                </Button>
+                <Button size="icon" variant="ghost" className="size-7" aria-label={t("关闭")} onClick={() => {
+                  setAgentQueueOpen(false);
+                  agentTray.current?.focus();
+                }}><X /></Button>
+              </header>
+              <div className="min-h-0 flex-1 space-y-2 overflow-auto p-3">
+                {!pending.length && <p className="py-4 text-center text-xs text-muted-foreground">{t("在 PDF 中选择文字或框选区域，即可添加批注。")}</p>}
+                {pending.map(entry => (
+                  <Card key={entry.id}>
+                    <CardContent className="space-y-2 p-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <Badge variant="accent" className="tabular-nums">
+                          {t("第 {page} 页", "Page {page}").replace("{page}", String(entry.page ?? entry.pdf_page ?? "–"))}
+                        </Badge>
+                        <div className="flex gap-1">
+                          <Button variant="ghost" size="sm" disabled={working || !doc.build_id || (!entry.page && !entry.line && !entry.line_start && !entry.selected_text)}
+                            onClick={() => jumpToAnnotation(entry)}>{t("跳转")}</Button>
+                          <Button variant="danger" size="sm" disabled={working}
+                            onClick={() => mutate("update", doc.tex_path, { status: "resolved", resolved: true }, entry.id)}>{t("移除")}</Button>
+                        </div>
+                      </div>
+                      <blockquote className="line-clamp-3 whitespace-pre-wrap break-words rounded border-l-2 border-brand/40 bg-muted px-2 py-1.5 text-xs text-muted-foreground">
+                        {entry.selected_text || t("PDF 区域")}
+                      </blockquote>
+                      {entry.author && <p className="truncate text-xs text-muted-foreground">{entry.author}</p>}
+                      <Textarea aria-label={t("修改要求", "Revision instruction")} rows={2} disabled={working}
+                        className="min-h-14" defaultValue={queueEdits.current.get(entry.id)?.comment ?? entry.comment ?? entry.instruction ?? ""}
+                        onChange={event => editQueueInstruction(doc.tex_path, entry.id, event.target.value)} />
+                    </CardContent>
+                  </Card>
+                ))}
+              </div>
+              <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-border p-3">
+                <Button variant="ghost" size="sm" disabled={working || !pending.length} onClick={() => void run(t("保存批注失败"), async () => {
+                  await saveQueueInstructions();
+                  for (const entry of pending) await persistAnnotation("update", doc.tex_path, { status: "resolved", resolved: true }, entry.id);
+                })}>{t("清空")}</Button>
+                <Button variant="brand" size="sm" disabled={working || !capabilities.message || !pending.length}
+                  onClick={() => sendQueue(doc.tex_path)}>{t("发送给 Agent（{count} 条）").replace("{count}", String(pending.length))}</Button>
+              </footer>
+            </aside>
+          )}
+          {agentQueueOpen && doc && (
+            <ResizableHandle
+              edge="left"
+              orientation={isSideLayout ? "vertical" : "horizontal"}
+              value={effectiveQueueWidth}
+              min={260}
+              max={maxQueueWidth}
+              defaultValue={340}
+              onChange={setQueueWidth}
+              label={t("调整队列宽度（双击重置）", "Resize queue width (double-click to reset)")}
+            />
+          )}
         <div className="@container relative flex min-h-0 min-w-0 flex-1 flex-col">
           {showNoticePill && (
             <div className="pointer-events-none absolute inset-x-4 top-4 z-20 flex justify-center">
@@ -4258,64 +4384,6 @@ function Studio() {
                     onCancel={() => setPlainProse(undefined)} onConfirm={commitPlainProse} />
                 </ViewportSafe>, document.body)}
           </main>
-          {agentQueueOpen && doc && (
-            <aside ref={agentQueuePanel} id="agent-queue" role="complementary" tabIndex={-1} aria-label={t("待发送给 Agent")}
-              className="agent-queue-panel absolute top-0 bottom-16 left-0 z-30 flex w-[340px] max-w-[calc(100vw-48px)] flex-col overflow-hidden rounded-r-xl border border-l-0 border-border bg-card shadow-xl min-[640px]:bottom-[68px]"
-              onKeyDown={event => {
-                if (event.key === "Escape" && !event.nativeEvent.isComposing) {
-                  event.stopPropagation();
-                  setAgentQueueOpen(false);
-                  agentTray.current?.focus();
-                }
-              }}>
-              <header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-3 py-2">
-                <h2 className="text-sm font-semibold">{t("待发送给 Agent")}</h2>
-                <Badge variant="accent" className="tabular-nums">{pending.length}</Badge>
-                <Button size="sm" variant="outline" className="ml-auto" disabled={working || !doc.build_id} onClick={importPdfAnnotations}>
-                  <FolderOpen />{t("导入 PDF")}
-                </Button>
-                <Button size="icon" variant="ghost" className="size-7" aria-label={t("关闭")} onClick={() => {
-                  setAgentQueueOpen(false);
-                  agentTray.current?.focus();
-                }}><X /></Button>
-              </header>
-              <div className="min-h-0 flex-1 space-y-2 overflow-auto p-3">
-                {!pending.length && <p className="py-4 text-center text-xs text-muted-foreground">{t("在 PDF 中选择文字或框选区域，即可添加批注。")}</p>}
-                {pending.map(entry => (
-                  <Card key={entry.id}>
-                    <CardContent className="space-y-2 p-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <Badge variant="accent" className="tabular-nums">
-                          {t("第 {page} 页", "Page {page}").replace("{page}", String(entry.page ?? entry.pdf_page ?? "–"))}
-                        </Badge>
-                        <div className="flex gap-1">
-                          <Button variant="ghost" size="sm" disabled={working || !doc.build_id || (!entry.page && !entry.line && !entry.line_start && !entry.selected_text)}
-                            onClick={() => { setAgentQueueOpen(false); jumpToAnnotation(entry); }}>{t("跳转")}</Button>
-                          <Button variant="danger" size="sm" disabled={working}
-                            onClick={() => mutate("update", doc.tex_path, { status: "resolved", resolved: true }, entry.id)}>{t("移除")}</Button>
-                        </div>
-                      </div>
-                      <blockquote className="line-clamp-3 whitespace-pre-wrap break-words rounded border-l-2 border-brand/40 bg-muted px-2 py-1.5 text-xs text-muted-foreground">
-                        {entry.selected_text || t("PDF 区域")}
-                      </blockquote>
-                      {entry.author && <p className="truncate text-xs text-muted-foreground">{entry.author}</p>}
-                      <Textarea aria-label={t("修改要求", "Revision instruction")} rows={2} disabled={working}
-                        className="min-h-14" defaultValue={queueEdits.current.get(entry.id)?.comment ?? entry.comment ?? entry.instruction ?? ""}
-                        onChange={event => editQueueInstruction(doc.tex_path, entry.id, event.target.value)} />
-                    </CardContent>
-                  </Card>
-                ))}
-              </div>
-              <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-border p-3">
-                <Button variant="ghost" size="sm" disabled={working || !pending.length} onClick={() => void run(t("保存批注失败"), async () => {
-                  await saveQueueInstructions();
-                  for (const entry of pending) await persistAnnotation("update", doc.tex_path, { status: "resolved", resolved: true }, entry.id);
-                })}>{t("清空")}</Button>
-                <Button variant="brand" size="sm" disabled={working || !capabilities.message || !pending.length}
-                  onClick={() => sendQueue(doc.tex_path)}>{t("发送给 Agent（{count} 条）").replace("{count}", String(pending.length))}</Button>
-              </footer>
-            </aside>
-          )}
           {(count > 0 || !!doc) && (
             <div className="pointer-events-none absolute inset-x-4 bottom-4 z-20 grid grid-cols-[1fr_auto_1fr] items-center gap-2 min-[640px]:inset-x-6 min-[640px]:bottom-5">
               {doc ? (
@@ -4426,11 +4494,18 @@ function Studio() {
                       <button ref={agentTray} type="button" data-agent-tray-btn="" aria-expanded={agentQueueOpen}
                         aria-controls="agent-queue" aria-label={t("待发送给 Agent（{count} 条）").replace("{count}", String(pending.length))}
                         onClick={() => setAgentQueueOpen(open => !open)}
-                        className={cn("relative inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full border border-border bg-card/95 text-foreground shadow-lg backdrop-blur-md hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring",
-                          agentQueueOpen && "border-brand/50 ring-1 ring-brand/25")}>
-                        <Inbox className="size-4" strokeWidth={1.75} />
-                        {pending.length > 0 && <span data-agent-tray-badge="" aria-hidden="true"
-                          className="absolute -top-1 -right-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-brand px-1 text-[10px] font-semibold tabular-nums text-brand-foreground shadow-xs">
+                        data-held={pending.length > 0 ? "" : undefined}
+                        className={cn("agent-jar relative inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full border border-white/18 bg-zinc-950/75 text-white shadow-lg backdrop-blur-md hover:bg-zinc-900/80 focus-visible:outline-2 focus-visible:outline-ring",
+                          agentQueueOpen && "border-brand/60 ring-1 ring-brand/30")}>
+                        <span aria-hidden="true" className="agent-jar-glass pointer-events-none absolute inset-0 overflow-hidden rounded-full">
+                          {Array.from({ length: Math.min(pending.length, 6) }, (_, i) => (
+                            <span key={i} data-jar-firefly="" className="agent-jar-firefly"
+                              style={{ left: `${[30, 62, 46, 70, 26, 54][i]}%`, top: `${[64, 36, 72, 60, 38, 24][i]}%`,
+                                animationDelay: `${-i * 0.9}s, ${-i * 0.6}s`, ["--dx" as string]: `${[5, -6, 4, -4, 6, -5][i]}px`, ["--dy" as string]: `${[-6, 5, -4, -5, 4, -3][i]}px` }} />
+                          ))}
+                        </span>
+                        <Inbox className="relative z-10 size-4" strokeWidth={1.75} />                        {pending.length > 0 && <span data-agent-tray-badge="" aria-hidden="true"
+                          className="absolute -top-0.5 -right-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-brand px-1 text-[10px] font-semibold tabular-nums text-brand-foreground shadow-xs">
                           {pending.length > 99 ? "99+" : pending.length}
                         </span>}
                       </button>

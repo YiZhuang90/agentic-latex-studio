@@ -409,6 +409,13 @@ export interface TurboEditFrameResponse {
   dpi?: number;
   /** The [y0, y1] page-point strip in png_b64, or null for a whole page. */
   band_bp?: [number, number] | null;
+  /** Integer pixel rows [y0, y1] of the strip within the page raster at `dpi`. */
+  band_px?: [number, number] | null;
+  /** Page raster size [width, height] in pixels at `dpi`. */
+  page_px?: [number, number] | null;
+  /** Structural edit (heading/section/figure/equation): pages after this one need fresh renders. */
+  invalidate_after_page?: number | null;
+  structural_change?: boolean;
   page_height_bp?: number;
   elapsed_ms?: number;
   render_ms?: number;

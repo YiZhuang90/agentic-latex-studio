@@ -598,7 +598,11 @@ class TurboSession:
             rendered = time.perf_counter()
             text = self._page_text(page) if include_text else None
         height = band[2] if band else int.from_bytes(data[20:24], "big")
+        width = int.from_bytes(data[16:20], "big")
+        # band_px / page_px are exact integer pixels at the requested DPI (1:1 blit); band_bp is derived from them.
         frame = {"png": data, "dpi": dpi, "band_bp": [band[0] * 72 / dpi, band[1] * 72 / dpi] if band else None,
+                 "band_px": [int(band[0]), int(band[1])] if band else None,
+                 "page_px": [width, int(height)],
                  "page_height_bp": height * 72 / dpi, "render_ms": (rendered - started) * 1000}
         if text is not None:
             frame.update(lines=text["lines"], text_ms=(time.perf_counter() - rendered) * 1000)

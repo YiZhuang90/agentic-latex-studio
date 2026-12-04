@@ -95,3 +95,21 @@ test("a Facility phrase anchor replaces the outer heading when heading metadata 
   }
   assert.equal(headingEdit({ heading_level: 2, phrase_tex: "Facility" }, "h1"), undefined);
 });
+
+test("promoting plain prose with an attached \\label keeps the label outside the heading braces", () => {
+  const anchor = { phrase_tex: "Facility\\label{sec:facility}", tex_snippet: "Facility\\label{sec:facility}", heading_level: 0, edit_span: [0, 28] };
+  assert.equal(headingEdit(anchor, "h2").replacement, "\\subsection{Facility}\\label{sec:facility}");
+  assert.equal(headingEdit(anchor, "h1").replacement, "\\section{Facility}\\label{sec:facility}");
+  assert.equal(headingEdit(anchor, "h3").replacement, "\\subsubsection{Facility}\\label{sec:facility}");
+  assert.equal(headingEdit({ ...anchor, phrase_tex: "Facility  \\label{a}\\label{b}\n" }, "h2").replacement,
+    "\\subsection{Facility}  \\label{a}\\label{b}\n");
+});
+
+test("H2 -> Body -> H2 round trip preserves the trailing label", () => {
+  const heading = { command: "subsection", span: [0, 20], tex: "\\subsection{Facility}", body: "Facility" };
+  const down = headingEdit({ heading, tex_snippet: "\\subsection{Facility}\\label{sec:facility}", heading_level: 2 }, "body");
+  assert.equal(down.replacement, "Facility");
+  assert.deepEqual([down.overrideSpan, down.overrideOriginal], [[0, 20], "\\subsection{Facility}"]);
+  const up = headingEdit({ phrase_tex: "Facility\\label{sec:facility}", tex_snippet: "Facility\\label{sec:facility}", heading_level: 1 }, "h2");
+  assert.equal(up, undefined, "headingEdit refuses when a preceding-level conflict is flagged via heading_level");
+});

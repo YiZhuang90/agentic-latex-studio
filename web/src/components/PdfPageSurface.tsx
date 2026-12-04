@@ -18,7 +18,14 @@ import {
 import { ViewportSafe } from "../lib/safeViewport";
 
 /** A typing frame: a horizontal strip of the page in 72-DPI page points. */
-export type TurboStrip = { image: HTMLImageElement; band: [number, number]; pageHeightBp: number };
+export type TurboStrip = {
+  image: HTMLImageElement;
+  band: [number, number];
+  pageHeightBp: number;
+  /** Integer rows [y0, y1] and raster size from the backend: enables an exact 1:1 blit. */
+  bandPx?: [number, number];
+  pagePx?: [number, number];
+};
 /** A Turbo page: its last full frame and the typing strips drawn over it since. */
 export type TurboPageFrame = { image: HTMLImageElement; strips: TurboStrip[]; words?: Word[] };
 
@@ -222,8 +229,14 @@ function paint(canvas: HTMLCanvasElement | null, image: HTMLImageElement | undef
 function paintStrips(canvas: HTMLCanvasElement | null, strips: TurboStrip[]) {
   const context = strips.length ? canvas?.getContext("2d") : null;
   if (!canvas || !context) return;
-  for (const { image, band: [y0, y1], pageHeightBp } of strips) {
-    // Snap to whole rows so the strip edge does not blend into the page below it.
+  for (const { image, band: [y0, y1], pageHeightBp, bandPx, pagePx } of strips) {
+    // Same raster as the page: blit 1:1 at the backend's integer rows, no vertical resampling.
+    if (bandPx && pagePx && pagePx[0] === canvas.width && pagePx[1] === canvas.height
+        && image.naturalWidth === canvas.width && image.naturalHeight === bandPx[1] - bandPx[0]) {
+      context.drawImage(image, 0, bandPx[0]);
+      continue;
+    }
+    // Otherwise snap to whole rows so the strip edge does not blend into the page below it.
     const top = Math.round(y0 / pageHeightBp * canvas.height);
     const bottom = Math.round(y1 / pageHeightBp * canvas.height);
     if (bottom > top) context.drawImage(image, 0, top, canvas.width, bottom - top);
@@ -429,7 +442,6 @@ export function PdfPageSurface({
 
   const activeTile = shouldRender && useTiles && !liveTurbo && tile?.build === build && tile.width === width ? tile : undefined;
   const turboStrips = liveTurbo?.strips;
-  const settleWash = useRef<HTMLDivElement>(null);
   const painted = useRef<{ node: HTMLCanvasElement | null; image?: HTMLImageElement; strips: number }>({ node: null, strips: 0 });
   useLayoutEffect(() => {
     const node = canvas.current;
@@ -444,13 +456,6 @@ export function PdfPageSurface({
     }
     painted.current = { node, image, strips: strips.length };
     figCropRef.current = null;
-    const band = strips.at(-1);
-    const wash = settleWash.current;
-    if (liveTurbo && wash && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      wash.getAnimations().forEach(animation => animation.cancel());
-      wash.style.clipPath = band ? `inset(${100 * band.band[0] / band.pageHeightBp}% 0 ${100 * (1 - band.band[1] / band.pageHeightBp)}% 0)` : "";
-      wash.animate([{ opacity: 0.08 }, { opacity: 0 }], { duration: 90, easing: "ease-out" });
-    }
   }, [shouldRender, image, turboStrips]);
   useLayoutEffect(() => {
     if (!shouldRender || liveTurbo || bitmap?.fingerprint !== fingerprint) return;
@@ -829,7 +834,6 @@ export function PdfPageSurface({
     >
       {shouldRender && <canvas ref={canvas} className="pointer-events-none absolute inset-0 size-full" aria-hidden
         data-turbo-strips={liveTurbo ? liveTurbo.strips.length : undefined} />}
-      {liveTurbo && <div ref={settleWash} aria-hidden className="pointer-events-none absolute inset-0 bg-white opacity-0" />}
       {activeTile && <canvas ref={tileCanvas} className="pointer-events-none absolute" style={position(activeTile.clip, size)} aria-hidden />}
       {!image && <div className="pointer-events-none absolute inset-0 grid place-items-center text-muted-foreground">
         {failed ? (lang === "en" ? "Failed to load page" : "页面加载失败") : shouldRender ? (lang === "en" ? "Loading page…" : "正在加载页面…") : (lang === "en" ? `Page ${page}` : `第 ${page} 页`)}

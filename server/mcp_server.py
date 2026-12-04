@@ -291,6 +291,34 @@ _SOUT_SAFE_PREAMBLE = (
 )
 
 
+_STRUCTURE_TOKEN_RE = re.compile(
+    r"\\(?:(?:sub){0,2}section|chapter|paragraph|caption|label|includegraphics|item|footnote|appendix)(?![A-Za-z@])"
+    r"|\\begin\s*\{(?:figure|table|equation|align|gather|multline|eqnarray|flalign|enumerate|itemize|appendix)\*?\}"
+    r"|\$\$|\\\[|\\ref(?![A-Za-z@])|\\eqref(?![A-Za-z@])"
+)
+
+
+def structural_flags(changes, page):
+    """Flag edits that can renumber or reflow later pages (headings, floats, equations, labels, ...).
+
+    changes maps path -> (before_bytes, after_bytes). The signature compares per-token counts of numbering-bearing
+    constructs, so renaming prose never invalidates other pages while a heading level change always does.
+    """
+    def signature(raw):
+        text = raw.decode("utf-8", errors="ignore") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        counts = {}
+        for match in _STRUCTURE_TOKEN_RE.finditer(_strip_tex_comments_for_signature(text)):
+            counts[match.group(0)] = counts.get(match.group(0), 0) + 1
+        return counts
+
+    structural = any(signature(before) != signature(after) for before, after in changes.values())
+    return {"structural_change": structural, "invalidate_after_page": int(page) if structural and page else None}
+
+
+def _strip_tex_comments_for_signature(text):
+    return re.sub(r"(?<!\\)%[^\n]*", "", text)
+
+
 def _ensure_preamble_packages(source_text, replacement):
     needs_ulem = r"\sout{" in replacement
     needs_xcolor = (r"\textcolor{" in replacement or r"\color{" in replacement)
@@ -754,7 +782,40 @@ class Studio:
         for path, content in changes.items():
             self._queue_turbo_write(main, path, disk[path], content)
         self._record_edit(main, {path: (live[path], content) for path, content in changes.items()}, page)
-        return {**frame, **self._history_state(record), "turbo_revision": self._turbo_revision}
+        return {**frame, **self._history_state(record), "turbo_revision": self._turbo_revision,
+                **structural_flags({path: (live[path], content) for path, content in changes.items()}, page)}
+
+    def _action_turbo_render_page(self, main, root, page, dpi, include_text, clip_band_bp):
+        """Render any page from the live Instant Engine buffer (no edit, no pdflatex).
+
+        Used after a structural edit on page P so the frontend can refresh numbering on pages Q > P.
+        """
+        if not is_turbo_available():
+            return {"ok": False, "turbo_available": False, "turbo_active": False, "fallback": "pdflatex"}
+        if (type(page) is not int or not 1 <= page < 2**31 or type(dpi) is not int or not 1 <= dpi <= 1200):
+            raise ValueError("Turbo needs a valid page and DPI")
+        if clip_band_bp is not None and not (
+                isinstance(clip_band_bp, (list, tuple)) and len(clip_band_bp) == 2
+                and all(type(value) in (int, float) and math.isfinite(value) for value in clip_band_bp)
+                and 0 <= clip_band_bp[0] < clip_band_bp[1]):
+            raise ValueError("Turbo clip_band_bp must be [y0, y1] page points with 0 <= y0 < y1")
+        started = time.perf_counter()
+        with self._turbo_lock:
+            session = self._turbo_sessions.get(main)
+            if session is None or not session.active:
+                return {"ok": False, "turbo_available": True, "turbo_active": False, "fallback": "pdflatex"}
+            with self.lock:
+                record = self.documents.setdefault(main, Document())
+                build_id = record.snapshots.get("normal")
+            try:
+                count = session.frame_page_count(page)
+                if page > count:
+                    raise ValueError(f"Page {page} is beyond the {count}-page document")
+                return self._render_turbo_frame(main, session, page, dpi, started, build_id, include_text, clip_band_bp)
+            except TurboError as exc:
+                return {"ok": False, "turbo_available": True, "turbo_active": self._turbo_active(main),
+                        "fallback": "pdflatex", "error": str(exc),
+                        "elapsed_ms": round((time.perf_counter() - started) * 1000, 3)}
 
     @staticmethod
     def _stage_turbo_asset(session, root, main, asset):
@@ -787,7 +848,8 @@ class Studio:
             timing["text_ms"] = round(frame["text_ms"], 3)
         return {"ok": True, "turbo": True, "page": page, "build_id": build_id,
                 "png_b64": base64.b64encode(frame["png"]).decode("ascii"),
-                "dpi": dpi, "band_bp": frame["band_bp"], "page_height_bp": frame["page_height_bp"],
+                "dpi": dpi, "band_bp": frame["band_bp"], "band_px": frame.get("band_px"),
+                "page_px": frame.get("page_px"), "page_height_bp": frame["page_height_bp"],
                 "page_count": page_count, "turbo_revision": self._turbo_revision, **counts,
                 **({"text_lines": lines} if include_text else {}), **timing,
                 "elapsed_ms": round((time.perf_counter() - started) * 1000, 3)}
@@ -879,6 +941,7 @@ class Studio:
                 record.rendered_remarks = [r for r in record.rendered_remarks if r["page"] != page] + located if show else []
                 self.seq += 1
             return {**frame, **self._history_state(record), "turbo_revision": self._turbo_revision,
+                    **structural_flags({path: (before[path], updated) for path, updated in changes.items()}, page),
                     "show_remarks": show, "rendered_remarks": record.rendered_remarks,
                     "remarks_count": record.remarks_count, "state_seq": self.seq,
                     "elapsed_ms": round((time.perf_counter() - started) * 1000, 3)}
@@ -1070,7 +1133,8 @@ class Studio:
                                 self.seq += 1
                 accepted = True
                 metadata = {"source_sha256": hashlib.sha256(updated).hexdigest(), "byte_len": len(updated),
-                            "delta_bytes": len(updated) - len(live), "turbo_revision": self._turbo_revision}
+                            "delta_bytes": len(updated) - len(live), "turbo_revision": self._turbo_revision,
+                            **structural_flags({path: (live, updated)}, page)}
                 if flush_source:
                     self._flush_turbo_writes(main)
                 return {**self._render_turbo_frame(main, session, page, dpi, started, build_id, include_text,
@@ -2109,7 +2173,8 @@ class Studio:
                 mode = doc_mode or (self.mode if self.active == main_path else "normal")
             new_start = start + preamble_delta
             metadata = {"source_sha256": hashlib.sha256(updated).hexdigest(),
-                        "edit_span": [new_start, new_start + len(normalized)]}
+                        "edit_span": [new_start, new_start + len(normalized)],
+                        **structural_flags({file_path: (raw, updated)}, page or 1)}
             if not force_pdflatex and self._can_turbo_action(record, mode, (file_path, main_path)):
                 disk_sources, live, changes = {file_path: disk}, {file_path: raw}, {file_path: updated}
                 if main_preamble_update:
@@ -2549,7 +2614,7 @@ class Studio:
             "resolve_insert_anchor", "resolve_paragraph_edit",
             "import_figure", "import_pdf_annotations", "insert_at_anchor",
             "update_figure", "list_figures",
-            "turbo_status", "turbo_health", "turbo_prepare", "turbo_edit_frame", "flush_source",
+            "turbo_status", "turbo_health", "turbo_prepare", "turbo_edit_frame", "turbo_render_page", "flush_source",
             "undo", "redo",
         ),
         "tex_path": STRING,
@@ -2675,6 +2740,13 @@ class Studio:
             frame = self._turbo_edit_frame(tex_path, page, byte_offset, delete_len, insert_text, dpi, include_text,
                                            char_span, file, source_sha256, typing, clip_band_bp, flush_source)
             return ("Instant Engine frame" if frame["ok"] else "Instant Engine frame unavailable"), frame
+        if action == "turbo_render_page":
+            document = self.current_path(tex_path)
+            root = (find_project_root(document) or document.parent).resolve()
+            manifest = read_manifest(root)
+            main = (root / manifest["main_tex"]).resolve() if manifest else document
+            frame = self._action_turbo_render_page(main, root, page, dpi, include_text, clip_band_bp)
+            return ("Instant Engine page" if frame["ok"] else "Instant Engine page unavailable"), frame
         path = self.current_path(tex_path)
         project_root = (find_project_root(path) or path.parent).resolve()
         mode = doc_mode or (self.mode if path == self.active else "normal")

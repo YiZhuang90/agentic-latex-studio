@@ -1199,7 +1199,7 @@ test("Turbo typing sends fast band frames, echoes at 0 ms, and settles at 144 DP
     assert.equal(await caret.evaluate(node => node.style.transition), "none", "the first placement snaps");
     const start = await caretX();
 
-    // First keystroke: no Turbo base yet, so a full 108 DPI page without text.
+    // First keystroke: no Turbo base yet, so a full 144 DPI page without text (no 108 DPI downsampling blur).
     await input.press("a");
     assert.equal(await echo.getAttribute("data-turbo-echo"), "a", "the echo is up before the server replies");
     assert.equal(await caret.locator(".pdf-caret-ripple").count(), 1);
@@ -1208,7 +1208,7 @@ test("Turbo typing sends fast band frames, echoes at 0 ms, and settles at 144 DP
     assert.ok(echoed > start + 2, `the caret advanced by the measured glyph (${start} -> ${echoed})`);
     await waitUntil(() => mock.turboRequests.length === 1, "the first typing frame");
     const first = mock.turboRequests[0].args;
-    assert.deepEqual([first.include_text, first.dpi, first.typing, first.insert_text, first.byte_offset], [false, 108, true, "a", 106]);
+    assert.deepEqual([first.include_text, first.dpi, first.typing, first.insert_text, first.byte_offset], [false, 144, true, "a", 106]);
     assert.ok(!("clip_band_bp" in first), "no strip without a Turbo base");
     mock.turboRequests[0].release({});
     await echo.waitFor({ state: "detached" });
@@ -1216,13 +1216,13 @@ test("Turbo typing sends fast band frames, echoes at 0 ms, and settles at 144 DP
     assert.equal(await canvas.getAttribute("data-turbo-strips"), "0");
     assert.equal(await caretX(), echoed, "the caret keeps its optimistic advance until geometry arrives");
 
-    // Next keystroke: a 108 DPI strip around the paragraph, composited without a full repaint.
+    // Next keystroke: a 144 DPI strip around the paragraph, composited without a full repaint.
     await input.press("b");
     assert.equal(await echo.getAttribute("data-turbo-echo"), "ab");
     await waitUntil(() => mock.turboRequests.length === 2, "the band frame");
     const second = mock.turboRequests[1].args;
-    assert.deepEqual([second.clip_band_bp, second.include_text, second.dpi], [[0, 106], false, 108]);
-    mock.turboRequests[1].release({ band_bp: [0, 106], dpi: 108 });
+    assert.deepEqual([second.clip_band_bp, second.include_text, second.dpi], [[0, 106], false, 144]);
+    mock.turboRequests[1].release({ band_bp: [0, 106], dpi: 144 });
     await echo.waitFor({ state: "detached" });
     await waitUntil(async () => await canvas.getAttribute("data-turbo-strips") === "1", "the composited strip");
     assert.ok(await caretX() > echoed + 2);
@@ -1411,8 +1411,11 @@ test("text and box selections fly into the left Agent Queue and edited instructi
     const point = await pagePoint(app);
     const superpowers = await app.getByRole("button", { name: "Superpowers" }).boundingBox();
     const trayBox = await tray.boundingBox();
-    assert.ok(trayBox.x >= superpowers.x + superpowers.width && Math.abs(trayBox.y - superpowers.y) <= 1);
-    assert.equal(trayBox.height, 36);
+    assert.ok(trayBox.x >= superpowers.x + superpowers.width);
+    assert.ok(Math.abs(trayBox.y + trayBox.height / 2 - (superpowers.y + superpowers.height / 2)) <= 1, "the orb is centered on the toolbar row");
+    assert.equal(trayBox.height, 36, "the frosted-glass orb keeps the 36px circle");
+    assert.equal(trayBox.width, 36);
+    assert.equal(await tray.locator("[data-jar-firefly]").count(), 0, "an empty orb holds no fireflies");
 
     for (const [i, [start, end, comment]] of [
       [[41, 51], [127, 51], "Review the text"],
@@ -1426,10 +1429,18 @@ test("text and box selections fly into the left Agent Queue and edited instructi
       await app.locator("#annotation").fill(comment);
       await app.getByRole("button", { name: "加入批注" }).click();
       const orb = app.locator("[data-agent-orb]");
-      await orb.waitFor({ state: "attached" });
-      assert.equal(await orb.evaluate(node => getComputedStyle(node).pointerEvents), "none");
-      await orb.waitFor({ state: "detached" });
+      await orb.first().waitFor({ state: "attached" });
+      assert.equal(await orb.first().evaluate(node => getComputedStyle(node).pointerEvents), "none");
+      const flight = await orb.first().evaluate(node => ({
+        duration: node.getAnimations()[0]?.effect.getTiming().duration ?? 0,
+        size: node.getBoundingClientRect().width,
+      }));
+      assert.ok(flight.duration >= 800, `firefly flight lasts ${flight.duration} ms`);
+      assert.ok(flight.size >= 14, `orb is ${flight.size}px`);
+      assert.ok(await orb.count() >= 3, "the orb has trailing afterimage particles");
+      await orb.first().waitFor({ state: "detached" });
       await badge.filter({ hasText: new RegExp(`^${i + 1}$`) }).waitFor();
+      assert.equal(await tray.locator("[data-jar-firefly]").count(), i + 1, "each queued item adds a drifting firefly");
     }
     assert.equal(await drawer.count(), 0);
     assert.equal(mock.annotations[0].crop_box_bp, undefined);
@@ -1438,7 +1449,25 @@ test("text and box selections fly into the left Agent Queue and edited instructi
     await drawer.waitFor();
     await waitUntil(async () => Math.abs((await drawer.boundingBox()).x) < 1, "queue drawer anchored on the left");
     assert.equal((await drawer.boundingBox()).width, 340);
-    assert.ok((await drawer.boundingBox()).y + (await drawer.boundingBox()).height <= trayBox.y);
+    // Docked full-height split pane (like the right 文档详情 drawer), not a floating overlay.
+    const dock = await drawer.boundingBox();
+    const main = await app.getByRole("main").boundingBox();
+    assert.ok(dock.height >= main.height - 2, `queue drawer is full height (${dock.height} vs ${main.height})`);
+    assert.ok(main.x >= dock.x + dock.width - 1, "the PDF viewport sits beside the drawer, not under it");
+    // Clicking the PDF must not auto-collapse the drawer.
+    await page.mouse.click(...point(200, 300));
+    await page.waitForTimeout(150);
+    assert.equal(await drawer.count(), 1, "the queue drawer stays open after clicking the PDF");
+    // Drag its right-edge handle to resize (clamped 260-560).
+    const handle = app.getByRole("separator", { name: "调整队列宽度（双击重置）" });
+    const hb = await handle.boundingBox();
+    await page.mouse.move(hb.x + hb.width / 2, hb.y + hb.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(hb.x + hb.width / 2 + 80, hb.y + hb.height / 2, { steps: 4 });
+    await page.mouse.up();
+    assert.equal(Math.round((await drawer.boundingBox()).width), 420);
+    await handle.dblclick();
+    assert.equal(Math.round((await drawer.boundingBox()).width), 340);
     await drawer.getByText(/Sample.*text/).waitFor();
     await drawer.getByText("PDF 区域", { exact: true }).waitFor();
     const instruction = drawer.getByRole("textbox", { name: "修改要求" }).first();
@@ -1455,8 +1484,7 @@ test("text and box selections fly into the left Agent Queue and edited instructi
     assert.match(mock.messages[0], /Review the region/);
     assert.doesNotMatch(mock.messages[0], /Review the text|Use the revised Reynolds number/);
     await drawer.getByRole("button", { name: "跳转" }).first().click();
-    await drawer.waitFor({ state: "hidden" });
-    await tray.click();
+    assert.equal(await drawer.count(), 1, "jumping keeps the queue drawer open");
     await drawer.getByRole("button", { name: "移除" }).first().click();
     await badge.filter({ hasText: /^1$/ }).waitFor();
     await drawer.getByRole("button", { name: "清空", exact: true }).click();

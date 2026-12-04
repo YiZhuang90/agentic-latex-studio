@@ -6,6 +6,7 @@ import gzip
 import hashlib
 from io import BytesIO
 import json
+import math
 import os
 from pathlib import Path
 from queue import Queue
@@ -58,6 +59,9 @@ def serve_render_page(bridge):
     def render_page(page, dpi=144, *, include_text=True, clip_band_bp=None):
         png, elapsed = bridge.render_page_png(page, dpi)
         frame = {"png": png, "dpi": dpi, "band_bp": list(clip_band_bp) if clip_band_bp else None,
+                 "band_px": ([math.floor(clip_band_bp[0] * dpi / 72), math.ceil(clip_band_bp[1] * dpi / 72)]
+                             if clip_band_bp else None),
+                 "page_px": [2, 2],
                  "page_height_bp": 792.0, "render_ms": elapsed}
         if include_text:
             frame.update(lines=bridge.extract_page_text(page)["lines"], text_ms=0.5)
@@ -556,10 +560,15 @@ class TurboTests(TemporaryCase):
             b'(als-band 75 78)\n(dump-page 1 108 "/tmp/als_turbo/test/.frame.png")\n', b"DUMP"))
         self.assertEqual(fast["png"], strip)
         self.assertEqual(fast["band_bp"], [50.0, 52.0])
+        self.assertEqual(fast["band_px"], [75, 78])
+        self.assertEqual(fast["page_px"], [4, 12])
+        self.assertTrue(all(type(value) is int for value in fast["band_px"] + fast["page_px"]))
         self.assertEqual(fast["page_height_bp"], 8.0)
         self.assertNotIn("lines", fast)
         self.assertEqual([call.args[1] for call in request.call_args_list[1:]], [b"DUMP", b"TEXT"])
         self.assertIsNone(settle["band_bp"])
+        self.assertIsNone(settle["band_px"])
+        self.assertEqual(settle["page_px"], [4, 12])
         self.assertEqual(settle["page_height_bp"], 6.0)
         self.assertEqual(settle["lines"], [])
         self.assertGreaterEqual(settle["text_ms"], 0)
@@ -619,6 +628,43 @@ class TurboTests(TemporaryCase):
         self.assertEqual(settle["dpi"], 144)
         self.assertEqual(source.read_bytes(), original.replace(b"Old", b"Fast"))
         self.assertNotIn(source, studio._turbo_writes)
+
+    def test_structural_edits_flag_page_invalidation_and_turbo_renders_later_pages(self):
+        source = self.directory / "main.tex"
+        original = (b"\\documentclass{article}\n\\begin{document}\n\\section{Methods}\nIntro prose.\n"
+                    b"\\subsection{Facility}\\label{sec:facility}\nBody prose.\n\\end{document}\n")
+        source.write_bytes(original)
+        studio = Studio(self.directory / "studio")
+        self.addCleanup(studio.close)
+        build = studio.build(source)
+        self.assertEqual(build["status"], "ok", build)
+        bridge = self.mock_turbo(studio, source)
+        bridge.frame_page_count.return_value = 3
+
+        heading = studio.app_action("turbo_edit_frame", tex_path=source, page=2, byte_offset=original.index(b"\\subsection"),
+                                    delete_len=len(b"\\subsection"), insert_text="\\section", dpi=144,
+                                    include_text=False, clip_band_bp=[100, 140])[1]
+        self.assertTrue(heading["ok"], heading)
+        self.assertTrue(heading["structural_change"])
+        self.assertEqual(heading["invalidate_after_page"], 2)
+        self.assertEqual((heading["band_bp"], heading["band_px"], heading["page_px"]), ([100, 140], [200, 280], [2, 2]))
+
+        prose = studio.app_action("turbo_edit_frame", tex_path=source, page=2, byte_offset=original.index(b"Intro"),
+                                  delete_len=len(b"Intro"), insert_text="Opening", dpi=144, include_text=False)[1]
+        self.assertTrue(prose["ok"], prose)
+        self.assertFalse(prose["structural_change"])
+        self.assertIsNone(prose["invalidate_after_page"])
+
+        later = studio.app_action("turbo_render_page", tex_path=source, page=3, dpi=144, include_text=False)[1]
+        self.assertTrue(later["ok"], later)
+        self.assertEqual((later["page"], later["page_count"], later["dpi"]), (3, 3, 144))
+        self.assertIn("png_b64", later)
+        self.assertNotIn("text_lines", later)
+        bridge.render_page.assert_called_with(3, 144, include_text=False, clip_band_bp=None)
+        with self.assertRaises(ValueError):
+            studio.app_action("turbo_render_page", tex_path=source, page=4, dpi=144)
+        for write in list(studio._turbo_writes.values()):
+            write.timer.cancel()
 
     def test_live_turbo_band_matches_full_frame_rows(self):
         if not is_turbo_available():
