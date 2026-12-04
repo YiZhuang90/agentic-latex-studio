@@ -36,7 +36,7 @@ export function SourceEditor({ tex, lang, working, onCancel, onConfirm }: {
     <div className="mb-2 text-sm font-medium">{t("原文窗口")}</div>
     <Textarea name="paragraph" aria-label={t("段落 LaTeX 源文")} defaultValue={tex}
       autoFocus rows={12} spellCheck={false} disabled={working}
-      className="min-h-[200px] max-h-[45vh] resize-none px-3 py-2.5 font-mono leading-relaxed"
+      className="min-h-[260px] max-h-[50vh] w-full resize-y px-3 py-2.5 font-mono text-[13px] leading-relaxed"
       onKeyDown={event => {
         if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing) {
           event.preventDefault();

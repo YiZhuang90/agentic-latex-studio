@@ -69,6 +69,7 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
   const unexpected = [];
   const lookups = [];
   const annotations = [];
+  const annotationMutations = [];
   const remarkActions = [];
   const messages = [];
   const messageMetadata = [];
@@ -143,7 +144,7 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
             flushes.push(args);
             return ok({ ok: true });
           }
-          if (args.action === "resolve_paragraph_edit") return ok(paragraph ?? { direct_editable: false });
+          if (args.action === "resolve_paragraph_edit") return ok((typeof paragraph === "function" ? paragraph(args) : paragraph) ?? { direct_editable: false });
           if (args.action === "import_pdf_annotations" && reviewAnnotations) {
             pdfImports.push(args);
             const imported = pdfImports.length === 1;
@@ -198,8 +199,16 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
             ...(typeof heading === "function" ? heading(directEdits) : heading),
           });
         case "latex_studio_app_annotations":
-          annotations.push(args.annotation);
-          return ok({ annotations: [] });
+          annotationMutations.push(args);
+          if (args.action === "add") {
+            annotations.push(args.annotation);
+            existingAnnotations = [...existingAnnotations, { ...args.annotation, id: `added-${annotations.length}` }];
+          } else if (args.action === "update") {
+            existingAnnotations = existingAnnotations.map(entry => entry.id === args.annotation_id ? { ...entry, ...args.annotation } : entry);
+          } else if (args.action === "delete") {
+            existingAnnotations = existingAnnotations.filter(entry => entry.id !== args.annotation_id);
+          }
+          return ok({ annotations: existingAnnotations });
         case "latex_studio_app_direct_edit":
           directEdits.push(args);
           if ((apiVersion ?? 1) < 2 && "page" in args) return error("Unknown argument: page");
@@ -219,7 +228,7 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
     return error(`Unexpected mock request: ${label}`);
   }
 
-  return { reply, directEdits, insertLookups, insertions, turboRequests, unexpected, lookups, annotations,
+  return { reply, directEdits, insertLookups, insertions, turboRequests, unexpected, lookups, annotations, annotationMutations,
     remarkActions, messages, messageMetadata, figureEdits, pdfImports, exports, healthChecks, flushes, compiles,
     setHealth: next => { health = next; }, finishFigureEdit: () => finishFigureEdit() };
 }
@@ -999,6 +1008,40 @@ test("a single direct-edit click opens the display formula editor", async () => 
   });
 });
 
+test("a single or double click on either trailing script opens the full inline formula", async () => {
+  const words = [[40, 45, 176, 58, "identical throughout."], [180, 45, 185, 58, "5"], [185, 36, 189, 44, "6"]];
+  const tex = "$5^{6}$";
+  const rects_bp = [[180, 45, 5, 13], [185, 45, 4, 13]];
+  const field = { is_math: true, semantic_kind: "math", math_delim: ["$", "$"], math_inner: "5^{6}",
+    phrase_span: [22, 29], phrase_tex: tex, selected_text: "5 6", rects_bp };
+  const paragraph = args => args.x_bp >= 180 ? {
+    ...stageAParagraph({ tex, box: [180, 45, 189, 58] }), ...field, block_kind: "math", edit_span: [22, 29],
+  } : undefined;
+  await withStudio({ apiVersion: 4, words, field, paragraph }, async ({ page, app, mock }) => {
+    const editor = app.getByRole("dialog", { name: "公式编辑器" });
+    const point = await pagePoint(app);
+    for (const method of ["click", "dblclick"]) {
+      for (const [x, y] of [[182, 51], [187, 40]]) {
+        await page.mouse[method](...point(x, y));
+        await editor.waitFor();
+        const input = editor.getByRole("textbox", { name: "公式 LaTeX 内容" });
+        if (!await input.count()) await editor.getByRole("button", { name: "TeX", exact: true }).click();
+        assert.equal(await input.inputValue(), "5^{6}", `${method} at ${x},${y}`);
+        assert.equal(await app.locator('[data-pdf-selection="math"]').count(), 2);
+        if (method === "dblclick") await waitUntil(() => mock.lookups.some(request => request.semantic_field && Math.abs(request.y_bp - y) < 1), "exact semantic click");
+        if (method === "dblclick" && y === 40) {
+          await input.fill("5^{7}");
+          await editor.getByRole("button", { name: "确认" }).click();
+          await waitUntil(() => mock.directEdits.length === 1, "trailing formula edit persisted");
+          assert.deepEqual([mock.directEdits[0].edit_span, mock.directEdits[0].replacement], [[22, 29], "$5^{7}$"]);
+        }
+        await page.keyboard.press("Escape");
+        await editor.waitFor({ state: "hidden" });
+      }
+    }
+  });
+});
+
 test("right-click Source preserves LaTeX and uses the Turbo frame or full-build fallback", async () => {
   const box = [40, 45, 136, 58];
   for (const [turbo, tex, rendered, replacement] of [
@@ -1036,14 +1079,16 @@ test("right-click Source preserves LaTeX and uses the Turbo frame or full-build 
 test("the larger Source window keeps compact branded actions and fits narrow viewports", async () => {
   const box = [236, 45, 290, 58];
   const paragraph = stageAParagraph({ tex: "Sample $x^2$", box, chars: Array.from("Sample x2") });
-  await withStudio({ apiVersion: 4, wordBox: box, paragraph, viewport: { width: 760, height: 620 } }, async ({ page, app }) => {
+  await withStudio({ apiVersion: 4, theme: "dark", wordBox: box, paragraph, viewport: { width: 900, height: 620 } }, async ({ page, app }) => {
     await page.mouse.click(...(await pagePoint(app))(260, 51), { button: "right" });
     await app.getByRole("menuitem", { name: "原文窗口" }).click();
     const source = app.getByRole("dialog", { name: "原文窗口" });
-    assert.equal((await assertInsideViewport(page, source, "Source window")).width, 560);
+    const bounds = await assertInsideViewport(page, source, "Source window");
+    assert.ok(bounds.width >= 500);
+    assert.equal(bounds.width, 680);
     await source.getByText("原文窗口", { exact: true }).waitFor();
     const textarea = await source.getByRole("textbox").boundingBox();
-    assert.ok(textarea.height >= 200 && textarea.height <= 620 * 0.45);
+    assert.ok(textarea.height >= 260 && textarea.height <= 620 * 0.5);
     for (const name of ["取消", "确认"]) {
       const button = source.getByRole("button", { name });
       const style = await button.evaluate(node => {
@@ -1056,6 +1101,21 @@ test("the larger Source window keeps compact branded actions and fits narrow vie
     for (const token of ["bg-brand", "text-brand-foreground", "hover:bg-brand/90"]) {
       assert.ok((await confirm.getAttribute("class")).split(/\s+/).includes(token));
     }
+    const backgrounds = await confirm.evaluate(node => {
+      const brandSwatch = node.ownerDocument.createElement("span");
+      brandSwatch.style.backgroundColor = "var(--brand)";
+      node.append(brandSwatch);
+      const colors = [getComputedStyle(node).backgroundColor, getComputedStyle(brandSwatch).backgroundColor];
+      brandSwatch.remove();
+      return colors;
+    });
+    assert.equal(backgrounds[0], backgrounds[1]);
+    assert.notEqual(backgrounds[0], "rgb(255, 255, 255)");
+    await page.keyboard.press("Escape");
+    await source.waitFor({ state: "hidden" });
+    await page.mouse.click(...(await pagePoint(app))(260, 51));
+    assert.equal((await assertInsideViewport(page, source, "offline Source window")).width, 680);
+    assert.ok((await source.getByRole("textbox").boundingBox()).height >= 260);
     await page.setViewportSize({ width: 410, height: 620 });
     assert.equal((await assertInsideViewport(page, source, "narrow Source window")).width, 410 - 48);
   });
@@ -1342,6 +1402,100 @@ test("the annotations drawer imports reviewed PDFs and dispatches author-tagged 
   });
 });
 
+test("text and box selections fly into the left Agent Queue and edited instructions are sent", async () => {
+  const words = [[40, 45, 88, 58, "Sample"], [95, 45, 130, 58, "text"]];
+  await withStudio({ apiVersion: 4, words, message: true }, async ({ page, app, mock }) => {
+    const tray = app.locator("[data-agent-tray-btn]");
+    const badge = tray.locator("[data-agent-tray-badge]");
+    const drawer = app.getByRole("complementary", { name: "待发送给 Agent" });
+    const point = await pagePoint(app);
+    const superpowers = await app.getByRole("button", { name: "Superpowers" }).boundingBox();
+    const trayBox = await tray.boundingBox();
+    assert.ok(trayBox.x >= superpowers.x + superpowers.width && Math.abs(trayBox.y - superpowers.y) <= 1);
+    assert.equal(trayBox.height, 36);
+
+    for (const [i, [start, end, comment]] of [
+      [[41, 51], [127, 51], "Review the text"],
+      [[45, 87], [110, 123], "Review the region"],
+    ].entries()) {
+      await page.mouse.move(...point(...start));
+      await page.mouse.down();
+      await page.mouse.move(...point(...end), { steps: 6 });
+      await page.mouse.up();
+      await app.getByRole("button", { name: "发给 AI" }).click();
+      await app.locator("#annotation").fill(comment);
+      await app.getByRole("button", { name: "加入批注" }).click();
+      const orb = app.locator("[data-agent-orb]");
+      await orb.waitFor({ state: "attached" });
+      assert.equal(await orb.evaluate(node => getComputedStyle(node).pointerEvents), "none");
+      await orb.waitFor({ state: "detached" });
+      await badge.filter({ hasText: new RegExp(`^${i + 1}$`) }).waitFor();
+    }
+    assert.equal(await drawer.count(), 0);
+    assert.equal(mock.annotations[0].crop_box_bp, undefined);
+    assert.ok(mock.annotations[1].crop_box_bp);
+    await tray.click();
+    await drawer.waitFor();
+    await waitUntil(async () => Math.abs((await drawer.boundingBox()).x) < 1, "queue drawer anchored on the left");
+    assert.equal((await drawer.boundingBox()).width, 340);
+    assert.ok((await drawer.boundingBox()).y + (await drawer.boundingBox()).height <= trayBox.y);
+    await drawer.getByText(/Sample.*text/).waitFor();
+    await drawer.getByText("PDF 区域", { exact: true }).waitFor();
+    const instruction = drawer.getByRole("textbox", { name: "修改要求" }).first();
+    await instruction.fill("Use the revised Reynolds number.");
+    await waitUntil(() => mock.annotationMutations.some(args => args.action === "update" &&
+      args.annotation.comment === "Use the revised Reynolds number."), "inline autosave");
+    await drawer.getByRole("button", { name: "关闭", exact: true }).click();
+    await tray.click();
+    assert.equal(await instruction.inputValue(), "Use the revised Reynolds number.");
+    await instruction.fill("Use the updated Reynolds number instead.");
+    await drawer.getByRole("button", { name: "发送给 Agent（2 条）" }).click();
+    await waitUntil(() => mock.messages.length === 1, "Agent received the queued instructions");
+    assert.match(mock.messages[0], /Use the updated Reynolds number instead\./);
+    assert.match(mock.messages[0], /Review the region/);
+    assert.doesNotMatch(mock.messages[0], /Review the text|Use the revised Reynolds number/);
+    await drawer.getByRole("button", { name: "跳转" }).first().click();
+    await drawer.waitFor({ state: "hidden" });
+    await tray.click();
+    await drawer.getByRole("button", { name: "移除" }).first().click();
+    await badge.filter({ hasText: /^1$/ }).waitFor();
+    await drawer.getByRole("button", { name: "清空", exact: true }).click();
+    await badge.waitFor({ state: "hidden" });
+  });
+});
+
+test("the Agent Queue skips flight with reduced motion and imports PDF notes into the tray", async () => {
+  const imported = { id: "review", page: 1, file: texPath, selected_text: "Reviewed", author: "Advisor", comment: "Check this.", status: "open" };
+  await withStudio({ apiVersion: 4, reviewAnnotations: [imported] }, async ({ page, app, mock }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    const tray = app.locator("[data-agent-tray-btn]");
+    const badge = tray.locator("[data-agent-tray-badge]");
+    const point = await pagePoint(app);
+    await app.locator("body").evaluate(node => {
+      new MutationObserver(records => {
+        if (records.some(record => [...record.addedNodes].some(added => added instanceof HTMLElement && added.hasAttribute("data-agent-orb")))) {
+          node.dataset.orbSeen = "true";
+        }
+      }).observe(node, { childList: true });
+    });
+    await page.mouse.move(...point(45, 87));
+    await page.mouse.down();
+    await page.mouse.move(...point(110, 123), { steps: 6 });
+    await page.mouse.up();
+    await app.getByRole("button", { name: "发给 AI" }).click();
+    await app.locator("#annotation").fill("Review");
+    await app.getByRole("button", { name: "加入批注" }).click();
+    await badge.filter({ hasText: /^1$/ }).waitFor();
+    assert.equal(await app.locator("body").getAttribute("data-orb-seen"), null);
+    await tray.click();
+    const drawer = app.getByRole("complementary", { name: "待发送给 Agent" });
+    await drawer.getByRole("button", { name: "导入 PDF" }).click();
+    await badge.filter({ hasText: /^2$/ }).waitFor();
+    assert.equal(await drawer.getByRole("textbox").nth(1).inputValue(), "Check this.");
+    assert.equal(mock.pdfImports.length, 1);
+  });
+});
+
 test("AI Fix sends the cited compile error to a new Flash background conversation", async () => {
   const first_error = { file: texPath, line: 12, message: "Missing $ inserted" };
   const diagnostics = { first_error, errors: [first_error], error_count: 1, warnings_count: 0,
@@ -1487,7 +1641,7 @@ for (const [kind, selected, tex, words, rects, point] of [
       assert.equal(mock.annotations[0].selected_text, selected);
       assert.deepEqual(mock.annotations[0].rects_bp, rects);
 
-      await app.getByRole("complementary", { name: "文档详情" }).waitFor();
+      await app.locator("[data-agent-tray-badge]").filter({ hasText: /^1$/ }).waitFor();
       await page.mouse.dblclick(...(await pagePoint(app))(...point));
       await waitUntil(() => mock.lookups.filter(request => request.semantic_field).length === 2, "direct field lookup");
       await app.locator(`[data-pdf-selection="${kind}"]`).first().waitFor();

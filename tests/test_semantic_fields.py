@@ -4,6 +4,7 @@ import shutil
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+import unicodedata
 
 from server.annotations import Annotations
 from server.synctex_engine import SyncIndex, pdf_line_metric, resolve_paragraph_edit_anchor, semantic_pdf_field
@@ -183,6 +184,95 @@ class SemanticFields(unittest.TestCase):
         self.assertTrue(field["is_math"])
         self.assertEqual(field["phrase_tex"], r"$2.5 \times 10^{-3}$")
         self.assertEqual(field["rects_bp"], [[72, 45, 64, 13], [136, 45, 16, 13]])
+
+    def test_trailing_exponent_with_different_pdf_text_layers(self):
+        prose = "The detectors and the trigger are identical throughout."
+        source = prose + " $5^{6}$\n\nThis paragraph starts below."
+        x = 40 + 8 * (len(prose) + 1)
+        for rows, exponent_x, exponent_y in (
+            ([metric(prose + " 56")], x + 8, 51),
+            ([metric(prose + " 5 6")], x + 16, 51),
+            ([metric(prose + " 5"), metric("6", x + 12, 38)], x + 12, 43),
+        ):
+            rows += [metric("This paragraph starts below.", y=62)]
+            for point in ((x + 4, 53), (exponent_x + 4, exponent_y)):
+                with self.subTest(rows=rows, point=point):
+                    field = self.field(source, rows, point, live=True)
+                    self.assertTrue(field["is_math"])
+                    self.assertEqual(field["math_inner"], "5^{6}")
+                    self.assertEqual(min(rx for rx, *_ in field["rects_bp"]), x)
+                    self.assertEqual(max(rx + rw for rx, _, rw, _ in field["rects_bp"]), exponent_x + 8)
+            self.assertIsNone(self.field(source, rows, (x - 20, 52), live=True))
+
+    def test_leading_parenthesized_math_and_trailing_detached_radical(self):
+        leading = self.field(r"\(5^{6}\) starts the paragraph.",
+                             [metric("5 6 starts the paragraph.")], (58, 52))
+        self.assertEqual((leading["math_inner"], leading["math_delim"]), ("5^{6}", [r"\(", r"\)"]))
+        self.assertEqual(leading["rects_bp"], [[40, 45, 24, 13]])
+        prose = "The measurements are comparable."
+        x = 40 + 8 * len(prose)
+        for glyph, top, live in (("√\ufe01", 38, False), ("\ufffd", 36, True)):
+            width = 8 * len(glyph)
+            radicand = x + 5 + width
+            rows = [metric(prose), metric(glyph, x + 3, top), metric("𝑓", radicand)]
+            for point in ((x + 7, top + 4), (radicand + 4, 52)):
+                field = self.field(prose + r" $\sqrt{f}$", rows, point, live=live)
+                self.assertEqual(field["math_inner"], r"\sqrt{f}")
+                self.assertTrue(field["selected_text"].startswith("√"))
+                self.assertEqual(field["rects_bp"], [[x + 3, top, width, 13], [radicand, 45, 8, 13]])
+
+    @unittest.skipUnless(Path(r"D:\Projects\Puff\main_v2.tex").is_file() and shutil.which("pdflatex"),
+                         "Puff source fixture or pdflatex is unavailable")
+    def test_trailing_math_glyphs_on_a_compiled_puff_copy(self):
+        import pymupdf
+        from server.compiler import Compiler, Request
+        from server.renderer import Renderer
+
+        # MiKTeX needs an isolated output path without the spaces/8.3 alias of Windows TEMP.
+        temp = TemporaryDirectory(prefix=".puff-test-", dir=Path(__file__).resolve().parents[1])
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name) / "project"
+        shutil.copytree(Path(r"D:\Projects\Puff"), root,
+                        ignore=shutil.ignore_patterns("build", ".git", ".vscode", "review"))
+        source = root / "main_v2.tex"
+        compiler = Compiler(temp.name)
+        self.addCleanup(compiler.close)
+        renderer = Renderer(temp.name)
+        self.addCleanup(renderer.close)
+        info, pdf, sync, compiled, *_ = compiler.compile(source, Request(None, None), lambda *args: args, use_fmt=False)
+        self.assertEqual(info["status"], "ok", info["diagnostics"].get("first_error"))
+        snapshot = renderer.snapshot(pdf, sync, compiled)
+
+        with pymupdf.open(stream=snapshot.pdf, filetype="pdf") as document:
+            for prose, formula, expected_glyphs in (("identical throughout.", "5^{6}", "56"),
+                    ("to be comparable.", r"\sqrt{f}", "√f")):
+                page, prose_box = next((page, boxes[0]) for page in document if (boxes := page.search_for(prose)))
+                glyphs = {}
+                for block in page.get_text("rawdict", flags=0)["blocks"]:
+                    for line in block.get("lines", ()):
+                        for span in line["spans"]:
+                            for glyph in span["chars"]:
+                                char = unicodedata.normalize("NFKC", glyph["c"])
+                                box = pymupdf.Rect(glyph["bbox"])
+                                if char in expected_glyphs and 0 <= box.x0 - prose_box.x1 <= 28 and box.intersects(
+                                        prose_box + (0, -8, 38, 0)):
+                                    glyphs[char] = box
+                self.assertEqual(set(glyphs), set(expected_glyphs))
+                for char, box in glyphs.items():
+                    with self.subTest(formula=formula, glyph=char):
+                        x, y = (box.tl + box.br) / 2
+                        field = snapshot.inverse(page.number + 1, x, y, selected_text=char, semantic=True)
+                        self.assertTrue(field.get("is_math"), field)
+                        self.assertEqual(field["math_inner"], formula)
+                        rects = field["rects_bp"]
+                        self.assertAlmostEqual(min(rect[0] for rect in rects), min(b.x0 for b in glyphs.values()), delta=0.3)
+                        self.assertAlmostEqual(max(rx + rw for rx, _, rw, _ in rects), max(b.x1 for b in glyphs.values()), delta=0.3)
+                        self.assertTrue(any(rx - 0.3 <= x <= rx + rw + 0.3 and ry - 0.3 <= y <= ry + rh + 0.3
+                                            for rx, ry, rw, rh in rects), rects)
+                        paragraph = resolve_paragraph_edit_anchor(snapshot, page.number + 1, x, y, char, root, source)
+                        self.assertEqual((paragraph["block_kind"], paragraph.get("math_inner")), ("math", formula), paragraph)
+                        self.assertTrue(paragraph["direct_editable"])
+                        self.assertEqual(paragraph["rects_bp"], rects)
 
     @unittest.skipUnless(Path(r"D:\Projects\Puff\main_v2.pdf").is_file(), "Puff PDF fixture is unavailable")
     def test_dean_formula_and_prose_height_on_a_puff_pdf_copy(self):

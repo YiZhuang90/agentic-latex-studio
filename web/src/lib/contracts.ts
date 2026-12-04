@@ -84,6 +84,8 @@ export interface ParagraphEditAnchor extends HeadingContext {
   block_kind?: "prose" | "heading" | "caption" | "title" | "metadata" | "cell" | "math";
   math_delim?: [string, string];
   math_inner?: string;
+  rects_bp?: Rect[];
+  selected_text?: string;
   prefix_text?: string;
   prefix_weight?: "bold" | "normal";
   prefix_style?: "italic" | "normal";

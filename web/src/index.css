@@ -168,7 +168,25 @@
   from { opacity: .55; transform: scaleX(1); }
   to { opacity: 0; transform: scaleX(4); }
 }
+.agent-queue-orb {
+  position: fixed;
+  z-index: 50;
+  width: 9px;
+  height: 9px;
+  margin: -4.5px 0 0 -4.5px;
+  border-radius: 50%;
+  pointer-events: none;
+  background: var(--brand);
+  box-shadow: 0 0 12px var(--brand), 0 0 24px color-mix(in srgb, var(--brand) 50%, transparent);
+}
+
+@keyframes agent-queue-enter {
+  from { transform: translateX(-100%); opacity: 0; }
+  to { transform: translateX(0); opacity: 1; }
+}
+
 @media (prefers-reduced-motion: no-preference) {
+  .agent-queue-panel { animation: agent-queue-enter 230ms cubic-bezier(.2,.75,.25,1) both; }
   .pdf-pulse { animation: pdf-pulse 650ms ease-in-out 3; }
   .pdf-caret { animation: pdf-caret-blink 1.05s ease-in-out infinite; }
   .pdf-caret-ripple { position: absolute; inset: 0; background: inherit; animation: pdf-caret-ripple 160ms ease-out both; }

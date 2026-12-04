@@ -755,11 +755,12 @@ export function PdfPageSurface({
         return;
       }
       if (selectedFigureId) onSelectFigure?.(undefined);
-      const structural = words.some(([x0, y0, x1, y1, , region]) =>
-        region && x0 <= point[0] && point[0] <= x1 && y0 <= point[1] && point[1] <= y1);
-      const hit = (onText(...point) || structural) ? hitTestPageLines(lines, ...point, 5) : null;
-      if (onClickProse && (hit || lines.length === 0)) {
-        const clicked_word = hit ? lines[hit.lineIdx].words[hit.wordIdx].text : "";
+      const rawWord = visibleWords.find(word => !marginNumbers.has(word) &&
+        word[0] <= point[0] && point[0] <= word[2] && word[1] <= point[1] && point[1] <= word[3]);
+      const hit = onText(...point) ? hitTestPageLines(lines, ...point, 5) : null;
+      // Shifted scripts can sit outside the line bands used for dragging prose.
+      if (onClickProse && (rawWord || hit || lines.length === 0)) {
+        const clicked_word = rawWord?.[4] ?? (hit ? lines[hit.lineIdx].words[hit.wordIdx].text : "");
         onClickProse({ page, x_bp: point[0], y_bp: point[1], clicked_word, clientX: event.clientX, clientY: event.clientY });
       } else {
         onPaperClick(...point);

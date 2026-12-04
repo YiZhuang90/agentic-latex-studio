@@ -950,8 +950,9 @@ class TurboTests(TemporaryCase):
         for line in first["text_lines"]:
             self.assertEqual(len(line["char_xs_bp"]), len(line["text"]) + 1)
         self.assertGreater(session.extract_page_text(1)["page_width_bp"], 0)
-        text = " ".join(line["text"] for line in lines)
-        self.assertIn("subcritical transition governed by stochastic processes (Avila et al. 2011). Below the onset", text)
+        text = " ".join(line["text"] for line in lines if not line["text"].strip().isdigit())
+        self.assertRegex(text, r"subcritical transition governed by stochastic processes(?: figure \d+)? "
+                               r"\(Avila et al\. 2011\)\. Below the onset")
         self.assertIn("sufficiently", text)
         chars = [chr(char["c"]) for line in lines for char in line["chars"]]
         clean = sum(char != "\ufffd" and not unicodedata.category(char).startswith("C") for char in chars)
