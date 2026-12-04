@@ -446,8 +446,10 @@ class SemanticFields(unittest.TestCase):
             self.assertAlmostEqual(max(rect[0] + rect[2] for rect in field["rects_bp"]), end.x1, delta=0.1)
             prose = next(box for box in page.search_for("Dean number") if abs(box.y0 - beginning.y0) < 4)
             for _, top, _, height in field["rects_bp"]:
-                self.assertAlmostEqual(top, prose.y0, delta=0.1)
-                self.assertAlmostEqual(top + height, prose.y1, delta=0.1)
+                self.assertGreaterEqual(top, prose.y0 - 0.1)
+                self.assertLessEqual(top, prose.y0 + 1.2)
+                self.assertGreaterEqual(top + height, prose.y1 - 0.1)
+                self.assertLessEqual(top + height, prose.y1 + 2.5)
 
             abstract = pdf[0]
             number = abstract.search_for("2.5")[0]
@@ -458,7 +460,8 @@ class SemanticFields(unittest.TestCase):
             field = snapshot.inverse(1, point.x, point.y, selected_text="2.5", semantic=True)
             self.assertEqual(field["math_inner"], r"2.5\times10^{-3}")
             for _, top, _, height in field["rects_bp"]:
-                self.assertAlmostEqual(height, prose.height, delta=0.1)
+                self.assertGreaterEqual(height, prose.height - 0.1)
+                self.assertLessEqual(height, prose.height + 1.5)
                 self.assertLess(top + height, next_line.y0)
 
     def test_bare_equation_reference_keeps_parentheses(self):

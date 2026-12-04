@@ -3197,12 +3197,19 @@ def _page_prose_band(rows):
 def _prose_band(row, page_band):
     height, below = page_band
     top, bottom = row.get("text_band_bp", (row["y0_bp"], row["y1_bp"]))
+    base = row["baseline_y_bp"]
+    desc = max(below, min(height * 0.14, 1.35))
     if height * 0.85 <= bottom - top <= height * 1.15:
+        if bottom < base + 1.0:
+            pad = (base + desc) - bottom
+            return top + min(pad * 0.5, 0.8), base + desc
         return top, bottom
     if "text_band_bp" in row:
         center = (top + bottom) / 2
+        if center + height / 2 < base + 1.0:
+            return base + desc - height, base + desc
         return center - height / 2, center + height / 2
-    bottom = row["baseline_y_bp"] + below
+    bottom = base + desc
     return bottom - height, bottom
 
 
