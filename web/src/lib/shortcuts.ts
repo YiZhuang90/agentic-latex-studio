@@ -1,6 +1,12 @@
 export const headingLevels = ["body", "h1", "h2", "h3"] as const;
 export type HeadingLevel = (typeof headingLevels)[number];
 
+export function headingConflict(level: HeadingLevel, preceding?: number) {
+  const depth = headingLevels.indexOf(level);
+  if (preceding === 0 && depth >= 2) return "上方尚无 H1，避免产生 0.1 编号";
+  if (preceding === 1 && depth === 3) return "当前 H1 下尚无 H2，避免产生 x.0.1 编号";
+}
+
 export const shortcutGroups = [
   ["编辑与格式", [
     ["undo", "撤销", [["Z"]]],

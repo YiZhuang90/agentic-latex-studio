@@ -50,7 +50,15 @@ export interface PdfLineMetric {
   width_bp: number;
   char_xs_bp?: number[];
 }
-export interface ParagraphEditAnchor {
+export type HeadingDepth = 0 | 1 | 2 | 3;
+
+interface HeadingContext {
+  heading_level?: HeadingDepth;
+  preceding_heading_level?: HeadingDepth;
+  has_child_headings?: boolean;
+}
+
+export interface ParagraphEditAnchor extends HeadingContext {
   direct_editable: boolean;
   direct_edit_reason?: string;
   file: string;
@@ -229,7 +237,7 @@ export interface StyleContext {
   color_syntax?: "textcolor" | "color_group";
   is_note: boolean;
 }
-export interface Anchor {
+export interface Anchor extends HeadingContext {
   editable?: boolean;
   direct_editable?: boolean;
   direct_edit_reason?: string;

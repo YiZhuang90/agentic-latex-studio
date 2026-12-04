@@ -914,6 +914,15 @@ def parse_bib_database(source_root, directory=None, *, main_tex=None, project_te
                         label = clean_opt or key
                         search = _query_cite_plain(clean_opt) if clean_opt else _key_cite_tokens(key)
                         entries[key] = {"key": key, "label": label, "title": "", "search": search}
+                for aux_path in sorted(bbl_dir.glob("*.aux")):
+                    try:
+                        text, _ = decode_source(aux_path.read_bytes())
+                    except OSError:
+                        continue
+                    for match in re.finditer(r"\\bibcite\{([^{}]+)\}\{\{?(\d+)\}", text):
+                        key, number = match.groups()
+                        entry = entries.setdefault(key, {"key": key, "label": key, "title": "", "search": _key_cite_tokens(key)})
+                        entry.setdefault("number", number)
         except OSError:
             pass
     return entries
@@ -1847,6 +1856,7 @@ def _match_single_citation(
     full_text=None,
     snippet_offset=0,
     label_map=None,
+    full_field=False,
 ):
     cite_atoms = []
     for a in atoms:
@@ -1859,13 +1869,27 @@ def _match_single_citation(
     if not cite_atoms:
         return None
     q_cite = _query_cite_plain(selected_text)
-    if not q_cite:
-        return None
-    # Guard against matching a long prose phrase to a single citation atom
-    if len(q_cite.split()) > 6:
+    numeric_groups = re.split(r"\s*[,;]\s*", selected_text.strip()[1:-1]) if full_field and selected_text.startswith("[") else []
+    if not numeric_groups and (not q_cite or (not full_field and len(q_cite.split()) > 6)):
         return None
     scored = []
     for s, e, keys in cite_atoms:
+        if numeric_groups:
+            numbers = {(bib_map or {}).get(key, {}).get("number", "") for key in keys}
+            if "" not in numbers and all(part.isdigit() for part in numbers):
+                # Compare ranges without expanding unbounded numbers from the PDF.
+                values = set(map(int, numbers))
+                count = 0
+                for group in numeric_groups:
+                    bounds = list(map(int, re.split(r"\s*[–-]\s*", group)))
+                    lo, hi = bounds[0], bounds[-1]
+                    if sum(lo <= n <= hi for n in values) != hi - lo + 1:
+                        break
+                    count += hi - lo + 1
+                else:
+                    if count == len(values):
+                        scored.append((1.0, -len(keys), s, e))
+            continue
         cand = _cite_keys_plain(keys, bib_map)
         if not cand:
             continue
@@ -2215,7 +2239,7 @@ def _detect_math_expression(phrase_tex, macros=None):
     return None
 
 
-def _detect_citation_expression(phrase_tex, bib_map=None):
+def _detect_citation_expression(phrase_tex, bib_map=None, *, full_candidates=False):
     trimmed = (phrase_tex or "").strip()
     cm = _CITE_CMD_RE.match(trimmed)
     if not cm:
@@ -2226,7 +2250,8 @@ def _detect_citation_expression(phrase_tex, bib_map=None):
         "is_citation": True,
         "cite_cmd": cmd_name,
         "cite_keys": cite_keys,
-        "available_cites": _format_available_cites(bib_map, priority_keys=cite_keys),
+        "available_cites": _format_available_cites(bib_map, priority_keys=cite_keys,
+                                                  limit=len(bib_map or {}) if full_candidates else 60),
     }
 
 
@@ -2242,7 +2267,7 @@ _REF_ITEM_RE = re.compile(
 _REF_CONNECTOR_RE = re.compile(r"^(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s*;\s*|\s*--\s*|\s*-\s*|\s+to\s+)$", re.I)
 
 
-def _detect_cross_ref_expression(phrase_tex, label_map=None):
+def _detect_cross_ref_expression(phrase_tex, label_map=None, *, full_candidates=False):
     if not phrase_tex or "ref{" not in phrase_tex:
         return None
     lead_ws = len(phrase_tex) - len(phrase_tex.lstrip())
@@ -2316,7 +2341,7 @@ def _detect_cross_ref_expression(phrase_tex, label_map=None):
     return {
         "is_cross_ref": True,
         "ref_items": items,
-        "available_labels": _format_available_labels(label_map),
+        "available_labels": _format_available_labels(label_map, limit=len(label_map or {}) if full_candidates else 120),
     }
 
 
@@ -2900,6 +2925,17 @@ class SyncIndex:
         )
         phrase_start = span_start + rel_p_start
         phrase_end = span_start + rel_p_end
+        hierarchy = _heading_context(full_text, phrase_start, phrase_end, eff_selected)
+        heading = hierarchy.get("heading")
+        if heading and has_selection:
+            body_end = heading["span"][1] - 1
+            body_start = body_end - len(heading["body"])
+            if phrase_start < body_start or phrase_end > body_end:
+                a, b = narrow_phrase_span(
+                    heading["body"], eff_selected, bib_map=bib_map, macros=macros, label_map=label_map,
+                    full_text=full_text, snippet_offset=body_start,
+                )
+                phrase_start, phrase_end = body_start + a, body_start + b
         phrase_tex = full_text[phrase_start:phrase_end]
 
         math_info = _detect_math_expression(phrase_tex, macros=macros)
@@ -2949,6 +2985,7 @@ class SyncIndex:
             "context_before": ctx_before,
             "context_after": ctx_after,
             "source_sha256": hashlib.sha256(raw).hexdigest(), "confidence": confidence,
+            **hierarchy,
         }
         if math_info:
             result.update(math_info)
@@ -2965,10 +3002,6 @@ class SyncIndex:
             result.setdefault("math_macros", dict(macros))
             result.setdefault("available_cites", _format_available_cites(bib_map))
             result.setdefault("available_labels", _format_available_labels(label_map))
-            if has_selection and direct_editable:
-                heading = _heading_at(full_text, phrase_start, phrase_end)
-                if heading:
-                    result["heading"] = heading
         return result
 
 
@@ -2977,20 +3010,44 @@ _SCOPED_TEXT_CMD_RE = re.compile(
     r"\s*(?:\[[^\]]*\]\s*)?\{"
 )
 
-_HEADING_RE = re.compile(r"\\(?P<cmd>section|subsection|subsubsection)(?![a-zA-Z])\*?\s*(?:\[[^\]]*\]\s*)?\{")
+_HEADING_RE = re.compile(r"(?<!\\)\\(section|subsection|subsubsection)\*?\s*(?:\[[^\]]*\]\s*)?\{")
+_HEADING_LEVELS = {"section": 1, "subsection": 2, "subsubsection": 3}
 
 
-def _heading_at(source, start, end):
-    for match in _HEADING_RE.finditer(source, 0, end):
-        first = match.start()
-        line_start = source.rfind("\n", 0, first) + 1
-        if len(_strip_tex_comment(source[line_start:first])) < first - line_start:
+def _heading_context(source, start, end, selected_text=""):
+    masked = _without_comments(source)
+    start += len(masked[start:end]) - len(masked[start:end].lstrip())
+    preceding = 0
+    current = None
+    children = False
+    for match in _HEADING_RE.finditer(masked):
+        first, body_start = match.span()
+        level = _HEADING_LEVELS[match[1]]
+        if current and first < current[2]:
             continue
-        last = _scan_balanced_group(source, match.end() - 1, "{", "}")
-        if first <= start < last and end <= last and source[last - 1:last] == "}":
-            return {"command": match["cmd"], "span": [first, last], "tex": source[first:last],
-                    "body": source[match.end():last - 1]}
-    return None
+        if current:
+            children = level > current[0]
+            break
+        if first >= end:
+            break
+        last = _scan_balanced_group(masked, body_start - 1)
+        if masked[last - 1:last] != "}":
+            continue
+        body = source[body_start:last - 1]
+        # A line-based anchor can also include the heading's attached label.
+        if first <= start < last and (end <= last or not selected_text or
+                                      plain_text(selected_text, strip_numbers=True) == plain_text(body, strip_numbers=True)):
+            current = (level, first, last, body, match[1])
+        elif last <= start and (level == 1 or preceding >= level - 1):
+            preceding = level
+    out = {"heading_level": 0, "preceding_heading_level": preceding, "has_child_headings": children}
+    if current:
+        level, first, last, body, command = current
+        out.update(heading_level=level,
+                   heading={"command": command, "span": [first, last], "tex": source[first:last], "body": body})
+    return out
+
+
 _METADATA_CMD_RE = re.compile(
     r"\\(?P<cmd>author|affiliation|affil|institute|address|date|thanks|corresp|email|shortauthor|dedicatory|preprint)\*?"
     r"\s*(?:\[[^\]]*\]\s*)?\{"
@@ -3067,13 +3124,51 @@ def pdf_line_metric(line):
 
 
 _PDF_CITATION = re.compile(
-    r"\[\d+(?:\s*[,;–-]\s*\d+)*\]|\((?=[^()]{1,130}\))(?:[^()]*[^\W\d_][^()]*\b\d{4}[a-z]?[^()]*)\)"
-    r"|\b[A-Z][\w’'-]+(?:\s+(?:et al\.|and [A-Z][\w’'-]+))?\s*\(\d{4}[a-z]?\)"
+    r"\[\s*\d+(?:\s*[,;–-]\s*\d+)*\s*\]|\((?=[^()]*[^\W\d_])[^()]*\b\d{4}[a-z]?[^()]*\)"
+    r"|\b[^\W\d_][\w’'-]+(?:\s+(?:et\s+al\.|(?:and|&)\s+[^\W\d_][\w’'-]+))?\s*\(\d{4}[a-z]?\)"
 )
 _PDF_REFERENCE = re.compile(
-    r"\b(?:fig(?:ure)?s?\.?|tables?|eq(?:uation)?s?\.?|sec(?:tion)?s?\.?|appendix|chapters?)\s+"
-    r"(?:\(\d+(?:\.\d+)*\)|\d+(?:\.\d+)*)", re.I,
+    r"(?:§\s*|\b(?:fig(?:ure)?s?\.?|tabs?\.?|tables?|eq(?:uation)?s?\.?|sec(?:tion)?s?\.?|appendix|chapters?)\s+)"
+    r"(?:\(\d+(?:\.\d+)*\)|\d+(?:\.\d+)*)(?!\w|\.\d)", re.I,
 )
+
+
+def _semantic_rows(metrics, hit):
+    """Read contiguous PDF spans in visual order, including nearby wrapped lines in the same column."""
+    near = [row for row in metrics if abs(row["baseline_y_bp"] - hit["baseline_y_bp"]) <= 72]
+    lines = []
+    for row in sorted(near, key=lambda row: row["x0_bp"]):
+        for line in lines:
+            prev = line[-1]
+            gap = row["x0_bp"] - prev["x1_bp"]
+            dy = abs(row["baseline_y_bp"] - prev["baseline_y_bp"])
+            if -1 <= gap <= 12 and (dy <= 2.5 or (gap <= 3 and dy <= 8 and
+                    min(row["y1_bp"], prev["y1_bp"]) > max(row["y0_bp"], prev["y0_bp"]))):
+                line.append(row)
+                break
+        else:
+            lines.append([row])
+    clicked = next(line for line in lines if hit in line)
+    left, right = clicked[0]["x0_bp"], clicked[-1]["x1_bp"]
+    baseline = clicked[0]["baseline_y_bp"]
+    aligned = [line[0]["baseline_y_bp"] for line in lines if line[0]["x0_bp"] < right and line[-1]["x1_bp"] > left]
+    offsets = []
+    rendered = ""
+    for line in sorted(lines, key=lambda line: line[0]["baseline_y_bp"]):
+        line_y = line[0]["baseline_y_bp"]
+        if line[0]["x0_bp"] >= right or line[-1]["x1_bp"] <= left:
+            # A citation can end at the right margin and continue on a short, left-aligned line.
+            wraps = (6 < line_y - baseline <= 22 and line[-1]["x1_bp"] <= left or
+                     6 < baseline - line_y <= 22 and line[0]["x0_bp"] >= right)
+            if not wraps or any(abs(line_y - other_y) <= 2.5 for other_y in aligned):
+                continue
+        rendered += "\n" if rendered else ""
+        for i, row in enumerate(line):
+            if i and row["x0_bp"] - line[i - 1]["x1_bp"] > 1:
+                rendered += " "
+            offsets.append((row, len(rendered)))
+            rendered += row["text"]
+    return rendered, offsets
 
 
 def semantic_pdf_field(index, anchor, page, x, y, metrics, source_overrides=None, *, live=False):
@@ -3106,7 +3201,8 @@ def semantic_pdf_field(index, anchor, page, x, y, metrics, source_overrides=None
         if span:
             raw = source[slice(*span)]
             info = (_detect_math_expression(raw, macros) if kind == "math" else
-                    _detect_citation_expression(raw, bib) if kind == "cite" else _detect_cross_ref_expression(raw, labels))
+                    _detect_citation_expression(raw, bib, full_candidates=True) if kind == "cite" else
+                    _detect_cross_ref_expression(raw, labels, full_candidates=True))
             out.update(phrase_span=list(span), phrase_tex=raw, style_context=None,
                        direct_editable=bool(anchor.get("editable")), is_math=False, is_citation=False, is_cross_ref=False)
             if encoding == "utf-8":
@@ -3117,12 +3213,10 @@ def semantic_pdf_field(index, anchor, page, x, y, metrics, source_overrides=None
         return out
 
     # The same environment can own several separated PDF fragments and equation numbers.
-    low = offsets[max(0, first - 36)]
-    high = offsets[min(last + 35, len(offsets) - 1)]
-    for block in _DISPLAY_MATH_RE.finditer(source, low):
-        if block.start() >= high:
+    for block in _DISPLAY_MATH_RE.finditer(_without_comments(source)):
+        if block.start() >= stop:
             break
-        if block.start() >= stop or block.end() <= start:
+        if block.end() <= start:
             continue
         lo = source.count("\n", 0, block.start()) + 1
         hi = lo + block[0].count("\n")
@@ -3143,22 +3237,19 @@ def semantic_pdf_field(index, anchor, page, x, y, metrics, source_overrides=None
             math_rows.discard("")
             rows = [row for row in metrics if abs(row["baseline_y_bp"] - hit["baseline_y_bp"]) <= 24 * len(pieces) and
                     _math_plain(re.sub(r"\s+\(\d+(?:\.\d+)*\)\s*$", "", row["text"])).replace(" ", "") in math_rows]
+        if rows:
+            rows += [row for row in metrics if row not in rows and re.fullmatch(r"\(\d+(?:\.\d+)*\)", row["text"]) and
+                     any(abs(row["baseline_y_bp"] - math_row["baseline_y_bp"]) <= 2.5 for math_row in rows)]
         if hit in rows:
             rows.sort(key=lambda row: (round(row["baseline_y_bp"] / 3), row["x0_bp"]))
             return result("math", "\n".join(row["text"] for row in rows), list(map(rect, rows)), block.span())
 
     # Include nearby lines in the same column so wrapped citations keep both fragments.
-    rows = sorted((row for row in metrics if abs(row["baseline_y_bp"] - hit["baseline_y_bp"]) <= 36 and
-                   row["x0_bp"] < hit["x1_bp"] and row["x1_bp"] > hit["x0_bp"]),
-                  key=lambda row: row["baseline_y_bp"])
-    starts = [0]
-    for row in rows:
-        starts.append(starts[-1] + len(row["text"]) + 1)
-    rendered = "\n".join(row["text"] for row in rows)
+    rendered, offsets_in_pdf = _semantic_rows(metrics, hit)
 
     def fragments(a, b):
         return [rect(row, max(0, a - off), min(len(row["text"]), b - off))
-                for row, off in zip(rows, starts) if a < off + len(row["text"]) and b > off]
+                for row, off in offsets_in_pdf if a < off + len(row["text"]) and b > off]
 
     def contains(rects):
         return any(rx - 1 <= x <= rx + rw + 1 and ry - 1 <= y <= ry + rh + 1 for rx, ry, rw, rh in rects)
@@ -3166,9 +3257,13 @@ def semantic_pdf_field(index, anchor, page, x, y, metrics, source_overrides=None
     # SyncTeX can report an adjacent source line when PDF prose wraps or joins source lines.
     start = offsets[max(0, first - 2)]
     snippet = source[start:offsets[min(last + 1, len(offsets) - 1)]]
-    atoms = _collect_flat_atoms(snippet)
+    masked = _without_comments(snippet)
+    atoms = _collect_flat_atoms(masked)
     cites = [(a, b) for a, b, kind, *_ in atoms if kind == "cmd" and _CITE_CMD_RE.match(snippet[a:b])]
-    refs = list(_REF_ITEM_RE.finditer(snippet))
+    refs = list(_REF_ITEM_RE.finditer(masked))
+
+    def ref_span(ref):
+        return ref.start(), ref.end(3) + 1 if "(" not in ref[1] else ref.end()
 
     for kind, pattern in (("cite", _PDF_CITATION), ("ref", _PDF_REFERENCE)):
         for match in pattern.finditer(rendered):
@@ -3178,20 +3273,21 @@ def semantic_pdf_field(index, anchor, page, x, y, metrics, source_overrides=None
             span = None
             if kind == "cite":
                 span = _match_single_citation(snippet, atoms, match[0], bib,
-                                              context_before=rendered[:match.start()], context_after=rendered[match.end():])
+                                              context_before=rendered[:match.start()], context_after=rendered[match.end():],
+                                              full_field=True)
                 if span is None and len(cites) == 1:
                     span = cites[0]
             else:
                 matching = [ref for ref in refs if plain_text(_expand_refs_for_scoring(ref[0], labels), strip_numbers=False)
                             == plain_text(match[0], strip_numbers=False)]
                 if len(matching) == 1:
-                    span = matching[0].span()
+                    span = ref_span(matching[0])
             if span is None:
                 literal = list(re.finditer(re.escape(" ".join(match[0].split())).replace(r"\ ", r"[\s~]+"), snippet, re.I))
                 if len(literal) == 1:
                     span = literal[0].span()
             absolute = tuple(start + pos for pos in span) if span else None
-            return result(kind, match[0].replace("\n", " "), boxes, absolute)
+            return result(kind, " ".join(match[0].split()), boxes, absolute)
 
     for ref in refs:
         label = labels.get(ref[3], {})
@@ -3202,7 +3298,8 @@ def semantic_pdf_field(index, anchor, page, x, y, metrics, source_overrides=None
         for match in re.finditer(r"(?<![\w.])" + re.escape(printed) + r"(?!\w|\.\d)", rendered):
             boxes = fragments(*match.span())
             if contains(boxes):
-                return result("ref", match[0], boxes, (start + ref.start(), start + ref.end()))
+                a, b = ref_span(ref)
+                return result("ref", match[0], boxes, (start + a, start + b))
 
     # Normalize glyph by glyph so the matched PDF range still has exact display offsets.
     folded = [(i, token) for i, ch in enumerate(rendered) if (token := "." if ch == "." else _math_plain(ch))]
@@ -3247,7 +3344,7 @@ def _split_margin_lines(lines, pw, ph, body_x0, body_x1):
     return prose_lines, margin_lines
 
 
-def _extract_pdf_lines_fast(pdf_bytes: bytes, page_num: int) -> tuple[list[dict], list[dict], float, float, float, float]:
+def _extract_pdf_lines_fast(pdf_bytes: bytes, page_num: int, *, keep_math_glyphs=False) -> tuple[list[dict], list[dict], float, float, float, float]:
     """Extract prose lines + exact char boxes + lineno margin stubs using rawdict flags=0 (ZERO image decoding)."""
     import pymupdf as fitz
 
@@ -3375,6 +3472,9 @@ def _extract_pdf_lines_fast(pdf_bytes: bytes, page_num: int) -> tuple[list[dict]
                 prev["spans"] = list(prev["spans"]) + spacer + list(ln["spans"])
                 continue
         merged.append(ln)
+
+    if keep_math_glyphs:
+        return merged, margin_lines, pw, ph, body_x0, body_x1
 
     # Drop/absorb tiny floating inline math glyph stubs (e.g. TeX \sqrt radical '√' floating above its host line)
     cleaned: list[dict] = []
@@ -4070,6 +4170,11 @@ def resolve_paragraph_edit_anchor(
             if not prev_s or prev_s.startswith("%") or _PARA_BOUNDARY_CMD_RE.match(prev):
                 break
             p_start -= 1
+        if p_start < line_no:
+            # A multi-line heading's closing line can look like ordinary prose.
+            previous = _find_enclosing_scoped_command(full_text, line_offsets[p_start - 1], line_offsets[p_start], "")
+            if previous and previous[1] < line_offsets[line_no - 1]:
+                p_start = full_text.count("\n", 0, previous[1]) + 2
 
         # Expand downward to end of paragraph
         p_end = line_no
@@ -4100,6 +4205,8 @@ def resolve_paragraph_edit_anchor(
     span_end -= trail
     if span_end <= span_start:
         return reject("未定位到可编辑的正文段落", str(target_file), line_no)
+    hierarchy = (_heading_context(full_text, span_start, span_end, query_word) if block_kind == "heading" else
+                 _heading_context(full_text, anchor_s_off, anchor_e_off, query_word))
 
     para_start, para_end = span_start, span_end
     tex_snippet = full_text[span_start:span_end]
@@ -4134,6 +4241,7 @@ def resolve_paragraph_edit_anchor(
     if source_window:
         return {"direct_editable": True, "file": str(target_file), "line": start_line,
                 "edit_span": [span_start, span_end], "tex_snippet": tex_snippet, "source_sha256": source_sha256,
+                **hierarchy,
                 **({"line_ending": "\r\n"} if "\r\n" in full_text else {})}
 
     # 5. Compute rendered PDF paragraph_box_bp, typography, prefix, and cross-page slicing
@@ -4385,5 +4493,6 @@ def resolve_paragraph_edit_anchor(
         "available_labels": inv.get("available_labels") or _format_available_labels(label_map),
         "math_macros": macros,
         "style_context": style_ctx,
+        **hierarchy,
         **(math or {}),
     }

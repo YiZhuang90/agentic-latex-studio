@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { searchPage } from "../src/lib/selection.ts";
-import { getShortcut, shortcutGroups } from "../src/lib/shortcuts.ts";
+import { getShortcut, headingConflict, headingLevels, shortcutGroups } from "../src/lib/shortcuts.ts";
 
 test("every advertised shortcut resolves with Ctrl and Cmd", () => {
   for (const mod of ["ctrlKey", "metaKey"]) {
@@ -25,6 +25,20 @@ test("modified chords distinguish academic actions from native copy and ignore I
   assert.equal(getShortcut({ ctrlKey: true, key: "u", altKey: true }), undefined);
   assert.equal(getShortcut({ ctrlKey: true, key: "0", altKey: true }), "body");
   assert.equal(getShortcut({ key: "u" }), undefined);
+});
+
+test("heading shortcuts use the same hierarchy guardrails as the dropdown", () => {
+  const blockedBy = [2, 3, 4, 4];
+  for (const [preceding, firstBlocked] of blockedBy.entries()) {
+    for (const [depth, level] of headingLevels.entries()) {
+      const action = getShortcut({ ctrlKey: true, altKey: true, key: String(depth) });
+      assert.equal(action, level);
+      const conflict = headingConflict(action, preceding);
+      assert.equal(Boolean(conflict), depth >= firstBlocked);
+      if (conflict) assert.ok(conflict.includes(preceding === 0 ? "H1" : "H2"));
+    }
+  }
+  assert.equal(headingConflict("h3"), undefined, "supports older backends without hierarchy metadata");
 });
 
 test("PDF search yields precise rectangles across adjacent text-layer lines", () => {

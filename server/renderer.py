@@ -116,24 +116,34 @@ class Snapshot:
         page_x, page_y = x, y
         x, y = transform_point(derotation, x, y)
         raw_rect = transform_rect(derotation, rect) if rect else None
-        def lookup(hint):
+        def lookup(hint, selection_rect=raw_rect):
             return self.index.inverse(
-                page, x, y, raw_rect, hint, context_before=context_before, context_after=context_after,
+                page, x, y, selection_rect, hint, context_before=context_before, context_after=context_after,
                 source_overrides=source_overrides, live_layout=live_word is not None,
             )
 
         if semantic:
             # A fragment such as a citation year can match the bibliography better than the clicked source.
-            result = lookup("") if live_lines is None else lookup(live_word or "")
+            result = lookup("" if live_lines is None else live_word or "", None)
+            field_x, field_y = page_x, page_y
+            metrics = live_lines
             if live_lines is None:
                 with MUPDF_LOCK:
-                    lines, *_ = _extract_pdf_lines_fast(self.pdf, page)
-                field = semantic_pdf_field(self.index, result, page, x, y, list(map(pdf_line_metric, lines)), source_overrides)
-                if field:
-                    field["rects_bp"] = [transform_rect(rotation, box) for box in field["rects_bp"]]
-            else:
-                field = semantic_pdf_field(self.index, result, page, page_x, page_y, live_lines, source_overrides, live=True)
+                    lines, margins, *_ = _extract_pdf_lines_fast(self.pdf, page, keep_math_glyphs=True)
+                metrics = list(map(pdf_line_metric, lines + margins))
+                field_x, field_y = x, y
+            field = semantic_pdf_field(self.index, result, page, field_x, field_y, metrics, source_overrides,
+                                       live=live_lines is not None)
+            if field and "phrase_span" not in field:
+                # Wrapped PDF text sometimes points to a neighbouring source line or a generated .bbl entry.
+                refined = lookup(field["selected_text"], None)
+                resolved = semantic_pdf_field(self.index, refined, page, field_x, field_y, metrics, source_overrides,
+                                              live=live_lines is not None)
+                if resolved and "phrase_span" in resolved:
+                    result, field = refined, resolved
             if field:
+                if live_lines is None:
+                    field["rects_bp"] = [transform_rect(rotation, box) for box in field["rects_bp"]]
                 result.update(field)
                 return result
         result = lookup(selected_text or (self.word_at(page, x, y) if live_word is None else live_word))

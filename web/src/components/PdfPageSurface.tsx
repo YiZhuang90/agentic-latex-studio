@@ -765,33 +765,19 @@ export function PdfPageSurface({
   function doubleClick(event: MouseEvent<HTMLElement>) {
     if (!event.currentTarget.contains(event.target as Node) || (event.target as HTMLElement).closest("[data-pdf-control]")) return;
     if (!interactive || event.ctrlKey || event.altKey) return;
+    event.preventDefault();
+    window.getSelection()?.removeAllRanges();
     const point = coordinates(event.clientX, event.clientY, event.currentTarget);
     const hit = hitTestPageLines(lines, point[0], point[1], 8);
-    if (!hit) {
-      onSelect(page, { rect: [...point, 0, 0], text: "", box: false, jump: false, semanticPoint: point });
-      return;
+    const word = hit && lines[hit.lineIdx]?.words[hit.wordIdx];
+    const selection: Selection = { rect: [...point, 0, 0], text: "", box: false, jump: false, semanticPoint: point };
+    if (hit && word?.text) {
+      const startHit: TextHit = { ...hit, charOffset: 0, snapX: word.x0, pullX: word.x0 };
+      const endHit: TextHit = { ...hit, charOffset: word.chars.length, snapX: word.x1, pullX: word.x1 };
+      const rect = buildSelectionRibbons(lines, startHit, endHit.lineIdx, endHit.snapX, false)[0]?.rect;
+      if (rect) Object.assign(selection, { rect, text: word.text, ...extractSurroundingContext(lines, startHit, endHit) });
     }
-    const line = lines[hit.lineIdx];
-    const word = line?.words[hit.wordIdx];
-    if (!word || !word.text) return;
-    const startHit: TextHit = { ...hit, charOffset: 0, snapX: word.x0, pullX: word.x0 };
-    const endHit: TextHit = { ...hit, charOffset: word.chars.length, snapX: word.x1, pullX: word.x1 };
-    const committed = buildSelectionRibbons(lines, startHit, endHit.lineIdx, endHit.snapX, false);
-    if (committed.length) {
-      const rects = committed.map(r => r.rect);
-      const { contextBefore, contextAfter } = extractSurroundingContext(lines, startHit, endHit);
-      onSelect(page, {
-        rect: rects[0],
-        rects,
-        anchorRect: rects[0],
-        text: word.text,
-        semanticPoint: point,
-        contextBefore,
-        contextAfter,
-        box: false,
-        jump: false,
-      });
-    }
+    onSelect(page, selection);
   }
 
   function contextMenu(event: MouseEvent<HTMLElement>) {

@@ -26,10 +26,10 @@ import type { ImportPdfAnnotationsResponse } from "./lib/contracts";
 import type { AgentFixItem, AgyProjectItem, Anchor, Annotation, BBox, CheckpointEntry, CheckpointListResponse, ExportMode, ExportResponse, FixDiagnosticsResponse, Focus, InsertAnchor, InsertKind, LocalReplacementItem, ParagraphEditAnchor, PdfLineMetric, ProjectListResponse, Projection, ProofreadCategory, ProofreadResponse, Rect, RenderedFigure, RenderedRemark, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, TurboEditFrameResponse, TurboHealth, WarningItem, Word } from "./lib/contracts";
 import { createTranslator, loadLang, saveLang, SUPERPOWER_DESC_EN, type Lang } from "./lib/i18n";
 import { CitationEditor, VisualMathEditor } from "./lib/mathEdit";
-import { CrossRefEditor, headingEdit, InstantProseEditor, matchTurboProse, phraseDeletion, phraseFormatEdit, ProseFormatPill, reconcileTurboCaret, SendToAiButton, turboCursorAt, turboProseDelta, turboProseText, type PdfCaret, type ProseEditorControls, type StageAEdit, type TurboCursor } from "./lib/proseEdit";
+import { CrossRefEditor, headingDepth, headingEdit, InstantProseEditor, matchTurboProse, phraseDeletion, phraseFormatEdit, ProseFormatPill, reconcileTurboCaret, SendToAiButton, turboCursorAt, turboProseDelta, turboProseText, type PdfCaret, type ProseEditorControls, type StageAEdit, type TurboCursor } from "./lib/proseEdit";
 import { Scheduler } from "./lib/scheduler";
 import { anchorMarkdown, filename, formatOutline, projectLabel, searchPage } from "./lib/selection";
-import { getShortcut } from "./lib/shortcuts";
+import { getShortcut, headingConflict, headingLevels, type HeadingLevel } from "./lib/shortcuts";
 import { cn } from "./lib/utils";
 import "./index.css";
 
@@ -406,7 +406,7 @@ function Studio() {
   const [showBackendReload, setShowBackendReload] = useState(false);
   const [ready, setReady] = useState(false);
   const [capabilities, setCapabilities] = useState({ message: false, context: false, links: false });
-  const [feedback, setFeedback] = useState<{ text: string; error?: boolean; warning?: boolean; history?: boolean }>();
+  const [feedback, setFeedback] = useState<{ text: string; error?: boolean; warning?: boolean; history?: boolean; showText?: boolean }>();
   const [autoSaved, setAutoSaved] = useState(false);
   const autoSaveTimer = useRef<number | undefined>(undefined);
   const [bubbleOpen, setBubbleOpen] = useState(false);
@@ -1470,6 +1470,9 @@ function Studio() {
         return undefined;
       }
       if (anchor.build_id && anchor.build_id !== build) void refresh("poll");
+      if (point && !anchor.semantic_kind && headingDepth(anchor) > 0) {
+        prefetchParagraph(reqId, anchor.build_id ?? build, texPath, target, selection);
+      }
       setGrounded(prev => prev?.id === reqId ? { ...prev, status: "ready", anchor, error: undefined,
         selection: anchor.semantic_kind && anchor.rects_bp?.length ? { ...prev.selection, text: anchor.selected_text,
           rects: anchor.rects_bp, anchorRect: anchor.rects_bp[0] } : prev.selection } : prev);
@@ -1483,6 +1486,17 @@ function Studio() {
     });
     pendingLookup.current = task;
     return task;
+  }
+
+  function prefetchParagraph(reqId: number, build: string, texPath: string, page: number, selection: Selection) {
+    const [x, y, w, h] = selection.rects?.[0] ?? selection.rect;
+    const entry = { reqId, promise: Promise.resolve<ParagraphEditAnchor | null>(null), value: null as ParagraphEditAnchor | null };
+    entry.promise = resolveParagraph(texPath, build, { page, x_bp: x + w / 2, y_bp: y + h / 2,
+      clicked_word: selection.text.trim().split(/\s+/)[0] }).then(anchor => {
+      if (anchor?.direct_editable) entry.value = anchor;
+      return entry.value;
+    }).catch(() => null);
+    prefetchedParaRef.current = entry;
   }
 
   function selectPdf(target: number, selection: Selection) {
@@ -1519,29 +1533,7 @@ function Studio() {
     prefetchedParaRef.current = null;
     closePdfEditor();
     if (!selection.box && selection.text && !selection.semanticPoint) {
-      const [rx, ry, rw, rh] = selection.rects?.[0] ?? selection.rect;
-      const firstWord = selection.text.trim().split(/\s+/)[0] ?? "";
-      const entry: {
-        reqId: number;
-        promise: Promise<ParagraphEditAnchor | null>;
-        value: ParagraphEditAnchor | null;
-      } = { reqId, promise: Promise.resolve(null), value: null };
-      entry.promise = turboChain.current.then(() => scheduler.call<ParagraphEditAnchor>(tool.action, {
-        action: "resolve_paragraph_edit",
-        tex_path: doc.tex_path,
-        build_id: build,
-        page: target,
-        x_bp: rx + rw / 2,
-        y_bp: ry + rh / 2,
-        clicked_word: firstWord,
-      })).then(pa => {
-        if (prefetchedParaRef.current === entry && pa?.direct_editable) {
-          entry.value = pa;
-          return pa;
-        }
-        return pa?.direct_editable ? pa : null;
-      }).catch(() => null);
-      prefetchedParaRef.current = entry;
+      prefetchParagraph(reqId, build, doc.tex_path, target, selection);
     }
     if (!selection.box) void lookupAnchor(reqId, build, doc.tex_path, target, selection);
   }
@@ -2011,7 +2003,8 @@ function Studio() {
     current: NonNullable<typeof grounded>,
     replacement: string,
     overrideSpan?: [number, number],
-    overrideOriginal?: string
+    overrideOriginal?: string,
+    headingWarning?: string,
   ) {
     const anchor = current.anchor;
     const targetSpan = overrideSpan ?? anchor?.phrase_span ?? anchor?.edit_span;
@@ -2038,6 +2031,7 @@ function Studio() {
           if (!frame.edit_applied) await persistTurboFallback(current.document, current.page, anchor.file, targetSpan, anchor.source_sha256, originSnippet, replacement);
           else if (frame.error) throw new Error(frame.error);
         }
+        if (headingWarning) setFeedback({ text: headingWarning, warning: true, showText: true });
       });
       return;
     }
@@ -2063,8 +2057,23 @@ function Studio() {
       const error = latest.current?.diagnostics?.first_error?.message;
       if (error) {
         setFeedback({ text: "重编报错：" + error, error: true });
-      }
+      } else if (headingWarning) setFeedback({ text: headingWarning, warning: true, showText: true });
     });
+  }
+
+  function changeHeading(current: NonNullable<typeof grounded>, level: HeadingLevel) {
+    const anchor = current.anchor;
+    if (!anchor || operation.current || lookupSeq.current !== current.id) return;
+    const conflict = headingConflict(level, anchor.preceding_heading_level);
+    if (conflict) {
+      setFeedback({ text: t(conflict), warning: true, showText: true });
+      return;
+    }
+    const edit = headingEdit(anchor, level);
+    if (!edit) return;
+    const warning = anchor.has_child_headings && (level === "body" || headingLevels.indexOf(level) > headingDepth(anchor));
+    saveDirectEdit(current, edit.replacement, edit.overrideSpan, edit.overrideOriginal,
+      warning ? t("已调整标题层级，请注意下方子标题编号变化") : undefined);
   }
 
   function typeReplaceFromSelection(current: NonNullable<typeof grounded>, char: string) {
@@ -2176,7 +2185,7 @@ function Studio() {
   const isWarningNotice = !isErrorNotice && !!feedback?.warning;
   const noticeSummary = feedback?.error
     ? t("报错提示")
-    : feedback?.warning
+    : feedback?.warning && !feedback.showText
       ? t("编译提示")
       : loadingSelection
         ? t("定位源码…")
@@ -2915,7 +2924,8 @@ function Studio() {
       if (!anchor || !(anchor.direct_editable ?? anchor.editable)) return;
       const field = anchor.is_math || anchor.is_citation || anchor.is_cross_ref;
       if (field && (action !== "cut" || !anchor.semantic_kind)) return;
-      const edit = action === "cut" ? phraseDeletion(anchor) : heading ? headingEdit(anchor, action) : phraseFormatEdit(anchor, action, true);
+      if (heading) { changeHeading({ ...current, anchor }, action); return; }
+      const edit = action === "cut" ? phraseDeletion(anchor) : phraseFormatEdit(anchor, action, true);
       if (!edit) return;
       if (action === "cut") await copyText(text);
       if (lookupSeq.current === current.id && !operation.current) {
@@ -3336,9 +3346,10 @@ function Studio() {
                   <PopoverTrigger asChild>
                     <button
                       type="button"
-                      aria-label={isErrorNotice ? t("报错提示") : isWarningNotice ? t("编译提示") : t("状态提示")}
+                      aria-label={isErrorNotice ? t("报错提示") : isWarningNotice && !feedback?.showText ? t("编译提示") : t("状态提示")}
                       className={cn(
                         "inline-flex max-w-64 cursor-pointer items-center gap-1.5 rounded-full border bg-popover/96 px-3 py-1 text-xs font-medium shadow-lg ring-1 ring-black/15 backdrop-blur-md transition-colors hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring dark:ring-white/10",
+                        feedback?.showText && "max-w-full text-left",
                         noticePhase === "fading" && "pointer-events-none",
                         isErrorNotice
                           ? "border-destructive/75 text-destructive"
@@ -3350,7 +3361,7 @@ function Studio() {
                       )}
                     >
                       {(isErrorNotice || isWarningNotice) ? <AlertCircle className="size-3.5 shrink-0" /> : agentNote ? <Sparkles className="size-3.5 shrink-0" /> : <CheckCircle2 className="size-3.5 shrink-0" />}
-                      <span className="truncate">{noticeSummary}</span>
+                      <span role={feedback?.showText ? "status" : undefined} className={feedback?.showText ? undefined : "truncate"}>{noticeSummary}</span>
                     </button>
                   </PopoverTrigger>
                   <PopoverContent side="bottom" align="center" className="w-72 space-y-2.5 p-3 text-xs">
@@ -3634,14 +3645,15 @@ function Studio() {
                   const isCitationEdit = field && !!anchor?.is_citation;
                   const isCrossRefEdit = field && !!anchor?.is_cross_ref;
                   const fieldEditor = isMathEdit || isCitationEdit || isCrossRefEdit;
-                  const isProseFormatPill = !annotating && !selection.box && !fieldEditor && !!selection.text &&
+                  const isProseFormatPill = !annotating && !selection.box && !anchor?.semantic_kind && !fieldEditor && !!selection.text &&
                     (!selection.semanticPoint || status !== "resolving");
                   const compact = !annotating && !fieldEditor;
                   const annotate = <SendToAiButton lang={lang} disabled={working} onClick={() => annotateSelection(currentAnchor)} />;
                   const jumpToRefPage = (targetPage: number) => {
                     if (targetPage >= 1 && targetPage <= count) goTo(targetPage);
                   };
-                  const highlightRects = selection.rects?.length ? selection.rects : [selection.rect];
+                  const highlightRects = selection.semanticPoint && status === "resolving" ? [] :
+                    selection.rects?.length ? selection.rects : [selection.rect];
                   const [ax, ay, aw, ah] = selection.anchorRect ?? selection.rect;
                   return <>
                     {highlightRects.map(([rx, ry, rw, rh], ri) => (
@@ -3663,7 +3675,8 @@ function Studio() {
                       <PopoverContent
                         side={compact ? "top" : undefined}
                         align={compact ? "center" : "start"}
-                        aria-label={isProseFormatPill ? t("文本样式", "Text formatting") : t("PDF 选区")}
+                        aria-label={isMathEdit ? t("公式编辑器", "Formula Editor") : isCitationEdit ? t("文献引用编辑器", "Citation Editor") :
+                          isCrossRefEdit ? t("交叉引用编辑器", "Cross-Reference Editor") : isProseFormatPill ? t("文本样式", "Text formatting") : t("PDF 选区")}
                         onOpenAutoFocus={event => event.preventDefault()}
                         onCloseAutoFocus={compact ? event => event.preventDefault() : undefined}
                         className={cn(
@@ -3706,6 +3719,7 @@ function Studio() {
                               lang={lang}
                               onSave={({ replacement, overrideSpan, overrideOriginal }) =>
                                 saveDirectEdit(currentAnchor, replacement, overrideSpan, overrideOriginal)}
+                              onHeading={level => changeHeading(currentAnchor, level)}
                               onAnnotate={() => annotateSelection(currentAnchor)}
                               onTypeReplace={char => {
                                 void (async () => {
@@ -3721,7 +3735,7 @@ function Studio() {
                                 setGrounded(undefined);
                               }}
                             />
-                          ) : selection.box ? annotate : (
+                          ) : selection.box || anchor?.semantic_kind ? annotate : (
                             <p className="px-1.5 py-1 text-xs text-muted-foreground" title={error}>
                               {status === "resolving" ? t("正在定位…") : t("未定位到对应源码")}
                             </p>

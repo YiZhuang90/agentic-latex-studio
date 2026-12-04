@@ -837,9 +837,13 @@ test("heading pill and shortcuts convert H1, H2, H3 and Body while retaining an 
       ["H3", "Control+Alt+3", "\\subsubsection{Sample}"], ["正文", "Control+Alt+0", "Sample"]]) {
       const count = mock.directEdits.length;
       await selectSample(page, app);
-      await toolbar.getByRole("button", { name: level, exact: true }).waitFor();
+      const trigger = toolbar.locator('[aria-haspopup="menu"]');
+      await waitUntil(() => trigger.isEnabled(), "heading toolbar ready");
       if (shortcut) await page.keyboard.press(shortcut);
-      else await toolbar.getByRole("button", { name: level, exact: true }).click();
+      else {
+        await trigger.click();
+        await app.getByRole("menuitemradio", { name: /^H1 / }).click();
+      }
       await waitUntil(() => mock.directEdits.length === count + 1, `saved ${level}`);
       await liveCanvas.waitFor();
       await toolbar.waitFor({ state: "hidden" });
@@ -849,6 +853,75 @@ test("heading pill and shortcuts convert H1, H2, H3 and Body while retaining an 
       source = source.slice(0, start) + edit.replacement + source.slice(end);
       assert.equal(source, `${expected}\\label{sec:sample}`);
     }
+  });
+});
+
+for (const preceding of [0, 1]) {
+  test(`numbered Introduction heading enforces hierarchy with preceding level ${preceding}`, async () => {
+    const tex = "\\section{Introduction}";
+    const start = 20;
+    const heading = { heading_level: 1, preceding_heading_level: preceding, has_child_headings: true,
+      phrase_tex: "Introduction", phrase_span: [start + 9, start + 21],
+      heading: { command: "section", tex, body: "Introduction", span: [start, start + tex.length] } };
+    const words = [[40, 45, 51, 58, "1."], [57, 45, 128, 58, "Introduction"]];
+    await withStudio({ apiVersion: 4, heading, words, turbo: true, actionFrames: true }, async ({ page, app, mock }) => {
+      const point = await pagePoint(app);
+      await page.mouse.dblclick(...point(83, 51));
+      const toolbar = app.getByRole("toolbar", { name: "文本样式" });
+      const trigger = toolbar.getByRole("button", { name: "H1", exact: true });
+      await trigger.waitFor();
+      assert.equal(await toolbar.locator('[aria-haspopup="menu"]').count(), 1);
+      assert.equal(mock.lookups[0].selected_text, "Introduction");
+      const [left] = point(57, 51);
+      assert.ok(Math.abs((await app.locator(selectionHighlight).boundingBox()).x - left) < 2);
+      await trigger.click();
+      const menu = app.getByRole("menu", { name: "标题级别" });
+      await menu.waitFor();
+      assert.equal(await menu.getByRole("menuitemradio").count(), 4);
+      assert.equal(await menu.getByRole("menuitemradio", { name: /^H1 /, checked: true }).count(), 1);
+      assert.equal(await menu.getByRole("menuitemradio", { name: /^H2 / }).isDisabled(), preceding === 0);
+      assert.equal(await menu.getByRole("menuitemradio", { name: /^H3 / }).isDisabled(), true);
+      await menu.getByText(preceding === 0 ? "上方尚无 H1，避免产生 0.1 编号" : "当前 H1 下尚无 H2，避免产生 x.0.1 编号").first().waitFor();
+      await assertInsideViewport(page, menu, "heading menu");
+      await page.keyboard.press(preceding === 0 ? "Control+Alt+2" : "Control+Alt+3");
+      await app.getByRole("status").filter({ hasText: preceding === 0 ? "上方尚无 H1" : "当前 H1 下尚无 H2" }).waitFor();
+      assert.equal(mock.directEdits.length, 0);
+      const option = preceding === 0 ? "正文" : /^H2 /;
+      await menu.getByRole("menuitemradio", { name: option }).click();
+      await waitUntil(() => mock.directEdits.length === 1, "heading demotion saved");
+      const edit = mock.directEdits[0];
+      assert.deepEqual([edit.edit_span, edit.original_snippet, edit.replacement],
+        [heading.heading.span, tex, preceding === 0 ? "Introduction" : "\\subsection{Introduction}"]);
+      await app.getByRole("status").filter({ hasText: "已调整标题层级，请注意下方子标题编号变化" }).waitFor();
+    });
+  });
+}
+
+test("typing after double-clicking a numbered heading replaces only the heading body", async () => {
+  const body = "Introduction";
+  const tex = `\\section{${body}}`;
+  const box = [40, 45, 40 + 8 * `1. ${body}`.length, 58];
+  const paragraph = { ...stageAParagraph({ tex: body, box, chars: Array.from(`1. ${body}`) }),
+    block_kind: "heading", prefix_text: "1. ", source_sha256: "fixture-sha" };
+  const heading = { heading_level: 1, preceding_heading_level: 0, has_child_headings: false,
+    phrase_tex: body, phrase_span: paragraph.edit_span, phrase_byte_span: paragraph.byte_span,
+    heading: { command: "section", tex, body, span: [91, 91 + tex.length] } };
+  const words = [[40, 45, 56, 58, "1."], [64, 45, box[2], 58, body]];
+  await withStudio({ apiVersion: 4, heading, paragraph, words, turbo: true }, async ({ page, app, mock }) => {
+    await page.mouse.dblclick(...(await pagePoint(app))(85, 51));
+    await app.getByRole("button", { name: "H1", exact: true }).waitFor();
+    await page.keyboard.type("M");
+    await waitUntil(() => mock.turboRequests.length === 1, "replaced heading body");
+    const first = mock.turboRequests[0];
+    assert.deepEqual([first.args.byte_offset, first.args.delete_len, first.args.insert_text], [100, body.length, "M"]);
+    first.release({});
+    await app.locator(visualCaret).waitFor();
+    await page.keyboard.type("e");
+    await waitUntil(() => mock.turboRequests.length === 2, "continued typing in heading");
+    const second = mock.turboRequests[1];
+    assert.deepEqual([second.args.byte_offset, second.args.delete_len, second.args.insert_text], [101, 0, "e"]);
+    second.release({});
+    assert.equal(mock.directEdits.length, 0);
   });
 });
 
@@ -1255,8 +1328,9 @@ test("window blur hides the Stage A caret and clears PDF selection after pointer
 });
 
 for (const [kind, selected, tex, words, rects, point] of [
-  ["cite", "(Author 1929)", "\\citep{author}", [[40, 45, 75, 58, "(Author"], [79, 45, 109, 58, "1929)"]],
-    [[40, 45, 69, 13]], [94, 51]],
+  ["cite", "(Wygnanski & Champagne 1973)", "\\citep{wygnanski1973transition}",
+    [[160, 45, 215, 58, "(Wygnanski"], [219, 45, 226, 58, "&"], [40, 65, 107, 78, "Champagne"], [112, 65, 148, 78, "1973)"]],
+    [[160, 45, 66, 13], [40, 65, 108, 13]], [183, 51]],
   ["math", "2.5 × 10³", "$2.5\\times10^3$", [[40, 45, 61, 58, "2.5"], [65, 45, 72, 58, "×"], [78, 45, 95, 58, "10³"]],
     [[40, 45, 55, 13]], [50, 51]],
   ["math", "x = 1\ny = 2", "\\begin{align}x&=1\\\\y&=2\\end{align}",
@@ -1264,14 +1338,37 @@ for (const [kind, selected, tex, words, rects, point] of [
   ["ref", "section 2.1", "section~\\ref{sec}", [[40, 45, 84, 58, "section"], [89, 45, 105, 58, "2.1"]],
     [[40, 45, 65, 13]], [95, 51]],
 ]) {
-  test(`double-click selects the full field ${selected.replace("\n", " / ")}`, async () => {
+  test(`double-click highlights the field and opens its editor for ${selected.replace("\n", " / ")}`, async () => {
+    const citeKey = "wygnanski1973transition";
     const field = { semantic_kind: kind, rects_bp: rects, selected_text: selected, phrase_tex: tex, phrase_span: [10, 10 + tex.length],
       is_math: kind === "math", is_citation: kind === "cite", is_cross_ref: kind === "ref",
-      cite_cmd: "citep", cite_keys: ["author"], math_delim: ["$", "$"], math_inner: "x = 1" };
-    await withStudio({ apiVersion: 4, words, field }, async ({ page, app, mock }) => {
+      cite_cmd: "citep", cite_keys: [citeKey], available_cites: [{ key: citeKey, label: "Wygnanski & Champagne (1973)" },
+        { key: "avila2011", label: "Avila et al. (2011)" }],
+      available_labels: [{ key: "sec", number: "2.1", category: "sec", title: "Methods" },
+        { key: "sec:results", number: "3", category: "sec", title: "Results" }],
+      math_delim: tex.startsWith("$") ? ["$", "$"] : ["\\begin{align}", "\\end{align}"],
+      math_inner: tex.startsWith("$") ? tex.slice(1, -1) : "x&=1\\\\y&=2" };
+    await withStudio({ apiVersion: 4, words, field, viewport: { width: 760, height: 620 } }, async ({ page, app, mock }) => {
       const absolute = (await pagePoint(app))(...point);
       await page.mouse.dblclick(...absolute);
-      await app.getByRole("button", { name: "发给 AI" }).click();
+      const editorName = { cite: "文献引用编辑器", math: "公式编辑器", ref: "交叉引用编辑器" }[kind];
+      const editor = app.getByRole("dialog", { name: editorName });
+      await editor.waitFor();
+      assert.equal(await app.getByRole("toolbar", { name: "文本样式" }).count(), 0);
+      assert.equal(await app.locator("html").evaluate(node => node.ownerDocument.getSelection().toString()), "");
+      await assertInsideViewport(page, editor, editorName);
+      if (kind === "cite") {
+        await editor.getByRole("button", { name: "移除 Wygnanski & Champagne (1973)" }).waitFor();
+        await editor.getByText("Avila et al. (2011)", { exact: true }).waitFor();
+      } else if (kind === "ref") {
+        await editor.getByText("sec:results", { exact: true }).waitFor();
+      }
+      const contents = { cite: "引用 LaTeX 代码", math: "公式 LaTeX 内容", ref: "交叉引用 LaTeX 代码" }[kind];
+      const input = editor.getByRole("textbox", { name: contents });
+      if (!await input.count()) await editor.getByRole("button", { name: "TeX", exact: true }).click();
+      assert.equal(await input.inputValue(), kind === "math" ? field.math_inner : tex);
+      await waitUntil(async () => await app.locator(`[data-pdf-selection="${kind}"]`).count() === rects.length, "every field rect highlighted");
+      await editor.getByRole("button", { name: "发给 AI" }).click();
       const annotation = app.locator("#annotation");
       await annotation.fill("Review this field");
       await waitUntil(() => mock.lookups.some(request => request.semantic_field), "semantic lookup");
@@ -1281,7 +1378,7 @@ for (const [kind, selected, tex, words, rects, point] of [
       assert.equal(mock.annotations[0].selected_text, selected);
       assert.deepEqual(mock.annotations[0].rects_bp, rects);
 
-        await page.mouse.dblclick(...absolute);
+      await page.mouse.dblclick(...absolute);
       await waitUntil(() => mock.lookups.filter(request => request.semantic_field).length === 2, "direct field lookup");
       await app.locator(`[data-pdf-selection="${kind}"]`).first().waitFor();
       await app.locator("html").evaluate(node => {

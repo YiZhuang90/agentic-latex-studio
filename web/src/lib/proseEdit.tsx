@@ -2,6 +2,7 @@ import {
   ArrowUpRight,
   Bold,
   Check,
+  ChevronDown,
   Italic,
   MessageSquarePlus,
   Underline,
@@ -14,7 +15,7 @@ import { Input } from "../components/ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../components/ui/tooltip";
 import type { Anchor, LabelCategory, LabelOption, ParagraphEditAnchor, PdfLineMetric, RefItem, Size } from "./contracts";
 import { createTranslator, type Lang } from "./i18n";
-import { headingLevels, type HeadingLevel } from "./shortcuts";
+import { headingConflict, headingLevels, type HeadingLevel } from "./shortcuts";
 import { cn } from "./utils";
 
 export interface DirectEditSavePayload {
@@ -60,6 +61,10 @@ export type ProseFormat = "bold" | "italic" | "underline";
 type FormatAction = ProseFormat | "strike" | "clear" | { color: string };
 
 const headingCommands = { body: "", h1: "section", h2: "subsection", h3: "subsubsection" } as const;
+
+export function headingDepth(anchor?: Anchor) {
+  return anchor?.heading_level ?? Math.max(0, Object.values(headingCommands).indexOf(anchor?.heading?.command ?? ""));
+}
 
 export function headingEdit(anchor: Anchor, level: HeadingLevel): DirectEditSavePayload | undefined {
   const command = headingCommands[level];
@@ -539,6 +544,7 @@ export function ProseFormatPill({
   disabled,
   lang = "zh",
   onSave,
+  onHeading,
   onTypeReplace,
   onAnnotate,
   onDismiss,
@@ -547,12 +553,25 @@ export function ProseFormatPill({
   disabled: boolean;
   lang?: Lang;
   onSave: (payload: DirectEditSavePayload) => void;
+  onHeading: (level: HeadingLevel) => void;
   onTypeReplace?: (char: string) => void;
   onAnnotate: () => void;
   onDismiss: () => void;
 }) {
   const styleCtx = anchor?.style_context;
   const formattingDisabled = disabled || !anchor;
+  const t = createTranslator(lang);
+  const depth = headingDepth(anchor);
+  const [headingOpen, setHeadingOpen] = useState(false);
+  const headingTrigger = useRef<HTMLButtonElement>(null);
+  const headingMenu = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (headingOpen) {
+      const menu = headingMenu.current;
+      (menu?.querySelector<HTMLButtonElement>('[aria-checked="true"]:enabled') ??
+        menu?.querySelector<HTMLButtonElement>("button:enabled"))?.focus({ preventScroll: true });
+    }
+  }, [headingOpen]);
   const initialStyle: PhraseStyle = useMemo(() => ({
     bold: !!styleCtx?.bold,
     italic: !!styleCtx?.italic,
@@ -574,9 +593,13 @@ export function ProseFormatPill({
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        onDismiss();
+        if (headingOpen) {
+          setHeadingOpen(false);
+          headingTrigger.current?.focus({ preventScroll: true });
+        } else onDismiss();
         return;
       }
+      if (headingOpen || (e.key === " " && activeEl?.matches("button"))) return;
       if ((e.key === "Backspace" || e.key === "Delete") && !formattingDisabled) {
         e.preventDefault();
         e.stopPropagation();
@@ -591,7 +614,7 @@ export function ProseFormatPill({
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [anchor, disabled, formattingDisabled, onDismiss, onSave, onTypeReplace]);
+  }, [anchor, disabled, formattingDisabled, headingOpen, onDismiss, onSave, onTypeReplace]);
 
   function applyAndSave(action: FormatAction) {
     if (formattingDisabled) return;
@@ -614,7 +637,7 @@ export function ProseFormatPill({
   ] as const;
 
   return (
-    <div
+    <><div
       role="toolbar"
       aria-label={lang === "en" ? "Text formatting" : "文本样式"}
       className="flex flex-wrap items-center gap-1"
@@ -641,20 +664,41 @@ export function ProseFormatPill({
       </div>
 
       <span aria-hidden className="mx-0.5 h-3.5 w-px bg-border/80" />
-      <div role="group" aria-label={lang === "en" ? "Heading level" : "标题级别"} className="inline-flex gap-0.5">
-        {headingLevels.map(level => (
-          <button key={level} type="button" disabled={formattingDisabled}
-            aria-pressed={headingCommands[level] === (anchor?.heading?.command ?? "")}
-            className={cn(styleBtnCls(headingCommands[level] === (anchor?.heading?.command ?? "")), "w-auto px-1")}
-            onMouseDown={event => event.preventDefault()}
-            onClick={() => { const edit = anchor && headingEdit(anchor, level); if (edit) onSave(edit); }}>
-            {level === "body" ? (lang === "en" ? "Body" : "正文") : level.toUpperCase()}
-          </button>
-        ))}
-      </div>
+      <button ref={headingTrigger} type="button" disabled={formattingDisabled} aria-haspopup="menu"
+        aria-expanded={headingOpen} title={t("标题级别")}
+        className={cn(styleBtnCls(false), "w-auto gap-1 px-1.5", depth > 0 && "bg-emerald-500/15 font-medium text-emerald-700 dark:text-emerald-300")}
+        onClick={() => setHeadingOpen(open => !open)}
+        onKeyDown={event => { if (event.key === "ArrowDown") { event.preventDefault(); setHeadingOpen(true); } }}>
+        {depth ? `H${depth}` : t("正文")}<ChevronDown className="size-3" aria-hidden />
+      </button>
       <span aria-hidden className="mx-0.5 h-3.5 w-px bg-border/80" />
       <SendToAiButton lang={lang} disabled={disabled} onClick={onAnnotate} />
     </div>
+    {headingOpen && <div ref={headingMenu} role="menu" aria-label={t("标题级别")}
+      className="mt-1 grid max-w-full gap-0.5 border-t border-border pt-1"
+      onKeyDown={event => {
+        if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+        const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:enabled"));
+        const index = items.indexOf(event.target as HTMLButtonElement);
+        const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 :
+          (index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+        event.preventDefault();
+        items[next]?.focus({ preventScroll: true });
+      }}>
+      {headingLevels.map((level, index) => {
+        const conflict = headingConflict(level, anchor?.preceding_heading_level);
+        const title = [t("正文"), t("H1 · 一级标题", "H1 · Heading 1"), t("H2 · 二级标题", "H2 · Heading 2"),
+          t("H3 · 三级标题", "H3 · Heading 3")][index];
+        return <button key={level} type="button" role="menuitemradio" aria-label={title} aria-checked={index === depth}
+          disabled={formattingDisabled || !!conflict} title={conflict ? t(conflict) : undefined}
+          onClick={() => { setHeadingOpen(false); headingTrigger.current?.focus({ preventScroll: true }); onHeading(level); }}
+          className="grid grid-cols-[0.875rem_1fr_auto] items-center gap-x-2 rounded px-1.5 py-1 text-left text-xs enabled:hover:bg-accent focus-visible:bg-accent disabled:text-muted-foreground">
+          {index === depth ? <Check className="size-3.5 text-brand" aria-hidden /> : <span />}
+          <span>{title}</span><kbd className="text-[10px] text-muted-foreground">Ctrl+Alt+{index}</kbd>
+          {conflict && <span className="col-start-2 col-span-2 text-[10px]">{t(conflict)}</span>}
+        </button>;
+      })}
+    </div>}</>
   );
 }
 

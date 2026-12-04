@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 
 from server.annotations import Annotations
-from server.synctex_engine import pdf_line_metric, resolve_paragraph_edit_anchor, semantic_pdf_field
+from server.synctex_engine import SyncIndex, pdf_line_metric, resolve_paragraph_edit_anchor, semantic_pdf_field
 
 
 def metric(text, x=40, y=45):
@@ -35,11 +35,73 @@ class SemanticFields(unittest.TestCase):
         return field
 
     def test_author_year_citation_wraps_across_rows(self):
-        rows = [metric("See (Author"), metric("1929) for context.", y=59)]
-        field = self.field("See (Author 1929) for context.", rows, (52, 67))
-        self.assertEqual(field["selected_text"], "(Author 1929)")
-        self.assertEqual(field["phrase_tex"], "(Author 1929)")
-        self.assertEqual(field["rects_bp"], [[72, 45, 56, 13], [40, 59, 40, 13]])
+        for x in (40, 200):
+            rows = [metric("See (Author", x=x), metric("1929) for context.", y=59)]
+            for point in ((x + 60, 52), (52, 67)):
+                field = self.field("See (Author 1929) for context.", rows, point)
+                self.assertEqual(field["selected_text"], "(Author 1929)")
+                self.assertEqual(field["phrase_tex"], "(Author 1929)")
+                self.assertEqual(field["rects_bp"], [[x + 32, 45, 56, 13], [40, 59, 40, 13]])
+
+    def test_wygnanski_citation_resolves_from_each_pdf_span(self):
+        key = "wygnanski1973transition"
+        cmd = rf"\citep{{{key}}}"
+        bib = {f"paper{i}": {"key": f"paper{i}", "label": f"Paper {i}"} for i in range(62)}
+        bib[key] = {"key": key, "label": "Wygnanski & Champagne (1973)", "search": "wygnanski champagne 1973"}
+        self.index._get_bib_map = lambda: bib
+        rows = [metric("See (Wygnanski", x=40), metric("&", x=157), metric("Champagne 1973) for context.", x=170)]
+        for x in (98, 161, 240, 280):
+            with self.subTest(x=x):
+                field = self.field(rf"See {cmd} for context; see also \citep{{paper61}}.", rows, (x, 52), live=True)
+                self.assertTrue(field["is_citation"])
+                self.assertEqual((field["phrase_tex"], field["cite_cmd"], field["cite_keys"]), (cmd, "citep", [key]))
+                self.assertEqual(field["selected_text"], "(Wygnanski & Champagne 1973)")
+                self.assertEqual(field["rects_bp"], [[72, 45, 80, 13], [157, 45, 8, 13], [170, 45, 120, 13]])
+                self.assertEqual({item["key"] for item in field["available_cites"]}, set(bib))
+
+    def test_citation_styles_and_numeric_keys_among_multiple_commands(self):
+        entries = {"lupi2024": ("lupi 2024", "1"), "avila2011": ("avila 2011", "2"),
+                   "nishi2008": ("nishi 2008", "3"), "shimizu2014": ("shimizu 2014", "4")}
+        self.index._get_bib_map = lambda: {k: {"key": k, "label": k, "search": search, "number": number}
+                                           for k, (search, number) in entries.items()}
+        for display, cmd in (("Lupi et al. (2024)", r"\citet{lupi2024}"),
+                             ("(Avila et al. 2011)", r"\citep{avila2011}"),
+                             ("(Nishi et al. 2008; Shimizu et al. 2014)", r"\citep{nishi2008,shimizu2014}"),
+                             ("[1, 2]", r"\citep{lupi2024,avila2011}")):
+            with self.subTest(display=display):
+                field = self.field(rf"See {cmd} and \citep{{shimizu2014}}.", [metric(f"See {display} for details.")], (82, 52))
+                self.assertTrue(field["is_citation"])
+                self.assertEqual((field["selected_text"], field["phrase_tex"]), (display, cmd))
+
+    @unittest.skipUnless(Path(r"D:\Projects\Puff\main_v2.pdf").is_file(), "Puff PDF fixture is unavailable")
+    def test_wygnanski_citation_on_a_puff_pdf_copy(self):
+        import pymupdf
+        from server.renderer import Renderer
+
+        puff = Path(r"D:\Projects\Puff")
+        root = self.source.parent
+        for name in ("main_v2.tex", "main_v2.pdf", "ref.bib"):
+            shutil.copyfile(puff / name, root / name)
+        source, pdf_path = root / "main_v2.tex", root / "main_v2.pdf"
+        citation = r"\citep{wygnanski1973transition}"
+        tex = source.read_text(encoding="utf-8")
+        line = tex.count("\n", 0, tex.index(citation)) + 1
+        renderer = Renderer(root)
+        self.addCleanup(renderer.close)
+        snapshot = renderer.snapshot(pdf_path, root / "unused.synctex.gz", source)
+        printed = "(Wygnanski & Champagne 1973)"
+        with pymupdf.open(stream=snapshot.pdf, filetype="pdf") as pdf:
+            page = pdf[0]
+            bounds = page.search_for(printed)[0]
+            snapshot.index.by_page[1] = [(1, str(source), line, (bounds.x0, bounds.y0, bounds.width, bounds.height), "h")]
+            for part in ("Wygnanski", "Champagne", "1973"):
+                box = next(box for box in page.search_for(part) if bounds.contains(box))
+                x, y = (box.tl + box.br) / 2
+                field = snapshot.inverse(1, x, y, selected_text=part, semantic=True)
+                self.assertTrue(field["is_citation"], field)
+                self.assertEqual((field["selected_text"], field["phrase_tex"]), (printed, citation))
+                self.assertAlmostEqual(min(rect[0] for rect in field["rects_bp"]), bounds.x0, delta=1.0)
+                self.assertAlmostEqual(max(rect[0] + rect[2] for rect in field["rects_bp"]), bounds.x1, delta=1.0)
 
     def test_numeric_citation_selects_command_and_optional_arguments(self):
         tex = r"See \citep[see][p. 2]{first,second} for context."
@@ -61,8 +123,24 @@ class SemanticFields(unittest.TestCase):
         self.assertEqual(field["phrase_tex"], r"section~\ref{sec:test}")
         self.assertEqual(field["selected_text"], "section 2.1")
 
+    def test_section_symbol_and_number_are_one_cross_reference(self):
+        rows = [metric("See §", x=40), metric("2.1 for details.", x=80)]
+        for x in (75, 91):
+            field = self.field(r"See \S\ref{sec:test} for details.", rows, (x, 52), live=True)
+            self.assertTrue(field["is_cross_ref"])
+            self.assertEqual((field["selected_text"], field["phrase_tex"]), ("§2.1", r"\S\ref{sec:test}"))
+            self.assertEqual(field["rects_bp"], [[72, 45, 8, 13], [80, 45, 24, 13]])
+
+    def test_inline_formula_includes_a_separate_exponent_span(self):
+        field = self.field(r"See $2.5 \times 10^{-3}$ for details.",
+                           [metric("See 2.5 × 10"), metric("−3", 136, 39), metric("for details.", 157)], (143, 46))
+        self.assertTrue(field["is_math"])
+        self.assertEqual(field["phrase_tex"], r"$2.5 \times 10^{-3}$")
+        self.assertEqual(field["rects_bp"], [[72, 45, 64, 13], [136, 39, 16, 13]])
+
     def test_bare_equation_reference_keeps_parentheses(self):
-        field = self.field(r"See \eqref{sec:test} for details.", [metric("See (2.1) for details.")], (84, 52))
+        field = self.field(r"See (the derivation at \eqref{sec:test}) for details.",
+                           [metric("See (the derivation at (2.1)) for details.")], (228, 52))
         self.assertTrue(field["is_cross_ref"])
         self.assertEqual(field["phrase_tex"], r"\eqref{sec:test}")
         self.assertEqual(field["selected_text"], "(2.1)")
@@ -82,6 +160,15 @@ class SemanticFields(unittest.TestCase):
                 self.assertEqual(field["phrase_tex"], block)
                 self.assertEqual(field["selected_text"], "x = 1\ny = 2")
                 self.assertEqual(field["rects_bp"], [[80, 72, 40, 13], [80, 91, 40, 13]])
+
+    def test_live_display_math_includes_equation_numbers_outside_the_formula_spans(self):
+        formula = "\\begin{gather}\nx = 1 \\\\\ny = 2\n\\end{gather}"
+        rows = [metric("x = 1", 80, 72), metric("(1)", 270, 72), metric("y = 2", 80, 91), metric("(2)", 270, 91)]
+        for point in ((102, 99), (283, 78)):
+            field = self.field(formula, rows, point, (3, 3), live=True)
+            self.assertTrue(field["is_math"])
+            self.assertEqual(field["phrase_tex"], formula)
+            self.assertEqual(field["rects_bp"], [[80, 72, 40, 13], [270, 72, 24, 13], [80, 91, 40, 13], [270, 91, 24, 13]])
 
     def test_no_field_on_adjacent_prose(self):
         self.assertIsNone(self.field(r"The value is $e=1$.", [metric("The value is e=1.")], (78, 51)))
@@ -138,6 +225,36 @@ class SemanticFields(unittest.TestCase):
                 self.assertEqual(result["tex_snippet"], formula)
                 self.assertEqual(result["block_kind"], "math")
                 self.assertEqual(result["math_inner"].strip(), "x=42")
+
+    def test_heading_hierarchy_from_numbered_phrase_and_paragraph_anchors(self):
+        tex = "\n".join([r"% \section{Ignored}", "Opening prose", r"\section{Introduction}\label{sec:intro}",
+                         "Under introduction", r"\subsection*[Short]{Research", "methods}", "Under methods",
+                         r"\subsubsection{Measurements}", "Under measurements", r"\section{Results}", "Under results"])
+        self.source.write_bytes(tex.encode())
+        index = SyncIndex(self.source, self.source.parent / "unused.synctex.gz")
+        cases = [(2, "Opening prose", "Opening prose", (0, 0, False)),
+                 (3, "1. Introduction", "Introduction", (1, 0, True)),
+                 (4, "Under introduction", "Under introduction", (0, 1, False)),
+                 (6, "Research methods", "Research\nmethods", (2, 1, True)),
+                 (7, "Under methods", "Under methods", (0, 2, False)),
+                 (8, "1.1.1. Measurements", "Measurements", (3, 2, False)),
+                 (9, "Under measurements", "Under measurements", (0, 3, False)),
+                 (10, "2. Results", "Results", (1, 3, False)),
+                 (11, "Under results", "Under results", (0, 1, False))]
+        keys = ("heading_level", "preceding_heading_level", "has_child_headings")
+        for line, printed, phrase, expected in cases:
+            with self.subTest(line=line):
+                row = metric(printed, y=90)
+                index.by_page[1] = [(1, str(self.source), line, (40, 90, len(printed) * 8, 13), "h")]
+                result = index.inverse(1, 70, 97, selected_text=printed)
+                self.assertTrue(result["direct_editable"], result)
+                self.assertEqual(tuple(result[k] for k in keys), expected)
+                self.assertEqual(result["phrase_tex"].strip(), phrase)
+                snap = SimpleNamespace(index=index, page_sizes=[(300, 400)])
+                clicked = resolve_paragraph_edit_anchor(snap, 1, 76, 97, printed, self.source.parent, self.source,
+                                                        live_lines=[row])
+                self.assertTrue(clicked["direct_editable"], clicked)
+                self.assertEqual(tuple(clicked[k] for k in keys), expected)
 
     def test_annotation_keeps_precise_geometry_for_the_selected_build(self):
         store = Annotations(self.source.parent)
