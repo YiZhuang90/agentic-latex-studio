@@ -1,3 +1,4 @@
+import "./lib/configureZod";
 import { createPortal } from "react-dom";
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import { Activity, AlertCircle, Atom, BookOpen, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Code2, Copy, Download, Eye, FileText, FolderArchive, FolderOpen, FolderPlus, GitCompare, History, ImagePlus, Inbox, Layers, Link2, ListTree, Maximize, MessageSquare, Minus, Package, Plus, Quote, RefreshCw, Search, Settings, Sigma, Sparkles, StickyNote, X, Zap, ZapOff } from "lucide-react";
@@ -25,7 +26,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./comp
 import type { ImportPdfAnnotationsResponse } from "./lib/contracts";
 import type { AgentFixItem, AgyProjectItem, Anchor, Annotation, BBox, CheckpointEntry, CheckpointListResponse, ExportMode, ExportResponse, FixDiagnosticsResponse, Focus, InsertAnchor, InsertKind, LocalReplacementItem, ParagraphEditAnchor, PdfLineMetric, ProjectListResponse, Projection, ProofreadCategory, ProofreadResponse, Rect, RenderedFigure, RenderedRemark, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, TurboEditFrameResponse, TurboHealth, WarningItem, Word } from "./lib/contracts";
 import { createTranslator, loadLang, saveLang, SUPERPOWER_DESC_EN, type Lang } from "./lib/i18n";
-import { CitationEditor, VisualMathEditor } from "./lib/mathEdit";
+import { CitationEditor, handleFormulaEscape, keepFormulaPopover, VisualMathEditor } from "./lib/mathEdit";
 import { CrossRefEditor, headingDepth, headingEdit, InstantProseEditor, matchTurboProse, medianProseHeight, phraseDeletion, phraseFormatEdit, ProseFormatPill, reconcileTurboCaret, SendToAiButton, SourceEditor, turboCursorAt, turboProseDelta, turboProseText, type PdfCaret, type ProseEditorControls, type StageAEdit, type TurboCursor } from "./lib/proseEdit";
 import { Scheduler } from "./lib/scheduler";
 import { anchorMarkdown, filename, formatOutline, projectLabel, searchPage } from "./lib/selection";
@@ -514,7 +515,6 @@ function Studio() {
     anchor: InsertAnchor;
   }>();
   const [formulaDisplay, setFormulaDisplay] = useState(false);
-  const [insertEqLabel, setInsertEqLabel] = useState("");
   const [insertFigPath, setInsertFigPath] = useState("");
   const [insertFigWidth, setInsertFigWidth] = useState("0.8\\textwidth");
   const [insertFigCaption, setInsertFigCaption] = useState("");
@@ -2731,7 +2731,6 @@ function Studio() {
     setActiveRemark(undefined);
     if (kind === "formula") {
       setFormulaDisplay(false);
-      setInsertEqLabel("");
     }
     if (kind === "remark") setInsertRemarkText("");
     if (kind === "figure") {
@@ -3123,8 +3122,9 @@ function Studio() {
   });
   useEffect(() => {
     const deactivate = () => {
-      lookupSeq.current++;
-      setGrounded(undefined);
+      const formulaOpen = !!document.querySelector("[data-formula-editor]");
+      if (!formulaOpen) lookupSeq.current++;
+      setGrounded(current => formulaOpen && current?.anchor?.is_math && !current.annotating ? current : undefined);
       window.getSelection()?.removeAllRanges();
       const draft = turboDraft.current;
       if (draft) {
@@ -3149,7 +3149,7 @@ function Studio() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  function makeSyntheticAnchor(a: InsertAnchor, kind: "cite" | "ref" | "inline_math" | "display_math"): Anchor {
+  function makeSyntheticAnchor(a: InsertAnchor, kind: "cite" | "ref" | "inline_math"): Anchor {
     const base: Anchor = {
       file: a.file,
       file_uri: "",
@@ -3166,7 +3166,6 @@ function Studio() {
     };
     if (kind === "cite") return { ...base, is_citation: true, cite_cmd: "citep", cite_keys: [], phrase_tex: "" };
     if (kind === "inline_math") return { ...base, is_math: true, math_delim: ["$", "$"], math_inner: "" };
-    if (kind === "display_math") return { ...base, is_math: true, math_delim: ["", ""], math_inner: "" };
     const first = (a.available_labels ?? [])[0];
     if (!first) return { ...base, is_cross_ref: true, phrase_tex: "\\ref{}", ref_items: [] };
     const prefix = first.category === "fig" ? "figure~" : first.category === "tab" ? "table~" : "";
@@ -3924,11 +3923,14 @@ className="agent-queue-panel flex shrink-0 flex-col overflow-hidden bg-card"
                           isCrossRefEdit ? t("交叉引用编辑器", "Cross-Reference Editor") : isProseFormatPill ? t("文本样式", "Text formatting") : t("PDF 选区")}
                         onOpenAutoFocus={event => event.preventDefault()}
                         onCloseAutoFocus={compact ? event => event.preventDefault() : undefined}
+                        onInteractOutside={isMathEdit ? keepFormulaPopover : undefined}
+                        onEscapeKeyDown={isMathEdit ? handleFormulaEscape : undefined}
+                        collisionPadding={24}
                         className={cn(
                           compact ? "w-auto rounded-lg p-1 shadow-lg"
                             : "max-h-[var(--radix-popover-content-available-height)] overflow-auto",
                           annotating ? "w-[min(21rem,calc(100vw-48px))] space-y-2.5"
-                            : isMathEdit ? "w-[min(28rem,calc(100vw-48px))] p-2"
+                            : isMathEdit ? "flex w-[min(28rem,calc(100vw-48px))] flex-col overflow-hidden p-2"
                             : isCitationEdit ? "w-[min(23rem,calc(100vw-48px))] p-2.5"
                             : isCrossRefEdit ? "w-[min(25rem,calc(100vw-48px))] p-2.5" : undefined
                         )}>
@@ -3937,6 +3939,8 @@ className="agent-queue-panel flex shrink-0 flex-col overflow-hidden bg-card"
                             <VisualMathEditor
                               key={currentAnchor.id}
                               anchor={anchor}
+                              lang={lang}
+                              footer={annotate}
                               disabled={working}
                               onSave={next => saveDirectEdit(currentAnchor, next)}
                             />
@@ -4065,7 +4069,7 @@ className="agent-queue-panel flex shrink-0 flex-col overflow-hidden bg-card"
                           })()}>{t("引用到聊天框")}</Button>}
                         </div>
                         </>}
-                        {!annotating && fieldEditor && <div className="mt-1 flex justify-end">{annotate}</div>}
+                        {!annotating && fieldEditor && !isMathEdit && <div className="mt-1 flex justify-end">{annotate}</div>}
                       </PopoverContent>
                     </Popover>
                   </>;
@@ -4116,8 +4120,13 @@ className="agent-queue-panel flex shrink-0 flex-col overflow-hidden bg-card"
                   <Popover open onOpenChange={open => { if (!open && !operation.current) setInsertPopup(undefined); }}>
                     <PopoverAnchor data-pdf-control="" className="pointer-events-none absolute"
                       style={{ left: `${pageInsert.x_bp / size[0] * 100}%`, top: `${pageInsert.y_bp / size[1] * 100}%`, width: 2, height: 2 }} />
-                    <PopoverContent align="start" aria-label={t("确认插入")} className="w-[min(25rem,calc(100vw-48px))] max-h-[var(--radix-popover-content-available-height)] overflow-auto space-y-2.5 p-3 text-xs">
-                      <div className="flex items-center justify-between gap-2">
+                    <PopoverContent align="start" aria-label={t("确认插入")} collisionPadding={24}
+                      onOpenAutoFocus={pageInsert.kind === "formula" ? event => event.preventDefault() : undefined}
+                      onInteractOutside={pageInsert.kind === "formula" ? keepFormulaPopover : undefined}
+                      onEscapeKeyDown={pageInsert.kind === "formula" ? handleFormulaEscape : undefined}
+                      className={cn("w-[min(25rem,calc(100vw-48px))] max-h-[var(--radix-popover-content-available-height)] p-3 text-xs",
+                        pageInsert.kind === "formula" ? "flex flex-col gap-2 overflow-hidden" : "space-y-2.5 overflow-auto")}>
+                      <div className="flex shrink-0 items-center justify-between gap-2">
                         <span className="truncate font-medium text-foreground">
                           {pageInsert.kind === "cite" ? t("插入引文")
                             : pageInsert.kind === "ref" ? t("插入交叉引用")
@@ -4166,26 +4175,13 @@ className="agent-queue-panel flex shrink-0 flex-col overflow-hidden bg-card"
                         />
                       )}
                       {pageInsert.kind === "formula" && (
-                        <div className="space-y-2">
-                          {formulaDisplay && (
-                            <div className="flex items-center gap-2">
-                              <Label htmlFor="insert-eq-label" className="shrink-0 text-[11px] text-muted-foreground">{t("标签 (\\label)", "Label (\\label)")}</Label>
-                              <Input id="insert-eq-label" className="h-7 min-w-0 flex-1 font-mono text-xs" placeholder={t("可选，如 eq:energy")}
-                                value={insertEqLabel} onChange={e => setInsertEqLabel(e.target.value)} disabled={working} />
-                            </div>
-                          )}
-                          <VisualMathEditor
-                            key={formulaDisplay ? "display" : "inline"}
-                            anchor={makeSyntheticAnchor(pageInsert.anchor, formulaDisplay ? "display_math" : "inline_math")}
-                            disabled={working}
-                            onSave={latex => submitInsert(
-                              formulaDisplay ? "display_math" : "inline_math",
-                              formulaDisplay
-                                ? { latex, ...(insertEqLabel.trim() ? { label: insertEqLabel.trim() } : {}) }
-                                : { latex }
-                            )}
-                          />
-                        </div>
+                        <VisualMathEditor
+                          anchor={makeSyntheticAnchor(pageInsert.anchor, "inline_math")}
+                          lang={lang}
+                          insertDisplay={formulaDisplay}
+                          disabled={working}
+                          onSave={(latex, display) => display ? submitInsert("display_math", display) : submitInsert("inline_math", { latex })}
+                        />
                       )}
                       {pageInsert.kind === "figure" && (
                         <form className="space-y-2.5" onSubmit={e => {

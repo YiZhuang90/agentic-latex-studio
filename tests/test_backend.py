@@ -1713,6 +1713,8 @@ class InsertAnchorTests(TemporaryCase):
             ("ref", {"key": "sec:next"}, " \\ref{sec:next} "),
             ("display_math", {"tex": "x^2", "label": "eq:test"},
              "\r\n\\begin{equation}\r\n  x^2\r\n  \\label{eq:test}\r\n\\end{equation}\r\n"),
+            ("display_math", {"latex": "x&=1\\label{eq:x}\\\\\r\n  y&=2", "math_env": "align*"},
+             "\r\n\\begin{align*}\r\n  x&=1\\label{eq:x}\\\\\r\n  y&=2\r\n\\end{align*}\r\n"),
             ("remark", {"text": "Check the measurement"}, "\r\n% Check the measurement\r\n"),
         ):
             with self.subTest(kind=kind):
@@ -1878,6 +1880,7 @@ class PDFTests(TemporaryCase):
             "% JFM fixture modeled on main_v2.tex\n"
             "\\documentclass[lineno]{jfm}\n"
             "\\usepackage{natbib}\n"
+            "\\newcommand{\\Rey}{\\mathit{Re}}\n"
             "\\newcommand{\\note}[1]{{\\color{red}[#1]}}\n"
             "\\newcommand{\\Rec}{\\mbox{\\textit{Re}}_{\\mathrm{c}}}\n"
             "\\newcommand{\\De}{\\mbox{\\textit{De}}}\n"
@@ -2010,7 +2013,7 @@ class PDFTests(TemporaryCase):
                 self.assertIn(r"\Rey", f_res["math_macros"])
                 self.assertIn(r"\Rec", f_res["math_macros"])
                 self.assertIn(r"\taud", f_res["math_macros"])
-                self.assertNotIn(r"\note", f_res["math_macros"])
+                self.assertEqual(f_res["math_macros"][r"\note"], {"body": r"{\color{red}[#1]}", "args": 1})
 
         # Macro-bearing math matching: \Rey \approx 2040 and \delta = d/D \gtrsim 0.028
         re_res = index.inverse(1, 80, 400, [50, 390, 60, 12], "Re ≈ 2040")
@@ -4785,7 +4788,8 @@ class IntegrationTests(TemporaryCase):
                 self.assertEqual(resource["mimeType"], "text/html;profile=mcp-app")
                 self.assertEqual(resource["text"], (ROOT / "dist" / "app.html").read_text(encoding="utf-8-sig"))
                 self.assertIn('<div id="root"></div>', resource["text"])
-                self.assertLess(len(resource["text"].encode("utf-8")), 1_048_576)
+                self.assertEqual(resource["_meta"]["ui"]["csp"]["resourceDomains"], ["data:"])
+                self.assertLess(len(resource["text"].encode("utf-8")), 3_145_728)
                 repo = "https://github.com/YiZhuang90/agentic-latex-studio"
                 urls = set(re.findall(r"""https?://[^\s"'`<>]+""", resource["text"]))
                 self.assertLessEqual(urls, {repo, repo + "/pulls", repo + "/issues/new", repo + "/compare"})

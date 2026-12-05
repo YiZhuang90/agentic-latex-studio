@@ -13,12 +13,6 @@ import unicodedata
 from .win_proc import run_tool
 
 
-_DEFAULT_MATH_MACROS = {
-    r"\Rey": r"\textit{Re}",
-    r"\Real": r"\mathrm{Re}",
-    r"\Imag": r"\mathrm{Im}",
-}
-
 _TEX_DISPLAY_ACCENTS = {
     ('"', "a"): "ä", ('"', "o"): "ö", ('"', "u"): "ü", ('"', "e"): "ë", ('"', "i"): "ï",
     ('"', "A"): "Ä", ('"', "O"): "Ö", ('"', "U"): "Ü", ('"', "E"): "Ë", ('"', "I"): "Ï",
@@ -670,33 +664,82 @@ def _expand_cites_for_scoring(text, bib_map=None):
     return _ANY_CITE_RE.sub(repl, text)
 
 
-def extract_math_macros(full_text):
-    macros = dict(_DEFAULT_MATH_MACROS)
-    if not full_text:
-        return macros
-    doc_pos = full_text.find(r"\begin{document}")
-    preamble = full_text[:doc_pos] if doc_pos > 0 else full_text[:12000]
-    pattern = re.compile(r"\\(?:re|provide)?newcommand\*?\s*(?:\{\s*(\\[A-Za-z@]+)\s*\}|(\\[A-Za-z@]+))\s*")
-    i = 0
-    n = len(preamble)
-    while i < n:
-        m = pattern.search(preamble, i)
-        if not m:
-            break
-        name = m.group(1) or m.group(2)
-        pos = m.end()
-        if pos < n and preamble[pos] == "[":
-            # Skip macros with arguments (e.g. \newcommand{\note}[1]{...})
-            i = _scan_balanced_group(preamble, pos, "[", "]")
+_MACRO_DEFINITION_RE = re.compile(
+    r"\\(?P<kind>newcommand|renewcommand|providecommand|DeclareMathOperator|def)"
+    r"(?![A-Za-z@])(?P<star>\*)?\s*"
+    r"(?:\{\s*(?P<braced>\\[A-Za-z@]+)\s*\}|(?P<bare>\\[A-Za-z@]+))"
+    r"|\\[^\n]"
+)
+
+
+def _math_group(text, pos, opening="{", closing="}"):
+    pos += len(text[pos:]) - len(text[pos:].lstrip())
+    if text[pos:pos + 1] != opening:
+        return None
+    end = _scan_balanced_group(text, pos, opening, closing)
+    if text[end - 1:end] == closing:
+        return text[pos + 1:end - 1], end
+    return None
+
+
+def extract_math_macros(full_text, *, source_path=None, source_overrides=None, inherited=None):
+    """Read preamble definitions for rendering math and matching visible PDF text."""
+    masked = _without_comments(full_text or "")
+    document = re.search(r"\\begin\s*\{document\}", masked)
+    preamble = masked[:document.start()] if document else masked
+    macros = dict(inherited or {})
+    if source_path is not None:
+        document_class = re.search(r"\\documentclass\s*(?:\[[^\]]*\]\s*)?\{([\w.-]+)\}", preamble)
+        if document_class:
+            class_path = Path(source_path).with_name(document_class[1] + ".cls")
+            try:
+                class_text, _ = decode_source(_source_bytes(class_path, source_overrides))
+            except OSError:
+                class_text = ""
+            # Only expose local class shorthands used by this document. Class
+            # files also define internal layout commands and package machinery.
+            math_regions = [masked[a:b] for a, b, kind in _top_level_atoms(masked) if kind == "math"]
+            math_regions.extend(match[0] for match in _DISPLAY_MATH_RE.finditer(masked))
+            used = set(re.findall(r"\\[A-Za-z@]+|\\[^\n]", "\n".join(math_regions)))
+            macros.update((name, spec) for name, spec in extract_math_macros(class_text).items() if name in used)
+    pos = 0
+    while match := _MACRO_DEFINITION_RE.search(preamble, pos):
+        pos = match.end()
+        kind = match["kind"]
+        if kind is None:
             continue
-        if pos < n and preamble[pos] == "{":
-            end_pos = _scan_balanced_group(preamble, pos, "{", "}")
-            body = preamble[pos + 1:end_pos - 1].strip()
-            if body and "#" not in body:
-                macros[name] = body
-            i = end_pos
+        name = match["braced"] or match["bare"]
+        descriptor = {"args": 0}
+        if kind == "def":
+            parameters = re.match(r"[^{]*", preamble[pos:])[0].strip()
+            pos = preamble.find("{", pos)
+            if pos < 0:
+                break
+            args = max(map(int, re.findall(r"#([1-9])", parameters)), default=0)
+            descriptor["args"] = args
+            if parameters != "".join(f"#{i}" for i in range(1, args + 1)):
+                descriptor["delimited"] = True
+        elif kind != "DeclareMathOperator":
+            arity = _math_group(preamble, pos, "[", "]")
+            if arity:
+                count, pos = arity
+                if not re.fullmatch(r"[0-9]", count.strip()):
+                    continue
+                descriptor["args"] = int(count)
+                default = _math_group(preamble, pos, "[", "]")
+                if default:
+                    descriptor["optional_default"], pos = default
+        definition = _math_group(preamble, pos)
+        if not definition:
+            continue
+        body, pos = definition
+        if kind == "DeclareMathOperator":
+            body = rf"\operatorname{match['star'] or ''}{{{body}}}"
+        descriptor["body"] = body
+        if kind == "providecommand":
+            macros.setdefault(name, descriptor)
         else:
-            i = pos + 1
+            macros[name] = descriptor
     return macros
 
 
@@ -705,7 +748,12 @@ def _math_plain(value, macros=None):
         return ""
     text = unicodedata.normalize("NFKC", value)
     if macros:
-        ordered = sorted(macros.items(), key=lambda kv: len(kv[0]), reverse=True)
+        ordered = sorted(
+            ((name, spec if isinstance(spec, str) else spec["body"])
+             for name, spec in macros.items()
+             if isinstance(spec, str) or (not spec["args"] and not spec.get("delimited"))),
+            key=lambda kv: len(kv[0]), reverse=True,
+        )
         for _ in range(2):
             changed = False
             for name, body in ordered:
@@ -1049,6 +1097,8 @@ _MATH_ONLY_ENVS = {
     "equation", "equation*", "align", "align*", "gather", "gather*",
     "multline", "multline*", "flalign", "flalign*", "eqnarray", "eqnarray*",
 }
+_SINGLE_DISPLAY_ENVS = {"equation", "equation*", "displaymath", r"\[", "$$"}
+_DISPLAY_ENVS = _MATH_ONLY_ENVS | {"displaymath", "alignat", "alignat*"}
 _FLOAT_ENVS = {"figure", "figure*", "table", "table*", "tabular", "tabular*"}
 _INLINE_STYLE_CMDS = {
     "emph", "textit", "textbf", "textrm", "textsc", "textsf", "texttt",
@@ -1070,7 +1120,7 @@ _PROSE_ENV_WRAP_RE = re.compile(
     r"^\s*\\begin\s*\{([a-zA-Z*]+)\}(?:\[[^\]]*\])?\s*([\s\S]*?)\s*\\end\s*\{\1\}\s*$"
 )
 _EQUATION_ENV_RE = re.compile(
-    r"(\\begin\s*\{(?P<env>" + "|".join(map(re.escape, sorted(_MATH_ONLY_ENVS))) +
+    r"(\\begin\s*\{(?P<env>" + "|".join(map(re.escape, sorted(_DISPLAY_ENVS))) +
     r")\})([\s\S]*?)(\\end\s*\{(?P=env)\})"
 )
 _DISPLAY_MATH_RE = re.compile(_EQUATION_ENV_RE.pattern + r"|\\\[[\s\S]*?\\\]|(?<!\\)\$\$[\s\S]*?(?<!\\)\$\$")
@@ -2218,6 +2268,46 @@ def narrow_phrase_span(
     return b_start, b_end
 
 
+def _display_math_metadata(env, inner):
+    fields = {"math_env": env, "math_numbered": env not in {r"\[", "$$", "displaymath"} and not env.endswith("*"),
+              "math_label": None}
+    if env in _SINGLE_DISPLAY_ENVS:
+        masked = _without_comments(inner)
+        tokens = re.compile(r"\\(?:begin|end)\s*\{[^{}]+\}|\\(?:label|tag\*?)(?![A-Za-z@])|\\[^\n]|[{}]")
+        blocks = depth = pos = 0
+        candidates = defaultdict(list)
+        while match := tokens.search(masked, pos):
+            token = match[0]
+            pos = match.end()
+            if token == "{":
+                depth += 1
+            elif token == "}":
+                depth -= 1
+            elif token.startswith(r"\begin"):
+                blocks += 1
+            elif token.startswith(r"\end"):
+                blocks -= 1
+            elif not (depth or blocks) and (token == r"\label" or token.startswith(r"\tag")):
+                group = _math_group(masked, pos)
+                if group:
+                    value, pos = group
+                    # Keep commands with an internal comment in the raw surface.
+                    raw = inner[match.start():pos]
+                    if raw == masked[match.start():pos]:
+                        kind = "label" if token == r"\label" else "tag"
+                        candidates[kind].append((value, raw, [match.start(), pos]))
+        metadata = {kind: values[0] for kind, values in candidates.items() if len(values) == 1}
+        if "label" in metadata:
+            fields["math_label"] = metadata["label"][0].strip()
+        if "tag" in metadata:
+            fields["math_tag"] = metadata["tag"][1]
+        fields["math_meta_spans"] = {kind: value[2] for kind, value in metadata.items()}
+        for start, end in sorted(fields["math_meta_spans"].values(), reverse=True):
+            inner = inner[:start] + inner[end:]
+    fields["math_inner"] = inner.strip()
+    return fields
+
+
 def _detect_math_expression(phrase_tex, macros=None):
     trimmed = (phrase_tex or "").strip()
     if not trimmed:
@@ -2227,18 +2317,20 @@ def _detect_math_expression(phrase_tex, macros=None):
         return {
             "is_math": True,
             "math_delim": [eq_m.group(1), eq_m.group(4)],
-            "math_inner": eq_m.group(3).strip(),
-            "math_macros": dict(macros or _DEFAULT_MATH_MACROS),
+            "math_macros": dict(macros or {}),
+            **_display_math_metadata(eq_m["env"], eq_m.group(3)),
         }
     atoms = _top_level_atoms(trimmed)
     if len(atoms) == 1 and atoms[0] == (0, len(trimmed), "math"):
         for open_d, close_d in (("$$", "$$"), (r"\[", r"\]"), (r"\(", r"\)"), ("$", "$")):
             if trimmed.startswith(open_d) and trimmed.endswith(close_d) and len(trimmed) > len(open_d) + len(close_d):
+                inner = trimmed[len(open_d):-len(close_d)]
                 return {
                     "is_math": True,
                     "math_delim": [open_d, close_d],
-                    "math_inner": trimmed[len(open_d):-len(close_d)],
-                    "math_macros": dict(macros or _DEFAULT_MATH_MACROS),
+                    "math_inner": inner,
+                    "math_macros": dict(macros or {}),
+                    **(_display_math_metadata(open_d, inner) if open_d in _SINGLE_DISPLAY_ENVS else {}),
                 }
     return None
 
@@ -2670,15 +2762,15 @@ class SyncIndex:
         cached = self._macros_cache.get(key) if not source_overrides else None
         if cached is not None:
             return cached
-        macros = dict(_DEFAULT_MATH_MACROS)
+        macros = {}
         try:
             main_resolved = self.tex_path.resolve()
             if main_resolved != path.resolve() and main_resolved.is_file():
                 main_text, _ = decode_source(_source_bytes(main_resolved, source_overrides))
-                macros.update(extract_math_macros(main_text))
+                macros = extract_math_macros(main_text, source_path=main_resolved, source_overrides=source_overrides)
         except OSError:
             pass
-        macros.update(extract_math_macros(full_text))
+        macros = extract_math_macros(full_text, source_path=path, source_overrides=source_overrides, inherited=macros)
         if not source_overrides:
             self._macros_cache[key] = macros
         return macros
@@ -3434,7 +3526,7 @@ def semantic_pdf_field(index, anchor, page, x, y, metrics, source_overrides=None
     last = anchor.get("line_end", first)
     start = offsets[max(0, first - 1)]
     stop = offsets[min(last, len(offsets) - 1)]
-    macros = anchor.get("math_macros") or extract_math_macros(source)
+    macros = anchor.get("math_macros") or extract_math_macros(source, source_path=path, source_overrides=source_overrides)
     labels = index._get_label_map()
     bib = index._get_bib_map()
 

@@ -2,6 +2,17 @@ export type Rect = [number, number, number, number];
 export type BBox = [number, number, number, number];
 export type Word = [number, number, number, number, string, boolean?];
 export type Size = [number, number];
+export type MathMacro = string | { body: string; args: number; optional_default?: string; delimited?: boolean };
+export interface MathSource {
+  math_delim?: [string, string];
+  math_inner?: string;
+  math_macros?: Record<string, MathMacro>;
+  math_env?: string;
+  math_label?: string | null;
+  math_numbered?: boolean;
+  math_tag?: string;
+  math_meta_spans?: Partial<Record<"label" | "tag", [number, number]>>;
+}
 export type OutlineEntry = [number, string, number];
 
 export interface RenderedRemark {
@@ -37,7 +48,7 @@ export interface InsertAnchor {
   block_after_line?: number;
   available_cites?: CiteOption[];
   available_labels?: LabelOption[];
-  math_macros?: Record<string, string>;
+  math_macros?: MathSource["math_macros"];
   available_figures?: string[];
 }
 export interface PdfLineMetric {
@@ -60,7 +71,7 @@ interface HeadingContext {
   has_child_headings?: boolean;
 }
 
-export interface ParagraphEditAnchor extends HeadingContext {
+export interface ParagraphEditAnchor extends HeadingContext, MathSource {
   direct_editable: boolean;
   direct_edit_reason?: string;
   file: string;
@@ -85,8 +96,6 @@ export interface ParagraphEditAnchor extends HeadingContext {
   caret_text_offset: number;
   is_page_slice?: boolean;
   block_kind?: "prose" | "heading" | "caption" | "title" | "metadata" | "cell" | "math";
-  math_delim?: [string, string];
-  math_inner?: string;
   semantic_kind?: Anchor["semantic_kind"];
   is_citation?: boolean;
   cite_cmd?: string;
@@ -103,7 +112,6 @@ export interface ParagraphEditAnchor extends HeadingContext {
   text_align?: "center" | "left" | "justify";
   available_cites?: CiteOption[];
   available_labels?: LabelOption[];
-  math_macros?: Record<string, string>;
   style_context?: StyleContext;
 }
 
@@ -249,7 +257,7 @@ export interface StyleContext {
   color_syntax?: "textcolor" | "color_group";
   is_note: boolean;
 }
-export interface Anchor extends HeadingContext {
+export interface Anchor extends HeadingContext, MathSource {
   editable?: boolean;
   direct_editable?: boolean;
   direct_edit_reason?: string;
@@ -259,9 +267,6 @@ export interface Anchor extends HeadingContext {
   outer_byte_span?: [number, number];
   phrase_tex?: string;
   is_math?: boolean;
-  math_delim?: [string, string];
-  math_inner?: string;
-  math_macros?: Record<string, string>;
   is_citation?: boolean;
   cite_cmd?: string;
   cite_keys?: string[];

@@ -8,7 +8,8 @@ import unicodedata
 
 from server.annotations import Annotations
 from server.synctex_engine import (
-    SyncIndex, _extract_pdf_lines_fast, pdf_line_metric, resolve_paragraph_edit_anchor, semantic_pdf_field,
+    SyncIndex, _detect_math_expression, _extract_pdf_lines_fast, _MATH_ONLY_ENVS, extract_math_macros,
+    pdf_line_metric, resolve_paragraph_edit_anchor, semantic_pdf_field,
 )
 from server.turbo_bridge import normalize_text_lines
 
@@ -59,6 +60,78 @@ class SemanticFields(unittest.TestCase):
                 self.assertEqual(field["selected_text"], "(Author 1929)")
                 self.assertEqual(field["phrase_tex"], "(Author 1929)")
                 self.assertEqual(field["rects_bp"], [[x + 32, 45, 56, 13], [40, 59, 40, 13]])
+
+    def test_document_math_macros_include_arity_and_optional_default(self):
+        preamble = r"""
+\documentclass{article}
+% \newcommand{\skipped}{x}
+\newcommand{\Rey}{\mathit{Re}}
+\providecommand{\Rey}{\mathrm{wrong}}
+\newcommand*{\pd}[2]{\frac{\partial #1}{\partial #2}}
+\providecommand{\avg}[2][\{x\}]{\langle #2\rangle_{#1}}
+\renewcommand{\avg}[2][{a]b}]{\overline{#2}_{#1}}
+\DeclareMathOperator*{\argmax}{arg\,max}
+\def\taud{\tau_d}
+\def\grad#1{\nabla#1}
+\def\ratio#1/#2{\frac{#1}{#2}}
+\begin{document}
+\newcommand{\local}{y}
+"""
+        macros = extract_math_macros(preamble)
+        self.assertEqual(macros, {
+            r"\Rey": {"body": r"\mathit{Re}", "args": 0},
+            r"\pd": {"body": r"\frac{\partial #1}{\partial #2}", "args": 2},
+            r"\avg": {"body": r"\overline{#2}_{#1}", "args": 2, "optional_default": "{a]b}"},
+            r"\argmax": {"body": r"\operatorname*{arg\,max}", "args": 0},
+            r"\taud": {"body": r"\tau_d", "args": 0},
+            r"\grad": {"body": r"\nabla#1", "args": 1},
+            r"\ratio": {"body": r"\frac{#1}{#2}", "args": 2, "delimited": True},
+        })
+        field = _detect_math_expression(r"$\pd{u}{t}+\Rey$", macros)
+        self.assertEqual(field["math_macros"], macros)
+        self.assertEqual(field["math_inner"], r"\pd{u}{t}+\Rey")
+
+    def test_plain_article_has_no_seeded_math_macros(self):
+        source = r"\documentclass{article}\begin{document}$x^2$\end{document}"
+        self.assertEqual(extract_math_macros(source, source_path=self.source), {})
+        self.assertEqual(_detect_math_expression("$x^2$")["math_macros"], {})
+
+    def test_document_class_contributes_only_referenced_local_macros(self):
+        (self.source.parent / "journal.cls").write_text(
+            r"\newcommand{\Rey}{\mathit{Re}}\newcommand{\Imag}{\mathrm{Im}}", encoding="utf-8",
+        )
+        source = r"\documentclass{journal}\begin{document}$\Rey$\end{document}"
+        self.assertEqual(extract_math_macros(source, source_path=self.source),
+                         {r"\Rey": {"body": r"\mathit{Re}", "args": 0}})
+
+    def test_display_math_metadata_preserves_aligned_rows_and_extracts_outer_metadata(self):
+        row_source = "x&=1\\label{eq:x}\\\\\ny&=2\\notag % comment\n"
+        for env in sorted(_MATH_ONLY_ENVS):
+            with self.subTest(env=env):
+                single = env in {"equation", "equation*"}
+                body = " x=1 \\tag*{A{1}} \\label {eq:x} " if single else row_source
+                open_delim, close_delim = rf"\begin{{{env}}}", rf"\end{{{env}}}"
+                field = _detect_math_expression(open_delim + body + close_delim)
+                self.assertEqual(field["math_delim"], [open_delim, close_delim])
+                self.assertEqual(field["math_env"], env)
+                self.assertEqual(field["math_numbered"], not env.endswith("*"))
+                self.assertEqual(field["math_label"], "eq:x" if single else None)
+                self.assertEqual(field["math_inner"], "x=1" if single else row_source.strip())
+                if single:
+                    self.assertEqual(field["math_tag"], r"\tag*{A{1}}")
+                    a, b = field["math_meta_spans"]["label"]
+                    self.assertEqual(body[a:b], r"\label {eq:x}")
+
+        for opening, closing in [(r"\[", r"\]"), ("$$", "$$"), (r"\begin{displaymath}", r"\end{displaymath}")]:
+            with self.subTest(opening=opening):
+                field = _detect_math_expression(opening + r"\text{\label{nested}}x\label{eq:display}" + closing)
+                self.assertEqual(field["math_inner"], r"\text{\label{nested}}x")
+                self.assertEqual(field["math_label"], "eq:display")
+                self.assertFalse(field["math_numbered"])
+
+        field = _detect_math_expression("\\[x % \\label{ignored}\n+ y\\label{eq:display}\\]")
+        self.assertEqual(field["math_label"], "eq:display")
+        self.assertEqual(field["math_inner"], "x % \\label{ignored}\n+ y")
 
     def test_wygnanski_citation_resolves_from_each_pdf_span(self):
         key = "wygnanski1973transition"
@@ -223,7 +296,7 @@ class SemanticFields(unittest.TestCase):
 
     def test_dean_formula_uses_its_prose_and_citation_boundaries(self):
         inner = r"\De = \Rey\sqrt{\delta} \approx 12"
-        source = (r"\newcommand{\De}{\mathrm{De}}" + "\n"
+        source = (r"\newcommand{\De}{\mathrm{De}}\newcommand{\Rey}{\mathit{Re}}" + "\n"
                   r"At a given $\Rey$, the critical point would move to higher $\Rey$, "
                   rf"and change only above a Dean number ${inner}$ \citep{{white1929streamline,ito1959friction}}.")
         before = "and change only above a Dean number "
@@ -380,17 +453,32 @@ class SemanticFields(unittest.TestCase):
             (r"\citep{avila2011}", ("values. ", "(Avila et al. 2011)")),
             (r"\citet{hof2023directed}", ("units. ", "Hof (2023)")),
             (r"\citep{nishi2008laminar,shimizu2014splitting}", ("two ", "(Nishi et al. 2008; Shimizu et al. 2014)")),
-            (r"\citep{hof2008repeller,avila2011}", ("decreasing ", "(Hof et al. 2008;"), ("", "Avila et al. 2011)")),
+            (r"\citep{hof2008repeller,avila2011}", ("decreasing ", "(Hof et al. 2008; Avila et al. 2011)")),
         ]
         for expected_tex, *parts in cases:
             with self.subTest(field=expected_tex):
                 expected_bounds, points = [], []
-                line_y = 0
-                for before, printed in parts:
-                    row = next(row for row in rows if before + printed in row["text"] and row["baseline_y"] > line_y)
-                    line_y = row["baseline_y"]
+                (before, printed), = parts
+                if expected_tex.startswith(r"\cite"):
+                    # Puff is a live manuscript. Unrelated prose edits can
+                    # change where its citations wrap in a freshly compiled PDF.
+                    rendered = " ".join(row["text"] for row in rows)
+                    start = rendered.index(before + printed) + len(before)
+                    stop = start + len(printed)
+                    fragments = []
+                    offset = 0
+                    for row in rows:
+                        end = offset + len(row["text"])
+                        if offset < stop and start < end:
+                            fragments.append((row, max(0, start - offset), min(end, stop) - offset))
+                        offset = end + 1
+                else:
+                    row = next(row for row in rows if before + printed in row["text"])
                     start = row["text"].index(before + printed) + len(before)
-                    glyphs = row["char_boxes"][start:start + len(printed)]
+                    fragments = [(row, start, start + len(printed))]
+                for row, start, end in fragments:
+                    line_y = row["baseline_y"]
+                    glyphs = row["char_boxes"][start:end]
                     left, right = glyphs[0][1], glyphs[-1][2]
                     if expected_tex.startswith(r"$\sqrt"):
                         radical = next(stub for stub in rows if stub["text"].startswith("√")
@@ -404,7 +492,7 @@ class SemanticFields(unittest.TestCase):
                 for x, y in points:
                     field = snapshot.inverse(1, x, y, semantic=True)
                     self.assertEqual(field.get("phrase_tex"), expected_tex, field)
-                    self.assertEqual(len(field["rects_bp"]), len(parts), field)
+                    self.assertEqual(len(field["rects_bp"]), len(fragments), field)
                     for live in (None, live_rows):
                         paragraph = resolve_paragraph_edit_anchor(snapshot, 1, x, y, "", root, source, live_lines=live)
                         self.assertEqual(paragraph.get("rects_bp"), field["rects_bp"],
@@ -425,7 +513,7 @@ class SemanticFields(unittest.TestCase):
 
         puff = Path(r"D:\Projects\Puff")
         root = self.source.parent
-        for name in ("main_v2.tex", "main_v2.pdf", "ref.bib"):
+        for name in ("main_v2.tex", "main_v2.pdf", "ref.bib", "jfm.cls"):
             shutil.copyfile(puff / name, root / name)
         source = root / "main_v2.tex"
         renderer = Renderer(root)

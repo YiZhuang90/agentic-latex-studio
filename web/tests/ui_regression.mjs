@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { after, before, test } from "node:test";
+import { setTimeout as pause } from "node:timers/promises";
 import { chromium } from "playwright";
 
 const bundle = await readFile(new URL("../../dist/app.html", import.meta.url));
@@ -13,20 +14,33 @@ const reloadNotice = /后端服务需要重载。.*Plugins Manager.*关闭并重
 const pixel = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a/qQAAAAASUVORK5CYII=";
 
 // Serve the real bundle inside an iframe so the SDK uses its normal postMessage transport.
-const host = `<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,">
+const host = sandbox => `<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,">
 <style>body { margin: 0 } iframe { display: block; width: 100vw; height: 100vh; border: 0 }</style>
 <script>
   window.addEventListener("message", async event => {
     const frame = document.querySelector("iframe");
     const request = event.data;
-    if (event.source !== frame.contentWindow || event.origin !== location.origin || request?.id == null) return;
+    if (event.source !== frame.contentWindow || event.origin !== ${sandbox ? '"null"' : "location.origin"} || request?.id == null) return;
     const reply = await window.replyToMcp(request);
-    event.source.postMessage({ jsonrpc: "2.0", id: request.id, ...reply }, event.origin);
+    event.source.postMessage({ jsonrpc: "2.0", id: request.id, ...reply }, ${sandbox ? '"*"' : "event.origin"});
   });
-</script><iframe src="/app.html" title="Studio"></iframe>`;
+</script><iframe ${sandbox ? 'sandbox="allow-scripts" src="/sandbox-app.html"' : 'src="/app.html"'} title="Studio"></iframe>`;
+const sandboxProbe = `<script>
+  const offline = window.offlineProbe = { fetches: [], csp: [] };
+  const fetch = window.fetch;
+  window.fetch = (...args) => { offline.fetches.push(String(args[0])); return fetch(...args); };
+  window.addEventListener("securitypolicyviolation", event => offline.csp.push({
+    directive: event.violatedDirective, blocked: event.blockedURI, line: event.lineNumber,
+  }));
+</script>`;
 const server = createServer((request, response) => {
   response.setHeader("Content-Type", "text/html; charset=utf-8");
-  if (request.url === "/") response.end(host);
+  if (request.url === "/") response.end(host(false));
+  else if (request.url === "/sandbox") response.end(host(true));
+  else if (request.url === "/sandbox-app.html") {
+    response.setHeader("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'");
+    response.end(bundle.toString("utf8").replace(/<head>/i, "<head>" + sandboxProbe));
+  }
   else if (request.url === "/app.html") response.end(bundle);
   else response.writeHead(404).end();
 });
@@ -237,19 +251,21 @@ async function withStudio(options, run) {
   const page = await browser.newPage({ viewport: options.viewport ?? { width: 1280, height: 900 } });
   page.setDefaultTimeout(5_000);
   const mock = mockMcp(options);
+  const hostUrl = origin + (options.sandbox ? "/sandbox" : "/");
+  const appUrl = origin + (options.sandbox ? "/sandbox-app.html" : "/app.html");
   const external = [];
   const pageErrors = [];
   page.on("pageerror", error => pageErrors.push(error.message));
   await page.route("**/*", route => {
     const url = route.request().url();
-    if (url === `${origin}/` || url === `${origin}/app.html`) return route.continue();
+    if (url === hostUrl || url === appUrl) return route.continue();
     external.push(url);
     return route.abort();
   });
   if (options.clock) await page.clock.install();
   await page.exposeFunction("replyToMcp", mock.reply);
   try {
-    await page.goto(origin);
+    await page.goto(hostUrl);
     const app = page.frameLocator("iframe");
     await app.getByLabel("第 1 页", { exact: true }).waitFor();
     await app.getByText("正在加载页面…", { exact: true }).waitFor({ state: "hidden" });
@@ -263,8 +279,20 @@ async function withStudio(options, run) {
   }
 }
 
-test("the release bundle is a standalone HTML file under 1 MiB", () => {
-  assert.ok(bundle.length < 1_048_576, `${bundle.length} bytes exceeds the bundle budget`);
+const mathField = editor => editor.locator("math-field:visible");
+const formulaLatex = (editor, format = "latex-without-placeholders") =>
+  mathField(editor).evaluate((element, format) => element.getValue(format), format);
+
+async function typeFormula(editor, linear, { replace = false } = {}) {
+  const field = mathField(editor);
+  await field.focus();
+  await pause(300);
+  if (replace) await field.press("Control+a");
+  await field.pressSequentially(linear, { delay: 35 });
+}
+
+test("the release bundle is a standalone HTML file under 3 MiB", () => {
+  assert.ok(bundle.length < 3_145_728, `${bundle.length} bytes exceeds the bundle budget`);
   const html = bundle.toString("utf8");
   const allowed = new Set([repository, ...["pulls", "issues/new", "compare"].map(path => `${repository}/${path}`)]);
   for (const url of html.match(/https?:\/\/[^\s"'`<>\\)]+/gi) ?? []) {
@@ -562,7 +590,7 @@ test("formula insertion retries a legacy MCP error with backend version 1", asyn
     await selectSample(page, app);
     await page.keyboard.press("Control+Shift+M");
     const insert = app.getByRole("dialog", { name: "确认插入" });
-    await insert.getByRole("textbox", { name: "公式 LaTeX 内容" }).fill("x^2");
+    await typeFormula(insert, "x^2");
     await insert.getByRole("button", { name: "确认", exact: true }).click();
     await app.getByText("已插入并刷新预览", { exact: true }).waitFor();
     assert.equal(mock.insertLookups.length, 2);
@@ -577,13 +605,258 @@ test("formula insertion retries a legacy MCP error with backend version 1", asyn
   });
 });
 
+async function openInsertFormula(page, app) {
+  await selectSample(page, app);
+  await page.keyboard.press("Control+Shift+M");
+  return app.getByRole("dialog", { name: "确认插入" });
+}
+
+async function withFormula(tex, options, run) {
+  const { selected = "x=1", metadata, ...studioOptions } = options;
+  const field = { is_math: true, semantic_kind: "math", selected_text: selected,
+    rects_bp: [[40, 45, 48, 13]], phrase_tex: tex, phrase_span: [10, 10 + Array.from(tex).length], ...metadata };
+  await withStudio({ apiVersion: 4, words: [[40, 45, 88, 58, selected]], field, ...studioOptions }, async context => {
+    const { page, app } = context;
+    const editor = app.getByRole("dialog", { name: "公式编辑器" });
+    const open = async () => {
+      await page.mouse.dblclick(...(await pagePoint(app))(62, 51));
+      await editor.waitFor();
+    };
+    await open();
+    await run({ ...context, editor, open });
+  });
+}
+
+test("linear a/b becomes a visual fraction and Confirm commits it", async () => {
+  await withStudio({ apiVersion: 4 }, async ({ page, app, mock }) => {
+    const editor = await openInsertFormula(page, app);
+    await typeFormula(editor, "a/b");
+    assert.equal(await formulaLatex(editor), "\\frac{a}{b}");
+    await editor.getByRole("button", { name: "确认", exact: true }).click();
+    await waitUntil(() => mock.insertions.length === 1, "fraction inserted");
+    assert.equal(mock.insertions[0].payload.latex, "$\\frac{a}{b}$");
+  });
+});
+
+test("document macros retain their names and arity in visual edits", async () => {
+  const tex = "$\\Rey + \\pd{u}{t}$";
+  const math_macros = {
+    "\\Rey": { body: "\\mathit{Re}", args: 0 },
+    "\\ReyAlias": { body: "\\textit{Re}", args: 0 },
+    "\\Rec": { body: "\\mathit{Re}_{c}", args: 0 },
+    "\\tauc": { body: "\\tau_c", args: 0 },
+    "\\pd": { body: "\\frac{\\partial #1}{\\partial #2}", args: 2 },
+  };
+  await withFormula(tex, { selected: "Re+∂u/∂t", metadata: { math_macros } }, async ({ editor, mock, open }) => {
+    const field = mathField(editor);
+    assert.equal(await field.evaluate(el => el.errors.length), 0);
+    assert.equal((await formulaLatex(editor)).replace(/\s/g, ""), "\\Rey+\\pd{u}{t}");
+    await field.press("Control+z");
+    assert.equal((await formulaLatex(editor)).replace(/\s/g, ""), "\\Rey+\\pd{u}{t}");
+    await editor.getByRole("tab", { name: "稿件宏" }).click();
+    assert.equal(await editor.getByRole("button", { name: "\\ReyAlias", exact: true }).count(), 0);
+    assert.equal(await editor.getByRole("button", { name: "\\Rec", exact: true }).locator("sub").textContent(), "c");
+    assert.equal(await editor.getByRole("button", { name: "\\tauc", exact: true }).locator("sub").textContent(), "c");
+    await editor.getByRole("button", { name: "确认", exact: true }).click();
+    await editor.waitFor({ state: "hidden" });
+    assert.equal(mock.directEdits.length, 0, "an untouched formula needs no source write");
+    await open();
+    await mathField(editor).press("End");
+    await typeFormula(editor, "+1");
+    await editor.getByRole("button", { name: "确认", exact: true }).click();
+    await waitUntil(() => mock.directEdits.length === 1, "macro formula saved");
+    assert.equal(mock.directEdits[0].replacement.replace(/\s/g, ""), "$\\Rey+\\pd{u}{t}+1$");
+  });
+});
+
+test("placeholder boxes block Confirm and Ctrl+Enter", async () => {
+  await withStudio({ apiVersion: 4 }, async ({ page, app, mock }) => {
+    const editor = await openInsertFormula(page, app);
+    await editor.getByRole("button", { name: "分数", exact: true }).click();
+    assert.match(await formulaLatex(editor, "latex"), /\\placeholder\b/);
+    assert.equal(await editor.getByRole("button", { name: "确认", exact: true }).isDisabled(), true);
+    await editor.getByRole("status").filter({ hasText: "请填完整公式中的占位框" }).waitFor();
+    await mathField(editor).press("Control+Enter");
+    assert.equal(mock.insertions.length, 0);
+    assert.match(await formulaLatex(editor, "latex"), /\\placeholder\b/);
+    assert.doesNotMatch(await formulaLatex(editor, "latex"), /\\displaylines\b/);
+  });
+});
+
+test("dx and Re stay literal and Ctrl+Enter commits after a window blur", async () => {
+  await withFormula("$x=1$", {}, async ({ app, editor, mock }) => {
+    await typeFormula(editor, "dx+Re+xx+oo", { replace: true });
+    assert.equal((await formulaLatex(editor)).replace(/\s/g, ""), "dx+Re+xx+oo");
+    await app.locator("html").evaluate(el => el.ownerDocument.defaultView.dispatchEvent(new Event("blur")));
+    assert.equal((await formulaLatex(editor)).replace(/\s/g, ""), "dx+Re+xx+oo");
+    await mathField(editor).press("Control+Enter");
+    await waitUntil(() => mock.directEdits.length === 1, "Ctrl+Enter committed the formula");
+    assert.equal(mock.directEdits[0].replacement.replace(/\s/g, ""), "$dx+Re+xx+oo$");
+  });
+});
+
+test("TeX edits are verbatim when confirmed directly or after switching back to Visual", async () => {
+  await withFormula("$x^{2}$", {}, async ({ editor, mock, open }) => {
+    const toggle = editor.getByRole("button", { name: "TeX", exact: true });
+    const raw = editor.getByRole("textbox", { name: "公式 LaTeX 内容" });
+    const visual = editor.getByRole("button", { name: "可视化", exact: true });
+    const confirm = editor.getByRole("button", { name: "确认", exact: true });
+    await toggle.click();
+    assert.equal(await raw.inputValue(), "x^{2}");
+    await visual.click();
+    await confirm.click();
+    await editor.waitFor({ state: "hidden" });
+    assert.equal(mock.directEdits.length, 0);
+    await open();
+    await toggle.click();
+    await raw.fill(" x  ^{3}  ");
+    await visual.click();
+    assert.equal(await formulaLatex(editor), "x^3");
+    await confirm.click();
+    await waitUntil(() => mock.directEdits.length === 1, "visual no-op retained the raw edit");
+    assert.equal(mock.directEdits[0].replacement, "$ x  ^{3}  $");
+    await open();
+    await toggle.click();
+    await raw.fill(" x % keep this comment\n + y ");
+    await confirm.click();
+    await waitUntil(() => mock.directEdits.length === 2, "raw edit saved");
+    assert.equal(mock.directEdits[1].replacement, "$ x % keep this comment\n + y $");
+  });
+});
+
+test("numbering and label changes preserve the equation body and tag", async () => {
+  const body = "\n  E = mc^{2} \\tag{A}\n  \\label{eq:old}\n";
+  const open = "\\begin{equation}";
+  const close = "\\end{equation}";
+  const label = "\\label{eq:old}";
+  const tag = "\\tag{A}";
+  const span = token => [body.indexOf(token), body.indexOf(token) + token.length];
+  await withFormula(open + body + close, {
+    metadata: { math_delim: [open, close], math_env: "equation", math_label: "eq:old", math_numbered: true,
+      math_tag: tag, math_meta_spans: { tag: span(tag), label: span(label) }, math_inner: "E = mc^{2}" },
+  }, async ({ editor, mock }) => {
+    assert.equal((await formulaLatex(editor)).replace(/\s/g, ""), "E=mc^2");
+    const labelInput = editor.getByRole("textbox", { name: "公式标签" });
+    assert.equal(await labelInput.inputValue(), "eq:old");
+    await labelInput.fill("eq:energy");
+    await editor.getByRole("button", { name: "已编号", exact: true }).click();
+    await editor.getByRole("button", { name: "确认", exact: true }).click();
+    await waitUntil(() => mock.directEdits.length === 1, "equation metadata saved");
+    assert.equal(mock.directEdits[0].replacement,
+      "\\begin{equation*}" + body.replace("eq:old", "eq:energy") + "\\end{equation*}");
+  });
+});
+
+test("comment-bearing aligned sources stay in TeX with row labels intact", async () => {
+  const body = "\n  x&=1\\label{eq:x}\\\\ % first row\n  y&=2\\label{eq:y}\n";
+  const tex = "\\begin{align}" + body + "\\end{align}";
+  await withFormula(tex, {}, async ({ editor, mock }) => {
+    const raw = editor.getByRole("textbox", { name: "公式 LaTeX 内容" });
+    assert.equal(await raw.inputValue(), body);
+    assert.equal(await editor.getByRole("button", { name: "可视化", exact: true }).isDisabled(), true);
+    await raw.fill(body.replace("y&=2", "y&=3"));
+    await editor.getByRole("button", { name: "已编号", exact: true }).click();
+    await editor.getByRole("button", { name: "确认", exact: true }).click();
+    await waitUntil(() => mock.directEdits.length === 1, "aligned TeX saved");
+    assert.equal(mock.directEdits[0].replacement, "\\begin{align*}" + body.replace("y&=2", "y&=3") + "\\end{align*}");
+  });
+});
+
+test("adding an aligned row moves the equation label to its first row", async () => {
+  await withStudio({ apiVersion: 4 }, async ({ page, app, mock }) => {
+    const editor = await openInsertFormula(page, app);
+    await editor.getByRole("button", { name: "独立", exact: true }).click();
+    await typeFormula(editor, "x=1");
+    await editor.getByRole("textbox", { name: "公式标签" }).fill("eq:first");
+    await editor.getByRole("button", { name: "+ 换行对齐", exact: true }).click();
+    const toTex = editor.getByRole("button", { name: "TeX", exact: true });
+    if (await toTex.count()) await toTex.click();
+    const source = editor.getByRole("textbox", { name: "公式 LaTeX 内容" });
+    const body = await source.inputValue();
+    assert.equal(body.replace(/\s/g, ""), "&x=1\\label{eq:first}\\\\&");
+    await source.fill(body + "y=2");
+    await editor.getByRole("button", { name: "确认", exact: true }).click();
+    await waitUntil(() => mock.insertions.length === 1, "aligned display inserted");
+    const payload = mock.insertions[0].payload;
+    assert.equal(payload.math_env, "align");
+    assert.equal(payload.latex, body + "y=2");
+    assert.equal(payload.label, undefined);
+  });
+});
+
+test("suggestion clicks keep both formula popovers open and Escape clears suggestions first", async () => {
+  async function chooseAlpha({ editor, app, page }) {
+    await typeFormula(editor, "\\alp");
+    const menu = app.locator("#mathlive-suggestion-popover.is-visible");
+    await menu.locator("li").first().waitFor();
+    await page.keyboard.press("Escape");
+    await menu.waitFor({ state: "hidden" });
+    await editor.waitFor();
+    await typeFormula(editor, "\\alp");
+    await menu.locator("li").first().click();
+    await editor.waitFor();
+    assert.match(await formulaLatex(editor), /\\alpha/);
+    await mathField(editor).press("Enter");
+    await editor.waitFor({ state: "hidden" });
+  }
+  await withFormula("$x=1$", {}, async context => {
+    await chooseAlpha(context);
+    await waitUntil(() => context.mock.directEdits.length === 1, "plain Enter committed the edit");
+    assert.doesNotMatch(context.mock.directEdits[0].replacement, /\\displaylines/);
+  });
+  await withStudio({ apiVersion: 4 }, async context => {
+    const editor = await openInsertFormula(context.page, context.app);
+    await chooseAlpha({ ...context, editor });
+    await waitUntil(() => context.mock.insertions.length === 1, "plain Enter committed the insertion");
+    assert.equal(context.mock.insertions[0].payload.latex, "$\\alpha$");
+  });
+});
+
+test("a tall matrix keeps Confirm inside the viewport while the ribbon scrolls", async () => {
+  const rows = Array.from({ length: 9 }, (_, i) => i + "&" + (i + 1)).join("\\\\");
+  const tex = "$\\begin{pmatrix}" + rows + "\\end{pmatrix}$";
+  await withFormula(tex, { viewport: { width: 580, height: 460 }, theme: "dark" }, async ({ editor, page }) => {
+    await mathField(editor).waitFor();
+    await editor.getByRole("tab", { name: "希腊与物理", exact: true }).click();
+    const confirm = editor.getByRole("button", { name: "确认", exact: true });
+    const before = await confirm.boundingBox();
+    const lowerSymbol = editor.getByRole("button", { name: "\\perp", exact: true });
+    await lowerSymbol.scrollIntoViewIfNeeded();
+    assert.deepEqual(await confirm.boundingBox(), before);
+    await assertInsideViewport(page, confirm, "Confirm");
+    await assertInsideViewport(page, editor, "Formula editor");
+  });
+});
+
+test("MathLive types and loads its 20 inlined fonts under opaque iframe CSP", async () => {
+  await withFormula("$x=1$", { sandbox: true }, async ({ editor }) => {
+    await typeFormula(editor, "a/b", { replace: true });
+    assert.equal(await formulaLatex(editor), "\\frac{a}{b}");
+    const probe = await mathField(editor).evaluate(async el => {
+      const doc = el.ownerDocument;
+      const win = doc.defaultView;
+      await doc.fonts.ready;
+      const fonts = [...doc.fonts].filter(face => face.family.includes("KaTeX"));
+      const rendered = fonts.filter(face => face.status === "loaded").length;
+      await Promise.all(fonts.map(face => face.load()));
+      return { origin: win.origin, ...win.offlineProbe, rendered,
+        fonts: fonts.map(face => face.status) };
+    });
+    assert.equal(probe.origin, "null");
+    assert.deepEqual(probe.fetches, []);
+    assert.deepEqual(probe.csp, []);
+    assert.ok(probe.rendered > 0);
+    assert.deepEqual(probe.fonts, Array(20).fill("loaded"));
+  });
+});
+
 test("insert and remark actions paint their Turbo frames without a PDF build", async () => {
   await withStudio({ apiVersion: 4, turbo: true, actionFrames: true }, async ({ page, app, mock }) => {
     const liveCanvas = app.locator('article[data-page="1"] canvas[data-turbo-strips="0"]');
     await selectSample(page, app);
     await page.keyboard.press("Control+Shift+M");
     const insert = app.getByRole("dialog", { name: "确认插入" });
-    await insert.getByRole("textbox", { name: "公式 LaTeX 内容" }).fill("x^2");
+    await typeFormula(insert, "x^2");
     await insert.getByRole("button", { name: "确认", exact: true }).click();
     await liveCanvas.waitFor();
     assert.equal(mock.insertions[0].insert_kind, "inline_math");
@@ -633,12 +906,15 @@ test("right-click insertion sends clicked prose context and shows cite and label
     await dialog.waitFor({ state: "hidden" });
     await open("公式");
     await dialog.getByRole("button", { name: "独立", exact: true }).click();
-    await dialog.getByRole("textbox", { name: "公式 LaTeX 内容" }).fill("x^2");
+    await typeFormula(dialog, "x^2");
+    await dialog.getByRole("textbox", { name: "公式标签" }).fill("eq:energy");
+    await dialog.getByRole("button", { name: "已编号", exact: true }).click();
     await dialog.getByRole("button", { name: "确认", exact: true }).click();
     await waitUntil(() => mock.insertions.length === 1, "display math insertion");
     assert.deepEqual(mock.insertLookups.map(({ selected_text, context_before, context_after }) =>
       [selected_text, context_before, context_after]), Array(3).fill(["station", "Before", "later"]));
     assert.equal(mock.insertions[0].insert_kind, "display_math");
+    assert.deepEqual(mock.insertions[0].payload, { latex: "x^2", math_env: "equation*", label: "eq:energy" });
     assert.equal(mock.insertions[0].inline_char_offset, 317);
     assert.equal(mock.insertions[0].source_sha256, "at-click");
     assert.ok(Math.abs(mock.insertions[0].x_bp - 110) < 1);
@@ -655,9 +931,8 @@ test("popover formula edits and committed figure drags paint live frames", async
       const point = await pagePoint(app);
       const liveCanvas = app.locator('article[data-page="1"] canvas[data-turbo-strips="0"]');
       await page.mouse.dblclick(...point(62, 51));
-      await app.getByRole("button", { name: "TeX", exact: true }).click();
-      const editor = app.getByRole("textbox", { name: "公式 LaTeX 内容" });
-      await editor.fill("x=2");
+      const editor = app.getByRole("dialog", { name: "公式编辑器" });
+      await typeFormula(editor, "x=2", { replace: true });
       await app.getByRole("button", { name: "确认", exact: true }).click();
       await liveCanvas.waitFor();
       assert.equal(mock.directEdits[0].replacement, "$x=2$");
@@ -1002,9 +1277,8 @@ test("a single direct-edit click opens the display formula editor", async () => 
     math_delim: ["\\begin{align}", "\\end{align}"], math_inner: "x&=42" };
   await withStudio({ apiVersion: 4, words: [[...box, "x=42", true]], paragraph }, async ({ page, app }) => {
     await page.mouse.click(...(await pagePoint(app))(57, 51));
-    const editor = app.getByRole("textbox", { name: "公式 LaTeX 内容" });
-    await editor.waitFor();
-    assert.equal(await editor.inputValue(), "x&=42");
+    const editor = app.getByRole("dialog", { name: "公式编辑器" });
+    assert.equal((await formulaLatex(editor)).replace(/\s/g, ""), tex);
   });
 });
 
@@ -1056,16 +1330,14 @@ test("a single or double click on either trailing script opens the full inline f
       for (const [x, y] of [[182, 51], [187, 40]]) {
         await page.mouse[method](...point(x, y));
         await editor.waitFor();
-        const input = editor.getByRole("textbox", { name: "公式 LaTeX 内容" });
-        if (!await input.count()) await editor.getByRole("button", { name: "TeX", exact: true }).click();
-        assert.equal(await input.inputValue(), "5^{6}", `${method} at ${x},${y}`);
+        assert.equal(await formulaLatex(editor), "5^6", `${method} at ${x},${y}`);
         assert.equal(await app.locator('[data-pdf-selection="math"]').count(), 2);
         if (method === "dblclick") await waitUntil(() => mock.lookups.some(request => request.semantic_field && Math.abs(request.y_bp - y) < 1), "exact semantic click");
         if (method === "dblclick" && y === 40) {
-          await input.fill("5^{7}");
+          await typeFormula(editor, "5^7", { replace: true });
           await editor.getByRole("button", { name: "确认" }).click();
           await waitUntil(() => mock.directEdits.length === 1, "trailing formula edit persisted");
-          assert.deepEqual([mock.directEdits[0].edit_span, mock.directEdits[0].replacement], [[22, 29], "$5^{7}$"]);
+          assert.deepEqual([mock.directEdits[0].edit_span, mock.directEdits[0].replacement], [[22, 29], "$5^7$"]);
         }
         await page.keyboard.press("Escape");
         await editor.waitFor({ state: "hidden" });
@@ -1087,6 +1359,7 @@ test("the editor opens on a radical drawn between PDF text spans", async () => {
     for (const method of ["click", "dblclick"]) {
       await page.mouse[method](...point(129, 50));
       await editor.waitFor();
+      assert.equal(await formulaLatex(editor), "\\sqrt{20^5}");
       const highlight = await app.locator('[data-pdf-selection="math"]').boundingBox();
       assert.ok(Math.abs(highlight.x - point(123, 45)[0]) < 1);
       await page.keyboard.press("Escape");
@@ -1681,6 +1954,7 @@ for (const [kind, selected, tex, words, rects, point] of [
       available_labels: [{ key: "sec", number: "2.1", category: "sec", title: "Methods" },
         { key: "sec:results", number: "3", category: "sec", title: "Results" }],
       math_delim: tex.startsWith("$") ? ["$", "$"] : ["\\begin{align}", "\\end{align}"],
+      math_macros: { "\\De": { body: "\\mathit{De}", args: 0 }, "\\Rey": { body: "\\mathit{Re}", args: 0 } },
       math_inner: tex.startsWith("$") ? tex.slice(1, -1) : "x&=1\\\\y&=2" };
     const paragraph = { ...stageAParagraph({ tex, box: [point[0], point[1], point[0] + 40, point[1] + 13] }),
       ...field, block_kind: kind === "math" ? "math" : "prose", edit_span: field.phrase_span };
@@ -1722,10 +1996,14 @@ for (const [kind, selected, tex, words, rects, point] of [
       } else if (kind === "ref") {
         await editor.getByText("sec:results", { exact: true }).waitFor();
       }
-      const contents = { cite: "引用 LaTeX 代码", math: "公式 LaTeX 内容", ref: "交叉引用 LaTeX 代码" }[kind];
-      const input = editor.getByRole("textbox", { name: contents });
-      if (!await input.count()) await editor.getByRole("button", { name: "TeX", exact: true }).click();
-      assert.equal(await input.inputValue(), kind === "math" ? field.math_inner : tex);
+      if (kind === "math") {
+        const expected = tex.startsWith("$") ? field.math_inner : tex;
+        assert.equal((await formulaLatex(editor)).replace(/\s/g, ""), expected.replace(/\s/g, ""));
+      } else {
+        const input = editor.getByRole("textbox", { name: kind === "cite" ? "引用 LaTeX 代码" : "交叉引用 LaTeX 代码" });
+        if (!await input.count()) await editor.getByRole("button", { name: "TeX", exact: true }).click();
+        assert.equal(await input.inputValue(), tex);
+      }
       await assertHighlightStyle();
       const position = await pagePoint(app);
       const nextLine = words.find(word => word[4] === "Reynolds");

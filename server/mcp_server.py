@@ -54,7 +54,7 @@ from server.win_proc import Cancelled, retry_file_op
 ROOT = Path(__file__).resolve().parent.parent
 URI = "ui://latex-studio/app.html"
 RESOURCE = {"uri": URI, "name": "Agentic LaTeX Studio", "mimeType": "text/html;profile=mcp-app",
-            "_meta": {"ui": {"prefersBorder": False}}}
+            "_meta": {"ui": {"prefersBorder": False, "csp": {"resourceDomains": ["data:"]}}}}
 OPEN_META = {
     "ui": {"resourceUri": URI, "visibility": ["model", "app"]},
     "com.google.antigravity/ui": {"entrypoints": [

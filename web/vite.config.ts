@@ -6,6 +6,15 @@ import { viteSingleFile } from "vite-plugin-singlefile";
 export default defineConfig({
   plugins: [
     {
+      name: "strip-mathlive-diagnostic-urls",
+      enforce: "pre",
+      transform(code, id) {
+        if (!/[/\\]mathlive[/\\]mathlive(?:\.min)?\.mjs$/.test(id)) return;
+        return code.replace(/https:\/\/(?:www\.npmjs\.com\/package\/aws-sdk|esm\.run\/@cortex-js\/compute-engine)/g,
+          url => url.includes("aws-sdk") ? "the aws-sdk package" : "the Compute Engine package");
+      },
+    },
+    {
       name: "prune-unused-zod-locales",
       enforce: "pre",
       load(id) {
@@ -36,8 +45,8 @@ export default defineConfig({
             this.error("External URL in standalone app.html");
           }
           const size = new TextEncoder().encode(app.source).length;
-          if (size >= 1_048_576) {
-            this.error(`Standalone app.html is ${size} bytes and must be smaller than 1 MiB`);
+          if (size >= 3_145_728) {
+            this.error(`Standalone app.html is ${size} bytes and must be smaller than 3 MiB`);
           }
         },
       },

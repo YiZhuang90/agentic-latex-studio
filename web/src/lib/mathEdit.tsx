@@ -1,1688 +1,581 @@
-import { Check, ChevronDown, X } from "lucide-react";
-import { useMemo, useRef, useState, type KeyboardEvent, type MutableRefObject, type ReactNode } from "react";
+import "./mathKeyboard";
+import { MathfieldElement } from "mathlive";
+import "mathlive/fonts.css";
+import { Check, X } from "lucide-react";
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "../components/ui/tabs";
 import type { Anchor, CiteOption } from "./contracts";
+import { createTranslator, type Lang } from "./i18n";
 import { cn } from "./utils";
 
-/* -------------------------------------------------------------------------- */
-/*  LaTeX Math Symbol & Operator Tables                                       */
-/* -------------------------------------------------------------------------- */
+MathfieldElement.fontsDirectory = null;
+MathfieldElement.soundsDirectory = null;
 
-const GREEK_LOWER: Record<string, string> = {
-  "\\alpha": "α", "\\beta": "β", "\\gamma": "γ", "\\delta": "δ",
-  "\\epsilon": "ϵ", "\\varepsilon": "ε", "\\zeta": "ζ", "\\eta": "η",
-  "\\theta": "θ", "\\vartheta": "ϑ", "\\iota": "ι", "\\kappa": "κ",
-  "\\lambda": "λ", "\\mu": "μ", "\\nu": "ν", "\\xi": "ξ",
-  "\\pi": "π", "\\varpi": "ϖ", "\\rho": "ρ", "\\varrho": "ϱ",
-  "\\sigma": "σ", "\\varsigma": "ς", "\\tau": "τ", "\\upsilon": "υ",
-  "\\phi": "ϕ", "\\varphi": "φ", "\\chi": "χ", "\\psi": "ψ", "\\omega": "ω",
-  "\\ell": "ℓ", "\\hbar": "ℏ",
+const SINGLE_DISPLAY = new Set(["equation", "equation*", "displaymath", "\\[", "$$"]);
+const ALIGN_DISPLAY = /^(?:align|alignat|flalign|eqnarray)\*?$/;
+const SUGGESTIONS = "#mathlive-suggestion-popover";
+const PLACEHOLDER = /\\placeholder(?![A-Za-z@])/;
+const COMMENT = /(?:\\[^\n]|%)/g;
+const EDITOR_COMMAND = /\\(?:displaylines|differentialD|imaginaryI|exponentialE|unicode)(?![A-Za-z@])/;
+const ROW_METADATA = /\\(?:label|tag|notag|nonumber)(?![A-Za-z@])/;
+
+const structures = [
+  ["a/b", "\\frac{#@}{#?}", "分数"],
+  ["xⁿ", "^{#?}", "上标"],
+  ["xₙ", "_{#?}", "下标"],
+  ["√", "\\sqrt{#@}", "根号"],
+  ["( )", "\\left(#@\\right)", "自动括号"],
+  ["∂/∂", "\\frac{\\partial #@}{\\partial #?}", "偏导数"],
+  ["∑", "\\sum_{#?}^{#?}", "求和"],
+  ["∫", "\\int_{#?}^{#?}", "积分"],
+] as const;
+
+const accents = [
+  ["x⃗", "\\vec{#@}", "向量"],
+  ["x̂", "\\hat{#@}", "帽号"],
+  ["x̄", "\\bar{#@}", "上划线"],
+  ["ẋ", "\\dot{#@}", "点号"],
+] as const;
+
+const matrices = [
+  ["2 × 2", "\\begin{pmatrix}#?&#?\\\\#?&#?\\end{pmatrix}", "二阶矩阵"],
+  ["3 × 3", "\\begin{pmatrix}#?&#?&#?\\\\#?&#?&#?\\\\#?&#?&#?\\end{pmatrix}", "三阶矩阵"],
+  ["cases", "\\begin{cases}#?&#?\\\\#?&#?\\end{cases}", "分段函数"],
+  ["align", "\\begin{aligned}#?&#?\\\\#?&#?\\end{aligned}", "对齐公式"],
+] as const;
+
+const operators = [
+  ["+", "+"], ["−", "-"], ["×", "\\times"], ["·", "\\cdot"], ["±", "\\pm"], ["/", "/"],
+  ["=", "="], ["≠", "\\ne"], ["≈", "\\approx"], ["∼", "\\sim"], ["≡", "\\equiv"], ["≤", "\\le"],
+  ["≥", "\\ge"], ["≲", "\\lesssim"], ["≳", "\\gtrsim"], ["≪", "\\ll"], ["≫", "\\gg"],
+  ["∝", "\\propto"], ["→", "\\to"],
+] as const;
+
+const greek: Record<string, string> = {
+  alpha: "α", beta: "β", gamma: "γ", delta: "δ", epsilon: "ϵ", varepsilon: "ε", zeta: "ζ", eta: "η",
+  theta: "θ", vartheta: "ϑ", iota: "ι", kappa: "κ", lambda: "λ", mu: "μ", nu: "ν", xi: "ξ",
+  pi: "π", rho: "ρ", varrho: "ϱ", sigma: "σ", tau: "τ", upsilon: "υ", phi: "ϕ", varphi: "φ",
+  chi: "χ", psi: "ψ", omega: "ω", Gamma: "Γ", Delta: "Δ", Theta: "Θ", Lambda: "Λ", Xi: "Ξ",
+  Pi: "Π", Sigma: "Σ", Phi: "Φ", Psi: "Ψ", Omega: "Ω",
+  partial: "∂", nabla: "∇", infty: "∞", hbar: "ℏ", ell: "ℓ", prime: "′", cdots: "⋯", perp: "⊥",
 };
 
-const GREEK_UPPER: Record<string, string> = {
-  "\\Gamma": "Γ", "\\Delta": "Δ", "\\Theta": "Θ", "\\Lambda": "Λ",
-  "\\Xi": "Ξ", "\\Pi": "Π", "\\Sigma": "Σ", "\\Upsilon": "Υ",
-  "\\Phi": "Φ", "\\Psi": "Ψ", "\\Omega": "Ω",
-};
+const chipClass = "inline-flex h-7 min-w-7 items-center justify-center rounded border border-border bg-card px-1.5 text-sm text-foreground hover:border-brand/60 hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-45";
 
-const OPERATORS: Record<string, { glyph: string; spaced: boolean }> = {
-  "\\times": { glyph: "×", spaced: true },
-  "\\cdot": { glyph: "⋅", spaced: true },
-  "\\pm": { glyph: "±", spaced: true },
-  "\\mp": { glyph: "∓", spaced: true },
-  "\\div": { glyph: "÷", spaced: true },
-  "\\ast": { glyph: "∗", spaced: true },
-  "\\star": { glyph: "⋆", spaced: true },
-  "\\circ": { glyph: "∘", spaced: false },
-  "\\bullet": { glyph: "•", spaced: true },
-  "\\approx": { glyph: "≈", spaced: true },
-  "\\sim": { glyph: "∼", spaced: true },
-  "\\simeq": { glyph: "≃", spaced: true },
-  "\\cong": { glyph: "≅", spaced: true },
-  "\\equiv": { glyph: "≡", spaced: true },
-  "\\propto": { glyph: "∝", spaced: true },
-  "\\gtrsim": { glyph: "≳", spaced: true },
-  "\\lesssim": { glyph: "≲", spaced: true },
-  "\\gg": { glyph: "≫", spaced: true },
-  "\\ll": { glyph: "≪", spaced: true },
-  "\\le": { glyph: "≤", spaced: true },
-  "\\leq": { glyph: "≤", spaced: true },
-  "\\ge": { glyph: "≥", spaced: true },
-  "\\geq": { glyph: "≥", spaced: true },
-  "\\ne": { glyph: "≠", spaced: true },
-  "\\neq": { glyph: "≠", spaced: true },
-  "\\to": { glyph: "→", spaced: true },
-  "\\rightarrow": { glyph: "→", spaced: true },
-  "\\leftarrow": { glyph: "←", spaced: true },
-  "\\leftrightarrow": { glyph: "↔", spaced: true },
-  "\\Rightarrow": { glyph: "⇒", spaced: true },
-  "\\Leftarrow": { glyph: "⇐", spaced: true },
-  "\\Leftrightarrow": { glyph: "⇔", spaced: true },
-  "\\mapsto": { glyph: "↦", spaced: true },
-  "\\in": { glyph: "∈", spaced: true },
-  "\\notin": { glyph: "∉", spaced: true },
-  "\\subset": { glyph: "⊂", spaced: true },
-  "\\subseteq": { glyph: "⊆", spaced: true },
-  "\\cup": { glyph: "∪", spaced: true },
-  "\\cap": { glyph: "∩", spaced: true },
-  "\\sum": { glyph: "∑", spaced: true },
-  "\\int": { glyph: "∫", spaced: true },
-  "\\oint": { glyph: "∮", spaced: true },
-  "\\prod": { glyph: "∏", spaced: true },
-  "\\infty": { glyph: "∞", spaced: false },
-  "\\partial": { glyph: "∂", spaced: false },
-  "\\nabla": { glyph: "∇", spaced: false },
-  "\\forall": { glyph: "∀", spaced: false },
-  "\\exists": { glyph: "∃", spaced: false },
-  "\\dots": { glyph: "…", spaced: false },
-  "\\ldots": { glyph: "…", spaced: false },
-  "\\cdots": { glyph: "⋯", spaced: false },
-  "\\prime": { glyph: "′", spaced: false },
-  "\\degree": { glyph: "°", spaced: false },
-  "\\perp": { glyph: "⊥", spaced: true },
-  "\\parallel": { glyph: "∥", spaced: true },
-};
-
-const GLYPH_TO_LATEX: Record<string, string> = {
-  "×": "\\times",
-  "⋅": "\\cdot",
-  "±": "\\pm",
-  "∓": "\\mp",
-  "÷": "\\div",
-  "∗": "\\ast",
-  "⋆": "\\star",
-  "∘": "\\circ",
-  "•": "\\bullet",
-  "≈": "\\approx",
-  "∼": "\\sim",
-  "≃": "\\simeq",
-  "≅": "\\cong",
-  "≡": "\\equiv",
-  "∝": "\\propto",
-  "≳": "\\gtrsim",
-  "≲": "\\lesssim",
-  "≫": "\\gg",
-  "≪": "\\ll",
-  "≤": "\\le",
-  "≥": "\\ge",
-  "≠": "\\neq",
-  "→": "\\to",
-  "←": "\\leftarrow",
-  "↔": "\\leftrightarrow",
-  "⇒": "\\Rightarrow",
-  "⇐": "\\Leftarrow",
-  "⇔": "\\Leftrightarrow",
-  "↦": "\\mapsto",
-  "∈": "\\in",
-  "∉": "\\notin",
-  "⊂": "\\subset",
-  "⊆": "\\subseteq",
-  "∪": "\\cup",
-  "∩": "\\cap",
-  "∑": "\\sum",
-  "∫": "\\int",
-  "∮": "\\oint",
-  "∏": "\\prod",
-  "∞": "\\infty",
-  "∂": "\\partial",
-  "∇": "\\nabla",
-  "∀": "\\forall",
-  "∃": "\\exists",
-  "…": "\\ldots",
-  "⋯": "\\cdots",
-  "′": "\\prime",
-  "°": "\\degree",
-  "⊥": "\\perp",
-  "∥": "\\parallel",
-  "−": "-",
-  "α": "\\alpha", "β": "\\beta", "γ": "\\gamma", "δ": "\\delta",
-  "ϵ": "\\epsilon", "ε": "\\varepsilon", "ζ": "\\zeta", "η": "\\eta",
-  "θ": "\\theta", "ϑ": "\\vartheta", "ι": "\\iota", "κ": "\\kappa",
-  "λ": "\\lambda", "μ": "\\mu", "ν": "\\nu", "ξ": "\\xi",
-  "π": "\\pi", "ϖ": "\\varpi", "ρ": "\\rho", "ϱ": "\\varrho",
-  "σ": "\\sigma", "ς": "\\varsigma", "τ": "\\tau", "υ": "\\upsilon",
-  "ϕ": "\\phi", "φ": "\\varphi", "χ": "\\chi", "ψ": "\\psi", "ω": "\\omega",
-  "ℓ": "\\ell", "ℏ": "\\hbar",
-  "Γ": "\\Gamma", "Δ": "\\Delta", "Θ": "\\Theta", "Λ": "\\Lambda",
-  "Ξ": "\\Xi", "Π": "\\Pi", "Σ": "\\Sigma", "Υ": "\\Upsilon",
-  "Φ": "\\Phi", "Ψ": "\\Psi", "Ω": "\\Omega",
-};
-
-const ASCII_SHORTHAND_TO_LATEX: Record<string, string> = {
-  "<=": "\\le",
-  ">=": "\\ge",
-  "!=": "\\neq",
-  "~=": "\\approx",
-  "->": "\\to",
-  "<-": "\\leftarrow",
-  "=>": "\\Rightarrow",
-  "+-": "\\pm",
-  "*": "\\times",
-  "<<": "\\ll",
-  ">>": "\\gg",
-};
-
-const KNOWN_FUNCS = new Set([
-  "\\sin", "\\cos", "\\tan", "\\cot", "\\sec", "\\csc",
-  "\\arcsin", "\\arccos", "\\arctan", "\\sinh", "\\cosh", "\\tanh",
-  "\\exp", "\\log", "\\ln", "\\lim", "\\max", "\\min", "\\sup", "\\inf",
-  "\\det", "\\dim", "\\ker", "\\arg", "\\deg", "\\Pr",
-]);
-
-const STYLE_CMDS = new Set([
-  "\\mathrm", "\\textit", "\\textbf", "\\textrm", "\\textsf", "\\texttt",
-  "\\text", "\\mbox", "\\mathit", "\\mathbf", "\\mathcal", "\\mathbb", "\\boldsymbol", "\\bm",
-]);
-
-const SPACE_CMDS = new Set([
-  "\\,", "\\;", "\\:", "\\!", "\\ ", "\\quad", "\\qquad", "\\enspace", "\\thinspace",
-]);
-
-const SIZE_PREFIX_CMDS = new Set([
-  "\\big", "\\Big", "\\bigg", "\\Bigg",
-  "\\bigl", "\\Bigl", "\\biggl", "\\Biggl",
-  "\\bigr", "\\Bigr", "\\biggr", "\\Biggr",
-  "\\displaystyle", "\\textstyle", "\\scriptstyle", "\\scriptscriptstyle", "\\limits",
-]);
-
-const DELIM_DISPLAY: Record<string, string> = {
-  "(": "(", ")": ")", "[": "[", "]": "]", "|": "|",
-  "\\{": "{", "\\}": "}", "\\|": "‖", "\\langle": "⟨", "\\rangle": "⟩",
-  ".": "",
-};
-
-const ASCII_BINARY_OPS = new Set(["+", "-", "=", "<", ">"]);
-
-/* -------------------------------------------------------------------------- */
-/*  Palette Definitions (Common Operators / Structures + Common Symbols)      */
-/* -------------------------------------------------------------------------- */
-
-type StructureKind = "frac" | "sup" | "sub" | "sqrt" | "paren";
-
-const STRUCTURE_BUTTONS: readonly {
-  kind: StructureKind;
-  label: string;
-  texSnippet: string;
-  cursorBack: number;
-  title: string;
-}[] = [
-  { kind: "frac", label: "a/b", texSnippet: "\\frac{}{}", cursorBack: 3, title: "分式 \\frac{}{}" },
-  { kind: "sup", label: "xⁿ", texSnippet: "^{}", cursorBack: 1, title: "上标 ^{}" },
-  { kind: "sub", label: "xₙ", texSnippet: "_{}", cursorBack: 1, title: "下标 _{}" },
-  { kind: "sqrt", label: "√", texSnippet: "\\sqrt{}", cursorBack: 1, title: "根号 \\sqrt{}" },
-  { kind: "paren", label: "( )", texSnippet: "()", cursorBack: 1, title: "括号 ()" },
-];
-
-const OPERATOR_BUTTONS: readonly { label: string; latex: string; title: string }[] = [
-  { label: "∑", latex: "\\sum", title: "求和 \\sum" },
-  { label: "∫", latex: "\\int", title: "积分 \\int" },
-  { label: "+", latex: "+", title: "加号 +" },
-  { label: "−", latex: "-", title: "减号 -" },
-  { label: "×", latex: "\\times", title: "乘号 \\times" },
-  { label: "⋅", latex: "\\cdot", title: "点乘 \\cdot" },
-  { label: "±", latex: "\\pm", title: "正负 \\pm" },
-  { label: "/", latex: "/", title: "斜杠除 /" },
-  { label: "=", latex: "=", title: "等于 =" },
-  { label: "≠", latex: "\\neq", title: "不等于 \\neq" },
-  { label: "≈", latex: "\\approx", title: "约等于 \\approx" },
-  { label: "∼", latex: "\\sim", title: "量级相似 \\sim" },
-  { label: "≤", latex: "\\le", title: "小于等于 \\le" },
-  { label: "≥", latex: "\\ge", title: "大于等于 \\ge" },
-  { label: "≲", latex: "\\lesssim", title: "约小于 \\lesssim" },
-  { label: "≳", latex: "\\gtrsim", title: "约大于 \\gtrsim" },
-  { label: "≪", latex: "\\ll", title: "远小于 \\ll" },
-  { label: "≫", latex: "\\gg", title: "远大于 \\gg" },
-  { label: "∝", latex: "\\propto", title: "正比于 \\propto" },
-  { label: "→", latex: "\\to", title: "趋于 / 箭头 \\to" },
-];
-
-const COMMON_SYMBOL_BUTTONS: readonly { label: string; latex: string }[] = [
-  { label: "α", latex: "\\alpha" }, { label: "β", latex: "\\beta" },
-  { label: "γ", latex: "\\gamma" }, { label: "δ", latex: "\\delta" },
-  { label: "ε", latex: "\\varepsilon" }, { label: "ζ", latex: "\\zeta" },
-  { label: "η", latex: "\\eta" }, { label: "θ", latex: "\\theta" },
-  { label: "κ", latex: "\\kappa" }, { label: "λ", latex: "\\lambda" },
-  { label: "μ", latex: "\\mu" }, { label: "ν", latex: "\\nu" },
-  { label: "ξ", latex: "\\xi" }, { label: "π", latex: "\\pi" },
-  { label: "ρ", latex: "\\rho" }, { label: "σ", latex: "\\sigma" },
-  { label: "τ", latex: "\\tau" }, { label: "φ", latex: "\\varphi" },
-  { label: "χ", latex: "\\chi" }, { label: "ψ", latex: "\\psi" },
-  { label: "ω", latex: "\\omega" },
-  { label: "Γ", latex: "\\Gamma" }, { label: "Δ", latex: "\\Delta" },
-  { label: "Θ", latex: "\\Theta" }, { label: "Λ", latex: "\\Lambda" },
-  { label: "Π", latex: "\\Pi" }, { label: "Σ", latex: "\\Sigma" },
-  { label: "Φ", latex: "\\Phi" }, { label: "Ω", latex: "\\Omega" },
-  { label: "∂", latex: "\\partial" }, { label: "∇", latex: "\\nabla" },
-  { label: "∞", latex: "\\infty" }, { label: "ℓ", latex: "\\ell" },
-  { label: "°", latex: "\\degree" }, { label: "′", latex: "\\prime" },
-  { label: "⋯", latex: "\\cdots" },
-];
-
-/* -------------------------------------------------------------------------- */
-/*  Math AST Types                                                            */
-/* -------------------------------------------------------------------------- */
-
-export type MathNode =
-  | { kind: "leaf"; id: string; value: string; numeric: boolean; upright?: boolean }
-  | { kind: "op"; id: string; raw: string; glyph: string; spaced: boolean }
-  | { kind: "symbol"; id: string; raw: string; glyph: string; italic: boolean }
-  | { kind: "macro"; id: string; raw: string; display: string; expansion: MathNode[] }
-  | { kind: "space"; raw: string }
-  | { kind: "script"; base: MathNode; sub?: MathNode[]; sup?: MathNode[] }
-  | { kind: "frac"; cmd: string; num: MathNode[]; den: MathNode[] }
-  | { kind: "sqrt"; index?: MathNode[]; body: MathNode[] }
-  | { kind: "style"; cmd: string; body: MathNode[] }
-  | { kind: "paren"; open: string; close: string; sized: boolean; body: MathNode[] }
-  | { kind: "raw"; raw: string };
-
-interface SlotInfo {
-  id: string;
-  kind: "leaf" | "op" | "symbol" | "macro";
-  display: string;
-  raw: string;
+function hasComment(tex: string) {
+  return [...tex.matchAll(COMMENT)].some(match => match[0] === "%");
 }
 
-interface ParseResult {
-  nodes: MathNode[];
-  supported: boolean;
-  slotCount: number;
-}
-
-function nodesPlainText(nodes: MathNode[]): string {
-  return nodes.map(node => {
-    switch (node.kind) {
-      case "leaf": return node.value;
-      case "op": return node.glyph;
-      case "symbol": return node.glyph;
-      case "macro": return node.display;
-      case "space": return "";
-      case "script": {
-        let s = nodesPlainText([node.base]);
-        if (node.sub) s += `_${nodesPlainText(node.sub)}`;
-        if (node.sup) s += `^${nodesPlainText(node.sup)}`;
-        return s;
-      }
-      case "frac": return `${nodesPlainText(node.num)}/${nodesPlainText(node.den)}`;
-      case "sqrt": return `√${nodesPlainText(node.body)}`;
-      case "style": return nodesPlainText(node.body);
-      case "paren": return `${DELIM_DISPLAY[node.open] ?? node.open}${nodesPlainText(node.body)}${DELIM_DISPLAY[node.close] ?? node.close}`;
-      case "raw": return node.raw;
-    }
-  }).join("");
-}
-
-/* -------------------------------------------------------------------------- */
-/*  LaTeX Math Tokenizer & Recursive-Descent Parser                           */
-/* -------------------------------------------------------------------------- */
-
-class MathParser {
-  private src: string;
-  private pos = 0;
-  private slotSeq = 0;
-  private macros: Record<string, string>;
-  private depth: number;
-  public supported = true;
-
-  constructor(src: string, macros: Record<string, string>, depth = 0) {
-    this.src = src;
-    this.macros = macros;
-    this.depth = depth;
-  }
-
-  get slotCount(): number {
-    return this.slotSeq;
-  }
-
-  private eof(): boolean {
-    return this.pos >= this.src.length;
-  }
-
-  private peek(): string {
-    return this.src[this.pos] ?? "";
-  }
-
-  private skipWs() {
-    while (this.pos < this.src.length && /\s/.test(this.src[this.pos])) this.pos++;
-  }
-
-  private nextSlotId(): string {
-    return `slot_${this.slotSeq++}`;
-  }
-
-  private readCommand(): string {
-    const start = this.pos;
-    this.pos++; // skip '\'
-    if (this.eof()) return "\\";
-    const ch = this.src[this.pos];
-    if (/[A-Za-z]/.test(ch)) {
-      while (this.pos < this.src.length && /[A-Za-z]/.test(this.src[this.pos])) this.pos++;
-    } else {
-      this.pos++;
-    }
-    return this.src.slice(start, this.pos);
-  }
-
-  private readBracedRaw(): string | null {
-    this.skipWs();
-    if (this.peek() !== "{") return null;
-    this.pos++; // skip '{'
-    const start = this.pos;
-    let depth = 1;
-    while (this.pos < this.src.length && depth > 0) {
-      const ch = this.src[this.pos];
-      if (ch === "\\") {
-        this.pos += 2;
-        continue;
-      }
-      if (ch === "{") depth++;
-      else if (ch === "}") depth--;
-      this.pos++;
-    }
-    if (depth !== 0) {
-      this.supported = false;
-      return this.src.slice(start);
-    }
-    return this.src.slice(start, this.pos - 1);
-  }
-
-  private readBracketRaw(): string | null {
-    this.skipWs();
-    if (this.peek() !== "[") return null;
-    this.pos++;
-    const start = this.pos;
-    let depth = 1;
-    while (this.pos < this.src.length && depth > 0) {
-      const ch = this.src[this.pos];
-      if (ch === "\\") {
-        this.pos += 2;
-        continue;
-      }
-      if (ch === "[") depth++;
-      else if (ch === "]") depth--;
-      this.pos++;
-    }
-    if (depth !== 0) {
-      this.supported = false;
-      return this.src.slice(start);
-    }
-    return this.src.slice(start, this.pos - 1);
-  }
-
-  private readDelimToken(): string {
-    this.skipWs();
-    if (this.eof()) return "";
-    if (this.peek() === "\\") return this.readCommand();
-    return this.src[this.pos++];
-  }
-
-  private parseSubgroup(raw: string, upright = false): MathNode[] {
-    if (raw.trim() === "") {
-      return [{ kind: "leaf", id: this.nextSlotId(), value: "", numeric: false, upright }];
-    }
-    const sub = new MathParser(raw, this.macros, this.depth + 1);
-    sub.slotSeq = this.slotSeq;
-    const nodes = sub.parseSequence(undefined, upright);
-    this.slotSeq = sub.slotSeq;
-    if (!sub.supported) this.supported = false;
-    return nodes;
-  }
-
-  private parseArgNodes(upright = false): MathNode[] {
-    this.skipWs();
-    if (this.peek() === "{") {
-      const inner = this.readBracedRaw();
-      return inner === null ? [] : this.parseSubgroup(inner, upright);
-    }
-    const atom = this.parseAtom(true, upright);
-    return atom ? [atom] : [];
-  }
-
-  private canBeUnarySign(prev?: MathNode): boolean {
-    if (!prev) return true;
-    if (prev.kind === "op") return true;
-    if (prev.kind === "space") return true;
-    return false;
-  }
-
-  private parseAtom(allowUnary: boolean, upright: boolean): MathNode | null {
-    this.skipWs();
-    if (this.eof()) return null;
-    const ch = this.peek();
-
-    // Braced group as standalone atom
-    if (ch === "{") {
-      const inner = this.readBracedRaw();
-      if (inner === null) return null;
-      const nodes = this.parseSubgroup(inner, upright);
-      if (nodes.length === 1) return nodes[0];
-      return { kind: "paren", open: "", close: "", sized: false, body: nodes };
-    }
-
-    // Unary signed number (e.g. -3, +1.5)
-    if (allowUnary && (ch === "-" || ch === "+")) {
-      const m = this.src.slice(this.pos).match(/^([+-]\s*\d+(?:\.\d+)?)/);
-      if (m) {
-        const value = m[1].replace(/\s+/g, "");
-        this.pos += m[1].length;
-        return { kind: "leaf", id: this.nextSlotId(), value, numeric: true, upright: true };
-      }
-    }
-
-    // Unsigned number (e.g. 2.5, 10, 0.028)
-    if (/\d/.test(ch) || (ch === "." && /\d/.test(this.src[this.pos + 1] ?? ""))) {
-      const m = this.src.slice(this.pos).match(/^(?:\d+(?:\.\d+)?|\.\d+)/);
-      if (m) {
-        this.pos += m[0].length;
-        return { kind: "leaf", id: this.nextSlotId(), value: m[0], numeric: true, upright: true };
-      }
-    }
-
-    // Latin letters (upright text words or variable identifier)
-    if (/[A-Za-z]/.test(ch)) {
-      const m = this.src.slice(this.pos).match(upright ? /^[A-Za-z0-9\s\-.,:/]+/ : /^[A-Za-z]+/);
-      if (m) {
-        const value = m[0];
-        this.pos += value.length;
-        return { kind: "leaf", id: this.nextSlotId(), value, numeric: false, upright };
-      }
-    }
-
-    // Parenthesized groups (...) or [...]
-    if (ch === "(" || ch === "[") {
-      const open = ch;
-      const close = ch === "(" ? ")" : "]";
-      this.pos++;
-      const body = this.parseSequence(close, upright);
-      if (this.peek() === close) {
-        this.pos++;
-      } else {
-        this.supported = false;
-      }
-      if (body.length === 0) {
-        body.push({ kind: "leaf", id: this.nextSlotId(), value: "", numeric: false, upright });
-      }
-      return { kind: "paren", open, close, sized: false, body };
-    }
-
-    // Backslash commands
-    if (ch === "\\") {
-      const cmd = this.readCommand();
-
-      if (cmd === "\\begin" || cmd === "\\end" || cmd === "\\\\") {
-        this.supported = false;
-        return { kind: "raw", raw: cmd };
-      }
-
-      if (cmd === "\\left") {
-        const open = this.readDelimToken();
-        const body = this.parseSequence("\\right", upright);
-        let close = "";
-        if (this.src.slice(this.pos).startsWith("\\right")) {
-          this.pos += 6;
-          close = this.readDelimToken();
-        } else {
-          this.supported = false;
-        }
-        if (body.length === 0) {
-          body.push({ kind: "leaf", id: this.nextSlotId(), value: "", numeric: false, upright });
-        }
-        return { kind: "paren", open, close, sized: true, body };
-      }
-
-      if (cmd === "\\frac" || cmd === "\\dfrac" || cmd === "\\tfrac") {
-        const num = this.parseArgNodes(false);
-        const den = this.parseArgNodes(false);
-        return { kind: "frac", cmd, num, den };
-      }
-
-      if (cmd === "\\sqrt") {
-        const indexRaw = this.readBracketRaw();
-        const index = indexRaw !== null ? this.parseSubgroup(indexRaw, false) : undefined;
-        const body = this.parseArgNodes(false);
-        return { kind: "sqrt", index, body };
-      }
-
-      if (STYLE_CMDS.has(cmd)) {
-        const isText = cmd === "\\mathrm" || cmd === "\\textrm" || cmd === "\\text" || cmd === "\\mbox" || cmd === "\\textsf" || cmd === "\\texttt";
-        const body = this.parseArgNodes(isText);
-        return { kind: "style", cmd, body };
-      }
-
-      if (SPACE_CMDS.has(cmd) || SIZE_PREFIX_CMDS.has(cmd)) {
-        return { kind: "space", raw: cmd };
-      }
-
-      if (cmd === "\\{" || cmd === "\\}" || cmd === "\\%") {
-        return { kind: "symbol", id: this.nextSlotId(), raw: cmd, glyph: cmd[1], italic: false };
-      }
-
-      if (GREEK_LOWER[cmd]) {
-        return { kind: "symbol", id: this.nextSlotId(), raw: cmd, glyph: GREEK_LOWER[cmd], italic: true };
-      }
-
-      if (GREEK_UPPER[cmd]) {
-        return { kind: "symbol", id: this.nextSlotId(), raw: cmd, glyph: GREEK_UPPER[cmd], italic: false };
-      }
-
-      if (OPERATORS[cmd]) {
-        const info = OPERATORS[cmd];
-        return { kind: "op", id: this.nextSlotId(), raw: cmd, glyph: info.glyph, spaced: info.spaced };
-      }
-
-      if (KNOWN_FUNCS.has(cmd)) {
-        return { kind: "symbol", id: this.nextSlotId(), raw: cmd, glyph: cmd.slice(1), italic: false };
-      }
-
-      // User / jfm.cls zero-arg preamble macro (e.g. \Rey -> \textit{Re}, \taud -> \tau_d)
-      if (this.macros[cmd] && this.depth < 3) {
-        const expanded = new MathParser(this.macros[cmd], this.macros, this.depth + 1);
-        const expNodes = expanded.parseSequence(undefined, false);
-        const display = nodesPlainText(expNodes) || cmd.slice(1);
-        return { kind: "macro", id: this.nextSlotId(), raw: cmd, display, expansion: expNodes };
-      }
-
-      this.supported = false;
-      return { kind: "raw", raw: cmd };
-    }
-
-    // ASCII operators / punctuation
-    this.pos++;
-    if (ch === "&") {
-      this.supported = false;
-      return { kind: "raw", raw: ch };
-    }
-    if (allowUnary && (ch === "-" || ch === "+")) {
-      return { kind: "op", id: this.nextSlotId(), raw: ch, glyph: ch === "-" ? "−" : ch, spaced: false };
-    }
-    if (ASCII_BINARY_OPS.has(ch)) {
-      return { kind: "op", id: this.nextSlotId(), raw: ch, glyph: ch === "-" ? "−" : ch, spaced: true };
-    }
-    if (ch === "/" || ch === "," || ch === ":" || ch === ";" || ch === "!" || ch === "|" || ch === "'" || ch === "%") {
-      return {
-        kind: "op",
-        id: this.nextSlotId(),
-        raw: ch,
-        glyph: ch === "'" ? "′" : ch,
-        spaced: ch === "," || ch === ";" || ch === ":",
-      };
-    }
-
-    this.supported = false;
-    return { kind: "raw", raw: ch };
-  }
-
-  parseSequence(stopToken?: string, upright = false): MathNode[] {
-    const nodes: MathNode[] = [];
-    while (!this.eof()) {
-      this.skipWs();
-      if (this.eof()) break;
-      if (stopToken) {
-        if (stopToken === "\\right" && this.src.slice(this.pos).startsWith("\\right") && !/[A-Za-z]/.test(this.src[this.pos + 6] ?? "")) {
-          break;
-        }
-        if (stopToken.length === 1 && this.peek() === stopToken) break;
-      }
-      if (this.peek() === "}") {
-        this.supported = false;
-        this.pos++;
-        break;
-      }
-
-      const prev = nodes[nodes.length - 1];
-      const atom = this.parseAtom(this.canBeUnarySign(prev), upright);
-      if (!atom) break;
-
-      // Trailing subscripts / superscripts (_ and ^)
-      let sub: MathNode[] | undefined;
-      let sup: MathNode[] | undefined;
-      while (!this.eof()) {
-        this.skipWs();
-        const next = this.peek();
-        if (next === "_" && !sub) {
-          this.pos++;
-          sub = this.parseArgNodes(false);
-        } else if (next === "^" && !sup) {
-          this.pos++;
-          sup = this.parseArgNodes(false);
-        } else {
-          break;
-        }
-      }
-
-      if (sub || sup) {
-        nodes.push({ kind: "script", base: atom, sub, sup });
-      } else {
-        nodes.push(atom);
-      }
-    }
-    return nodes;
-  }
-}
-
-export function parseMathAst(inner: string, macros: Record<string, string> = {}): ParseResult {
-  const parser = new MathParser(inner.trim(), macros);
-  const nodes = parser.parseSequence();
-  return { nodes, supported: parser.supported, slotCount: parser.slotCount };
-}
-
-/* -------------------------------------------------------------------------- */
-/*  Safe HTML Math Preview (for inline chips inside MixedProseEditor)         */
-/* -------------------------------------------------------------------------- */
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
-function renderNodesToHtml(nodes: MathNode[], compact = false): string {
-  return nodes.map(node => {
-    switch (node.kind) {
-      case "leaf": {
-        const cls = !node.numeric && !node.upright ? "italic" : "not-italic";
-        return `<span class="${cls}">${escapeHtml(node.value.replace(/^-/, "−"))}</span>`;
-      }
-      case "op":
-        return `<span class="not-italic ${node.spaced ? (compact ? "mx-[0.14em]" : "mx-0.5") : ""}">${escapeHtml(node.glyph)}</span>`;
-      case "symbol":
-        return `<span class="${node.italic ? "italic" : "not-italic"}">${escapeHtml(node.glyph)}</span>`;
-      case "macro":
-        return renderNodesToHtml(node.expansion, compact);
-      case "space":
-        return compact ? "&#8201;" : `<span class="inline-block w-0.5"></span>`;
-      case "script": {
-        const base = renderNodesToHtml([node.base], compact);
-        if (node.sub && node.sup) {
-          return compact
-            ? `<span class="inline-flex items-baseline whitespace-nowrap" style="line-height:0">${base}<span class="inline-flex flex-col text-[0.72em] ml-[1px]" style="line-height:0.95;vertical-align:baseline;position:relative;top:-0.08em"><span>${renderNodesToHtml(node.sup, compact)}</span><span>${renderNodesToHtml(node.sub, compact)}</span></span></span>`
-            : `<span class="inline-flex items-baseline whitespace-nowrap">${base}<span class="inline-flex flex-col leading-none text-[0.72em] ml-[1px]"><sup>${renderNodesToHtml(node.sup, compact)}</sup><sub>${renderNodesToHtml(node.sub, compact)}</sub></span></span>`;
-        }
-        if (node.sup) {
-          return compact
-            ? `${base}<sup style="line-height:0;font-size:0.72em;vertical-align:baseline;position:relative;top:-0.38em">${renderNodesToHtml(node.sup, compact)}</sup>`
-            : `<span class="inline-flex items-baseline whitespace-nowrap">${base}<sup class="relative -top-1 text-[0.75em] leading-none ml-[0.5px]">${renderNodesToHtml(node.sup, compact)}</sup></span>`;
-        }
-        if (node.sub) {
-          return compact
-            ? `${base}<sub style="line-height:0;font-size:0.72em;vertical-align:baseline;position:relative;top:0.22em">${renderNodesToHtml(node.sub, compact)}</sub>`
-            : `<span class="inline-flex items-baseline whitespace-nowrap">${base}<sub class="relative -bottom-0.5 text-[0.75em] leading-none ml-[0.5px]">${renderNodesToHtml(node.sub, compact)}</sub></span>`;
-        }
-        return base;
-      }
-      case "frac":
-        return `<span class="inline-flex flex-col items-center align-middle leading-none mx-0.5 text-[0.82em]"><span class="px-0.5">${renderNodesToHtml(node.num, compact)}</span><span class="h-px w-full bg-current opacity-80 my-[1px]"></span><span class="px-0.5">${renderNodesToHtml(node.den, compact)}</span></span>`;
-      case "sqrt": {
-        const idx = node.index ? `<sup class="text-[0.65em] mr-[1px]">${renderNodesToHtml(node.index, compact)}</sup>` : "";
-        return compact
-          ? `${idx}<span class="not-italic">√</span><span style="border-top:0.8px solid currentColor;padding:0 0.04em">${renderNodesToHtml(node.body, compact)}</span>`
-          : `<span class="inline-flex items-baseline whitespace-nowrap">${idx}<span>√</span><span class="border-t border-current px-0.5">${renderNodesToHtml(node.body, compact)}</span></span>`;
-      }
-      case "style":
-        return `<span class="${styleClassFor(node.cmd)}">${renderNodesToHtml(node.body, compact)}</span>`;
-      case "paren": {
-        const left = DELIM_DISPLAY[node.open] ?? node.open;
-        const right = DELIM_DISPLAY[node.close] ?? node.close;
-        return `${escapeHtml(left)}${renderNodesToHtml(node.body, compact)}${escapeHtml(right)}`;
-      }
-      case "raw":
-        return `<span class="font-mono text-[0.85em]">${escapeHtml(node.raw)}</span>`;
-    }
-  }).join("");
-}
-
-export function renderMathPreviewHtml(inner: string, macros: Record<string, string> = {}, compact = false): string {
-  const parsed = parseMathAst(inner, macros);
-  if (!parsed.nodes.length) return escapeHtml(inner);
-  return renderNodesToHtml(parsed.nodes, compact);
-}
-
-/* -------------------------------------------------------------------------- */
-/*  Normalization & Serialization                                             */
-/* -------------------------------------------------------------------------- */
-
-function normalizeTypedMathToLatex(rawInput: string): string {
-  const trimmed = rawInput.trim();
-  if (!trimmed) return "";
-  if (ASCII_SHORTHAND_TO_LATEX[trimmed]) return ASCII_SHORTHAND_TO_LATEX[trimmed];
-  if (GLYPH_TO_LATEX[trimmed]) return GLYPH_TO_LATEX[trimmed];
-  if (trimmed.startsWith("\\")) return trimmed;
-
-  let out = "";
-  for (let i = 0; i < rawInput.length; i++) {
-    const ch = rawInput[i];
-    const two = rawInput.slice(i, i + 2);
-    if (ASCII_SHORTHAND_TO_LATEX[two]) {
-      out += ASCII_SHORTHAND_TO_LATEX[two];
-      if (/[A-Za-z]/.test(rawInput[i + 2] ?? "")) out += " ";
-      i++;
+function mathTokens(tex: string): string[] {
+  // Normalize one-token script arguments and math spacing. Space inside a
+  // text/style group is significant, so preserve the contents verbatim.
+  const tokens = tex.match(/\\[A-Za-z@]+\*?|\\[\s\S]|\s+|./gu) ?? [];
+  const result: string[] = [];
+  let textDepth = 0;
+  let textCommand = false;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (textDepth) {
+      result.push(token);
+      if (token === "{") textDepth++;
+      if (token === "}") textDepth--;
       continue;
     }
-    if (GLYPH_TO_LATEX[ch]) {
-      const cmd = GLYPH_TO_LATEX[ch];
-      out += cmd;
-      if (cmd.startsWith("\\") && /[A-Za-z]/.test(rawInput[i + 1] ?? "")) out += " ";
-      continue;
-    }
-    out += ch;
-  }
-  return out;
-}
-
-function normalizeSlotDisplay(typed: string): string {
-  const t = typed.trim();
-  if (ASCII_SHORTHAND_TO_LATEX[t]) {
-    const cmd = ASCII_SHORTHAND_TO_LATEX[t];
-    return OPERATORS[cmd]?.glyph ?? GREEK_LOWER[cmd] ?? GREEK_UPPER[cmd] ?? typed;
-  }
-  if (t.startsWith("\\")) {
-    return OPERATORS[t]?.glyph ?? GREEK_LOWER[t] ?? GREEK_UPPER[t] ?? typed;
-  }
-  return typed;
-}
-
-function joinTexParts(parts: string[]): string {
-  let out = "";
-  for (const part of parts) {
-    if (!part) continue;
-    if (out && /\\[A-Za-z]+$/.test(out) && /^[A-Za-z]/.test(part)) {
-      out += " " + part;
-    } else if (out && /[A-Za-z0-9}\])]$/.test(out) && /^\\(?:approx|sim|simeq|gtrsim|lesssim|le|leq|ge|geq|ne|neq|to|rightarrow|leftarrow|in|equiv|propto|ll|gg|sum|int)$/.test(part)) {
-      out += " " + part;
-    } else if (out && /\\(?:approx|sim|simeq|gtrsim|lesssim|le|leq|ge|geq|ne|neq|to|rightarrow|leftarrow|in|equiv|propto|ll|gg|sum|int)$/.test(out) && !/^\s/.test(part)) {
-      out += " " + part;
-    } else {
-      out += part;
+    if (/^\s+$/.test(token)) continue;
+    if (textCommand && token === "{") textDepth = 1;
+    textCommand = /^(?:\\text[a-z]*|\\mbox|\\hbox)$/.test(token);
+    result.push(token);
+    if ((token === "^" || token === "_") && tokens[i + 1] === "{" &&
+        /^[A-Za-z0-9]$/.test(tokens[i + 2] ?? "") && tokens[i + 3] === "}") {
+      result.push(tokens[i + 2]);
+      i += 3;
     }
   }
-  return out;
+  return result;
 }
 
-function serializeScriptArg(nodes: MathNode[], values: Record<string, string>, overrides?: Record<string, string>): string {
-  const text = serializeMathAst(nodes, values, overrides);
-  if (text.length === 1 && /^[A-Za-z0-9]$/.test(text)) return text;
-  return `{${text}}`;
-}
-
-export function serializeMathAst(
-  nodes: MathNode[],
-  values: Record<string, string>,
-  overrides?: Record<string, string>
-): string {
-  const parts = nodes.map(node => {
-    switch (node.kind) {
-      case "leaf": {
-        if (overrides && node.id in overrides) return overrides[node.id];
-        const val = values[node.id] ?? node.value;
-        if (val === node.value) return node.value;
-        return normalizeTypedMathToLatex(val);
-      }
-      case "op": {
-        if (overrides && node.id in overrides) return overrides[node.id];
-        const val = values[node.id] ?? node.glyph;
-        const tex = val === node.glyph ? node.raw : normalizeTypedMathToLatex(val);
-        if (!tex) return "";
-        if (node.spaced && (tex === "=" || tex === "<" || tex === ">" || tex === "+" || tex === "-")) {
-          return ` ${tex} `;
-        }
-        return tex;
-      }
-      case "symbol": {
-        if (overrides && node.id in overrides) return overrides[node.id];
-        const val = values[node.id] ?? node.glyph;
-        return val === node.glyph ? node.raw : normalizeTypedMathToLatex(val);
-      }
-      case "macro": {
-        if (overrides && node.id in overrides) return overrides[node.id];
-        const val = values[node.id] ?? node.display;
-        return val === node.display ? node.raw : normalizeTypedMathToLatex(val);
-      }
-      case "space":
-      case "raw":
-        return node.raw;
-      case "script": {
-        let s = serializeMathAst([node.base], values, overrides);
-        if (node.sub) s += `_${serializeScriptArg(node.sub, values, overrides)}`;
-        if (node.sup) s += `^${serializeScriptArg(node.sup, values, overrides)}`;
-        return s;
-      }
-      case "frac":
-        return `${node.cmd}{${serializeMathAst(node.num, values, overrides)}}{${serializeMathAst(node.den, values, overrides)}}`;
-      case "sqrt": {
-        const idx = node.index ? `[${serializeMathAst(node.index, values, overrides)}]` : "";
-        return `\\sqrt${idx}{${serializeMathAst(node.body, values, overrides)}}`;
-      }
-      case "style":
-        return `${node.cmd}{${serializeMathAst(node.body, values, overrides)}}`;
-      case "paren": {
-        const inner = serializeMathAst(node.body, values, overrides);
-        if (!node.open && !node.close) return `{${inner}}`;
-        if (node.sized) return `\\left${node.open}${inner}\\right${node.close}`;
-        return `${node.open}${inner}${node.close}`;
-      }
-    }
-  });
-  return joinTexParts(parts).replace(/\s{2,}/g, " ").trim();
-}
-
-function collectSlots(nodes: MathNode[], out: SlotInfo[] = []): SlotInfo[] {
-  for (const node of nodes) {
-    switch (node.kind) {
-      case "leaf":
-        out.push({ id: node.id, kind: "leaf", display: node.value, raw: node.value });
-        break;
-      case "op":
-        out.push({ id: node.id, kind: "op", display: node.glyph, raw: node.raw });
-        break;
-      case "symbol":
-        out.push({ id: node.id, kind: "symbol", display: node.glyph, raw: node.raw });
-        break;
-      case "macro":
-        out.push({ id: node.id, kind: "macro", display: node.display, raw: node.raw });
-        break;
-      case "script":
-        collectSlots([node.base], out);
-        if (node.sub) collectSlots(node.sub, out);
-        if (node.sup) collectSlots(node.sup, out);
-        break;
-      case "frac":
-        collectSlots(node.num, out);
-        collectSlots(node.den, out);
-        break;
-      case "sqrt":
-        if (node.index) collectSlots(node.index, out);
-        collectSlots(node.body, out);
-        break;
-      case "style":
-      case "paren":
-        collectSlots(node.body, out);
-        break;
-    }
+function readFormula(anchor: Anchor) {
+  const original = anchor.phrase_tex ?? anchor.tex_snippet ?? "";
+  const trimmed = original.trim();
+  const envMatch = /^\\begin\s*\{([a-z]+\*?)\}/.exec(trimmed);
+  const delimiters = anchor.math_delim ?? (envMatch
+    ? [envMatch[0], "\\end{" + envMatch[1] + "}"]
+    : [["$$", "$$"], ["\\[", "\\]"], ["\\(", "\\)"], ["$", "$"]]
+        .find(([open, close]) => trimmed.startsWith(open) && trimmed.endsWith(close)) ?? ["", ""]);
+  const [open, close] = delimiters;
+  const env = anchor.math_env ?? envMatch?.[1] ?? (SINGLE_DISPLAY.has(open) ? open : "");
+  const hasWrapper = trimmed.startsWith(open) && trimmed.endsWith(close);
+  const rawBody = hasWrapper ? trimmed.slice(open.length, trimmed.length - close.length) : anchor.math_inner ?? trimmed;
+  const spans = anchor.math_meta_spans;
+  const chars = Array.from(rawBody);
+  for (const [start, end] of Object.values(spans ?? {}).sort((a, b) => b[0] - a[0])) {
+    chars.splice(start, end - start);
   }
-  return out;
+  const body = chars.join("");
+  return { original, trimmed, open, close, env, body, rawBody, spans, tag: anchor.math_tag ?? "", label: anchor.math_label ?? "",
+    numbered: anchor.math_numbered ?? (!!env && !["\\[", "$$", "displaymath"].includes(env) && !env.endsWith("*")) };
 }
 
-function slotDefaultsFromList(slots: SlotInfo[]): Record<string, string> {
-  const map: Record<string, string> = {};
-  for (const s of slots) map[s.id] = s.display;
-  return map;
+function wrappers(env: string): [string, string] {
+  if (env === "\\[") return ["\\[", "\\]"];
+  if (env === "$$") return ["$$", "$$"];
+  return ["\\begin{" + env + "}", "\\end{" + env + "}"];
 }
 
-/* -------------------------------------------------------------------------- */
-/*  Visual Math Renderer (Interactive Slots + Read-Only Preview)              */
-/* -------------------------------------------------------------------------- */
+function unwrap(tex: string, env: string): string | null {
+  if (!env || SINGLE_DISPLAY.has(env)) return tex;
+  const [open, close] = wrappers(env);
+  return tex.startsWith(open) && tex.endsWith(close) ? tex.slice(open.length, -close.length) : null;
+}
 
-function styleClassFor(cmd: string): string {
-  switch (cmd) {
-    case "\\mathrm":
-    case "\\textrm":
-    case "\\text":
-    case "\\mbox":
-      return "not-italic font-serif";
-    case "\\textit":
-    case "\\mathit":
-      return "italic font-serif";
-    case "\\textbf":
-    case "\\mathbf":
-    case "\\boldsymbol":
-    case "\\bm":
-      return "font-bold";
-    case "\\textsf":
-      return "not-italic font-sans";
-    case "\\texttt":
-      return "not-italic font-mono text-[0.9em]";
-    default:
-      return "";
+function commandNames(tex: string) {
+  return [...tex.matchAll(/\\(?:[A-Za-z@]+|[^\n])/g)].map(match => match[0]);
+}
+
+function suggestionOpen() {
+  return document.querySelector(SUGGESTIONS)?.classList.contains("is-visible") ?? false;
+}
+
+export function keepFormulaPopover(event: { detail: { originalEvent: Event }; preventDefault(): void }) {
+  const target = event.detail.originalEvent.target;
+  if ((target instanceof Element && target.closest(SUGGESTIONS)) ||
+      (event.detail.originalEvent.type === "focusin" && !document.hasFocus())) event.preventDefault();
+}
+
+export function handleFormulaEscape(event: KeyboardEvent) {
+  const target = event.target instanceof Element ? event.target : document.activeElement;
+  const editor = target?.closest("[data-formula-editor]");
+  if (event.isComposing || event.keyCode === 229 ||
+      editor?.dispatchEvent(new Event("formula-escape", { cancelable: true })) === false) {
+    event.preventDefault();
   }
 }
 
-interface RenderCtx {
-  interactive: boolean;
-  values: Record<string, string>;
-  slotOrder: string[];
-  activeSlotId: string | null;
-  slotRefs: MutableRefObject<(HTMLInputElement | null)[]>;
-  disabled: boolean;
-  onFocusSlot: (id: string) => void;
-  onChangeSlot: (id: string, next: string) => void;
-  onDeleteEmptySlot: (id: string, slotIndex: number) => void;
-  onSubmit: () => void;
-}
-
-function renderSlotInput(
-  key: string,
-  id: string,
-  val: string,
-  italic: boolean,
-  variant: "leaf" | "op" | "symbol" | "macro",
-  title: string | undefined,
-  extraMargin: string,
-  small: boolean,
-  ctx: RenderCtx
-): ReactNode {
-  const slotIndex = ctx.slotOrder.indexOf(id);
-  const isEmpty = val === "";
-  const isActive = ctx.activeSlotId === id;
-  return (
-    <span key={key} className={cn("relative inline-grid items-center align-baseline", extraMargin)}>
-      <span
-        aria-hidden
-        className={cn(
-          "col-start-1 row-start-1 invisible whitespace-pre px-0.5 font-serif",
-          small ? "text-[11px] leading-tight" : "text-[15px] leading-snug",
-          italic ? "italic" : "not-italic"
-        )}
-      >
-        {val || "□"}
-      </span>
-      <input
-        id={slotIndex === 0 ? "direct-edit-input" : undefined}
-        ref={el => { if (slotIndex >= 0) ctx.slotRefs.current[slotIndex] = el; }}
-        type="text"
-        size={1}
-        title={title}
-        aria-label={`公式项 ${slotIndex + 1}`}
-        placeholder={isEmpty ? "□" : undefined}
-        value={val}
-        disabled={ctx.disabled}
-        onFocus={() => ctx.onFocusSlot(id)}
-        onChange={event => ctx.onChangeSlot(id, event.target.value)}
-        onKeyDown={(event: KeyboardEvent<HTMLInputElement>) => {
-          if (event.key === "Enter" && !event.nativeEvent.isComposing) {
-            event.preventDefault();
-            ctx.onSubmit();
-            return;
-          }
-          const el = event.currentTarget;
-          if (event.key === "Backspace" && el.value === "" && ctx.slotOrder.length > 1) {
-            event.preventDefault();
-            ctx.onDeleteEmptySlot(id, slotIndex);
-            return;
-          }
-          if (event.key === "ArrowLeft" && el.selectionStart === 0 && el.selectionEnd === 0 && slotIndex > 0) {
-            const prev = ctx.slotRefs.current[slotIndex - 1];
-            if (prev) {
-              event.preventDefault();
-              prev.focus();
-              const end = prev.value.length;
-              prev.setSelectionRange(end, end);
-            }
-          } else if (
-            event.key === "ArrowRight"
-            && el.selectionStart === el.value.length
-            && el.selectionEnd === el.value.length
-            && slotIndex >= 0
-            && slotIndex < ctx.slotOrder.length - 1
-          ) {
-            const next = ctx.slotRefs.current[slotIndex + 1];
-            if (next) {
-              event.preventDefault();
-              next.focus();
-              next.setSelectionRange(0, 0);
-            }
-          }
-        }}
-        className={cn(
-          "col-start-1 row-start-1 w-full min-w-0 rounded-xs border-0 border-b bg-transparent px-0.5 text-center font-serif text-foreground transition-colors focus:border-solid focus:border-primary focus:bg-primary/12 focus:outline-none disabled:opacity-50",
-          variant === "leaf"
-            ? isEmpty
-              ? "border-dashed border-primary/70 bg-primary/8 placeholder:text-primary/50"
-              : "border-dashed border-primary/45 hover:border-primary"
-            : "border-transparent hover:border-amber-400/70",
-          isActive && "border-solid border-primary bg-primary/12",
-          small ? "h-4 text-[11px] leading-none" : "h-5 text-[15px] leading-none",
-          italic ? "italic" : "not-italic"
-        )}
-      />
-    </span>
-  );
-}
-
-function renderNodes(nodes: MathNode[], ctx: RenderCtx, keyPrefix: string, small = false): ReactNode {
-  return nodes.map((node, index) => {
-    const key = `${keyPrefix}-${index}`;
-    switch (node.kind) {
-      case "leaf": {
-        const val = ctx.values[node.id] ?? node.value;
-        const italic = !node.numeric && !node.upright;
-        if (!ctx.interactive) {
-          return (
-            <span key={key} className={cn("inline-block px-[0.5px]", italic ? "italic" : "not-italic")}>
-              {val.replace(/^-/, "−")}
-            </span>
-          );
-        }
-        return renderSlotInput(key, node.id, val, italic, "leaf", undefined, "", small, ctx);
-      }
-      case "op": {
-        const val = ctx.values[node.id] ?? node.glyph;
-        if (!ctx.interactive) {
-          return (
-            <span
-              key={key}
-              className={cn(
-                "inline-block select-none font-serif not-italic text-foreground/90",
-                node.spaced ? "mx-1" : "mx-[1px]"
-              )}
-            >
-              {node.glyph}
-            </span>
-          );
-        }
-        return renderSlotInput(
-          key,
-          node.id,
-          val,
-          false,
-          "op",
-          `算子 ${node.raw}（可直接改写或点击下方算子替换）`,
-          node.spaced ? "mx-0.5" : "",
-          small,
-          ctx
-        );
-      }
-      case "symbol": {
-        const val = ctx.values[node.id] ?? node.glyph;
-        if (!ctx.interactive) {
-          return (
-            <span key={key} className={cn("inline-block font-serif text-foreground", node.italic ? "italic" : "not-italic")}>
-              {node.glyph}
-            </span>
-          );
-        }
-        return renderSlotInput(
-          key,
-          node.id,
-          val,
-          node.italic,
-          "symbol",
-          `符号 ${node.raw}（可直接改写或点击常见符号替换）`,
-          "",
-          small,
-          ctx
-        );
-      }
-      case "macro": {
-        const val = ctx.values[node.id] ?? node.display;
-        if (!ctx.interactive) {
-          return (
-            <span key={key} className="inline-flex items-baseline font-serif text-foreground">
-              {renderNodes(node.expansion, { ...ctx, interactive: false }, `${key}-m`, small)}
-            </span>
-          );
-        }
-        return renderSlotInput(
-          key,
-          node.id,
-          val,
-          true,
-          "macro",
-          `宏 ${node.raw}（未修改将原样保留，点击符号栏可替换）`,
-          "",
-          small,
-          ctx
-        );
-      }
-      case "space":
-        return <span key={key} className="inline-block w-1" />;
-      case "script":
-        return (
-          <span key={key} className="inline-flex items-baseline whitespace-nowrap">
-            {renderNodes([node.base], ctx, `${key}-b`, small)}
-            {node.sub && node.sup ? (
-              <span className="ml-[1px] inline-flex flex-col items-start justify-center leading-none">
-                <sup className="-mb-0.5 text-[0.75em] leading-none">{renderNodes(node.sup, ctx, `${key}-sup`, true)}</sup>
-                <sub className="mt-0.5 text-[0.75em] leading-none">{renderNodes(node.sub, ctx, `${key}-sub`, true)}</sub>
-              </span>
-            ) : node.sup ? (
-              <sup className="relative -top-1.5 ml-[1px] inline-flex items-baseline text-[0.75em] leading-none">
-                {renderNodes(node.sup, ctx, `${key}-sup`, true)}
-              </sup>
-            ) : node.sub ? (
-              <sub className="relative -bottom-1 ml-[1px] inline-flex items-baseline text-[0.75em] leading-none">
-                {renderNodes(node.sub, ctx, `${key}-sub`, true)}
-              </sub>
-            ) : null}
-          </span>
-        );
-      case "frac":
-        return (
-          <span key={key} className="mx-1 inline-flex flex-col items-center align-middle leading-none">
-            <span className="flex items-baseline justify-center px-1 pb-0.5">
-              {renderNodes(node.num, ctx, `${key}-n`, true)}
-            </span>
-            <span className="h-px w-full min-w-5 bg-foreground/80" />
-            <span className="flex items-baseline justify-center px-1 pt-0.5">
-              {renderNodes(node.den, ctx, `${key}-d`, true)}
-            </span>
-          </span>
-        );
-      case "sqrt":
-        return (
-          <span key={key} className="mx-0.5 inline-flex items-stretch">
-            {node.index && (
-              <sup className="mr-0.5 self-start text-[0.65em] leading-none">
-                {renderNodes(node.index, ctx, `${key}-idx`, true)}
-              </sup>
-            )}
-            <span className="select-none font-serif text-base leading-none text-foreground">√</span>
-            <span className="inline-flex items-baseline border-t border-foreground/80 px-1 pt-0.5">
-              {renderNodes(node.body, ctx, `${key}-sq`, small)}
-            </span>
-          </span>
-        );
-      case "style":
-        return (
-          <span key={key} className={cn("inline-flex items-baseline", styleClassFor(node.cmd))}>
-            {renderNodes(node.body, ctx, `${key}-st`, small)}
-          </span>
-        );
-      case "paren": {
-        const left = DELIM_DISPLAY[node.open] ?? node.open;
-        const right = DELIM_DISPLAY[node.close] ?? node.close;
-        return (
-          <span key={key} className="inline-flex items-baseline">
-            {left && <span className="select-none font-serif not-italic text-foreground/85">{left}</span>}
-            {renderNodes(node.body, ctx, `${key}-p`, small)}
-            {right && <span className="select-none font-serif not-italic text-foreground/85">{right}</span>}
-          </span>
-        );
-      }
-      case "raw":
-        return (
-          <span key={key} className="mx-0.5 rounded bg-muted px-1 font-mono text-xs text-muted-foreground">
-            {node.raw}
-          </span>
-        );
-    }
-  });
-}
-
-/* -------------------------------------------------------------------------- */
-/*  VisualMathEditor Component                                                */
-/* -------------------------------------------------------------------------- */
-
-function extractFallbackMath(anchor: Anchor): { delim: [string, string]; inner: string } {
-  if (anchor.math_delim && anchor.math_inner !== undefined) {
-    return { delim: anchor.math_delim, inner: anchor.math_inner };
-  }
-  const raw = (anchor.phrase_tex ?? anchor.tex_snippet ?? "").trim();
-  if (raw.startsWith("$$") && raw.endsWith("$$") && raw.length >= 4) {
-    return { delim: ["$$", "$$"], inner: raw.slice(2, -2) };
-  }
-  if (raw.startsWith("$") && raw.endsWith("$") && raw.length >= 2) {
-    return { delim: ["$", "$"], inner: raw.slice(1, -1) };
-  }
-  if (raw.startsWith("\\(") && raw.endsWith("\\)") && raw.length >= 4) {
-    return { delim: ["\\(", "\\)"], inner: raw.slice(2, -2) };
-  }
-  if (raw.startsWith("\\[") && raw.endsWith("\\]") && raw.length >= 4) {
-    return { delim: ["\\[", "\\]"], inner: raw.slice(2, -2) };
-  }
-  return { delim: ["$", "$"], inner: raw };
+function macroFace(body: string) {
+  // Keep chip labels as React text. Simple manuscript shorthands retain their
+  // actual subscript, while complex definitions use their macro name.
+  let flat = body.trim();
+  const wrapper = /\\(?:mbox|textit|mathit|mathrm|text|operatorname)\{([^{}]+)\}/g;
+  while (wrapper.test(flat)) flat = flat.replace(wrapper, "$1");
+  flat = flat.replace(/\\([A-Za-z]+)(?![A-Za-z@])/g, (command, name: string) => greek[name] ?? command);
+  return /^([\p{L}\p{N}]+)(?:_(?:\{([\p{L}\p{N}]+)\}|([\p{L}\p{N}])))?$/u.exec(flat);
 }
 
 export function VisualMathEditor({
-  anchor,
-  disabled,
-  onSave,
+  anchor, disabled, onSave, lang, footer, insertDisplay,
 }: {
   anchor: Anchor;
   disabled: boolean;
-  onSave: (replacement: string) => void;
+  onSave: (replacement: string, display?: { latex: string; math_env: string; label?: string }) => void;
+  lang: Lang;
+  footer?: ReactNode;
+  insertDisplay?: boolean;
 }) {
-  const macros = anchor.math_macros ?? {};
-  const { delim, inner: initialInner } = useMemo(() => extractFallbackMath(anchor), [anchor]);
-  const initialParsed = useMemo(() => parseMathAst(initialInner, macros), [initialInner, macros]);
-  const canUseVisualInitial = initialParsed.supported && initialParsed.slotCount > 0;
+  const t = createTranslator(lang);
+  const [source] = useState(() => readFormula(anchor));
+  const [env, setEnv] = useState(source.env);
+  const activeEnv = insertDisplay === undefined ? env : insertDisplay ? env || "equation" : "";
+  const display = !!activeEnv;
+  const single = SINGLE_DISPLAY.has(activeEnv);
+  const [label, setLabel] = useState(source.label);
+  const [labelMoved, setLabelMoved] = useState(false);
+  const [tex, setTex] = useState(source.body);
+  const [mode, setMode] = useState<"visual" | "tex">("visual");
+  const [issue, setIssue] = useState("");
+  const [hasRowMetadata, setHasRowMetadata] = useState(ROW_METADATA.test(source.body));
+  const [visualSafe, setVisualSafe] = useState(true);
+  const [empty, setEmpty] = useState(!source.body.trim());
+  const [picker, setPicker] = useState<"accents" | "matrices">();
+  const root = useRef<HTMLDivElement>(null);
+  const visualHost = useRef<HTMLDivElement>(null);
+  const raw = useRef<HTMLTextAreaElement>(null);
+  const field = useRef<MathfieldElement | null>(null);
+  const loaded = useRef({ tex: source.body, value: "", env: activeEnv });
+  const confirm = useRef<() => void>(() => {});
+  const escape = useRef<() => boolean>(() => false);
+  const composing = useRef(false);
+  const macros = useMemo(() => Object.entries(anchor.math_macros ?? {}).map(([command, spec]) => ({
+    command, ...(typeof spec === "string" ? { body: spec, args: 0, optional_default: undefined, delimited: false } : spec),
+  })), [anchor.math_macros]);
+  const unsupportedMacros = new Set(macros.filter(spec => spec.optional_default !== undefined || spec.delimited)
+    .map(spec => spec.command));
 
-  const [mode, setMode] = useState<"visual" | "tex">(canUseVisualInitial ? "visual" : "tex");
-  const [astNodes, setAstNodes] = useState<MathNode[]>(initialParsed.nodes);
-  const [slotValues, setSlotValues] = useState<Record<string, string>>(() =>
-    slotDefaultsFromList(collectSlots(initialParsed.nodes))
-  );
-  const [visualDirty, setVisualDirty] = useState(false);
-  const [texInner, setTexInner] = useState(initialInner);
-  const [activeSlotId, setActiveSlotId] = useState<string | null>(null);
-  const [showSymbols, setShowSymbols] = useState(false);
-
-  const slotRefs = useRef<(HTMLInputElement | null)[]>([]);
-  const texInputRef = useRef<HTMLInputElement>(null);
-
-  const slots = useMemo(() => collectSlots(astNodes), [astNodes]);
-  const slotOrder = useMemo(() => slots.map(s => s.id), [slots]);
-  const slotMap = useMemo(() => new Map(slots.map(s => [s.id, s])), [slots]);
-  const livePreviewParsed = useMemo(() => parseMathAst(texInner, macros), [texInner, macros]);
-
-  const macroButtons = useMemo(() => {
-    return Object.entries(macros)
-      .filter(([cmd]) => cmd.startsWith("\\") && cmd.length > 1)
-      .map(([cmd, body]) => {
-        const parsed = parseMathAst(body, macros);
-        const label = nodesPlainText(parsed.nodes) || cmd.slice(1);
-        return { cmd, label };
-      });
-  }, [macros]);
-
-  const currentInner = mode === "visual"
-    ? (visualDirty ? serializeMathAst(astNodes, slotValues) : initialInner)
-    : texInner;
-
-  function submit() {
-    if (disabled) return;
-    const trimmed = currentInner.trim();
-    if (!trimmed) return;
-    onSave(`${delim[0]}${trimmed}${delim[1]}`);
+  function updateIssue(body: string, visual: boolean) {
+    const hint = PLACEHOLDER.test(body) ? t("请填完整公式中的占位框")
+      : visual && (field.current?.errors.length || EDITOR_COMMAND.test(body) || unwrap(body, loaded.current.env) === null)
+        ? t("请修正公式，或切换至 TeX 检查源码")
+      : "";
+    setIssue(hint);
+    setHasRowMetadata(ROW_METADATA.test(body));
+    setEmpty(!body.trim());
+    return hint;
   }
 
-  function applyVisualAstTex(nextTex: string, focusTarget: number | "first-empty" | "end" = "end") {
-    const clean = nextTex.trim();
-    setTexInner(clean);
-    setVisualDirty(clean !== initialInner.trim());
-    const reparsed = parseMathAst(clean, macros);
-    const nextSlots = collectSlots(reparsed.nodes);
-    if (reparsed.supported && nextSlots.length > 0) {
-      setAstNodes(reparsed.nodes);
-      setSlotValues(slotDefaultsFromList(nextSlots));
-      const targetIdx = focusTarget === "first-empty"
-        ? Math.max(0, nextSlots.findIndex(s => s.display === ""))
-        : focusTarget === "end"
-          ? nextSlots.length - 1
-          : Math.min(Math.max(0, focusTarget), nextSlots.length - 1);
-      setActiveSlotId(nextSlots[targetIdx]?.id ?? null);
-      requestAnimationFrame(() => {
-        const el = slotRefs.current[targetIdx];
-        if (!el) return;
-        el.focus();
-        const end = el.value.length;
-        try { el.setSelectionRange(end, end); } catch { /* ignore */ }
-      });
-    } else {
-      setMode("tex");
-      requestAnimationFrame(() => texInputRef.current?.focus());
+  function load(body: string, environment: string) {
+    const mf = field.current;
+    if (!mf) return false;
+    const multi = !!environment && !SINGLE_DISPLAY.has(environment);
+    const [open, close] = multi ? wrappers(environment) : ["", ""];
+    const full = open + body + close;
+    if (hasComment(full) || EDITOR_COMMAND.test(full) || commandNames(full).some(command => unsupportedMacros.has(command))) {
+      setVisualSafe(false);
+      updateIssue(body, false);
+      return false;
     }
+    mf.defaultMode = environment ? "math" : "inline-math";
+    let safe = false;
+    try {
+      mf.setValue(full, { mode: "math", silenceNotifications: true });
+      const baseline = mf.getValue("latex-without-placeholders");
+      mf.resetUndo();
+      loaded.current = { tex: body, value: baseline, env: environment };
+      safe = !mf.errors.length && JSON.stringify(mathTokens(full)) === JSON.stringify(mathTokens(baseline));
+    } catch {
+      // MathLive rejects exceptionally large or deeply recursive expansions.
+      // The source is still editable as TeX.
+    }
+    setVisualSafe(safe);
+    updateIssue(safe ? mf.getValue("latex") : body, safe);
+    return safe;
+  }
+
+  function readVisual(withPlaceholders = false) {
+    const mf = field.current;
+    if (!mf) return loaded.current.tex;
+    const latex = mf.getValue(withPlaceholders ? "latex" : "latex-without-placeholders");
+    const baseline = loaded.current;
+    if (!withPlaceholders && latex === baseline.value) return baseline.tex;
+    const body = unwrap(latex, baseline.env);
+    if (body === null) return null;
+    if (withPlaceholders) return body;
+    if (!body) return body;
+    const leading = /^\s*/.exec(baseline.tex)?.[0] ?? "";
+    const trailing = baseline.tex.trim() ? /\s*$/.exec(baseline.tex)?.[0] ?? "" : "";
+    return leading + body.trim() + trailing;
+  }
+
+  function focusSurface(next: "visual" | "tex") {
+    requestAnimationFrame(() => next === "visual" ? field.current?.focus() : raw.current?.focus());
   }
 
   function switchToTex() {
-    if (mode === "tex") return;
-    const synced = visualDirty ? serializeMathAst(astNodes, slotValues) : initialInner;
-    setTexInner(synced);
+    const body = readVisual(PLACEHOLDER.test(field.current?.getValue("latex") ?? ""));
+    if (body === null) return;
+    setTex(body);
+    updateIssue(body, false);
     setMode("tex");
-    requestAnimationFrame(() => {
-      const el = texInputRef.current;
-      if (!el) return;
-      el.focus();
-      const len = el.value.length;
-      el.setSelectionRange(len, len);
-    });
+    focusSurface("tex");
   }
 
   function switchToVisual() {
-    if (mode === "visual") return;
-    const reparsed = parseMathAst(texInner, macros);
-    const nextSlots = collectSlots(reparsed.nodes);
-    if (!reparsed.supported || nextSlots.length === 0) return;
-    setAstNodes(reparsed.nodes);
-    setSlotValues(slotDefaultsFromList(nextSlots));
-    setVisualDirty(texInner.trim() !== initialInner.trim());
-    setMode("visual");
-    setActiveSlotId(nextSlots[0]?.id ?? null);
-    requestAnimationFrame(() => slotRefs.current[0]?.focus());
+    const safe = load(tex, activeEnv);
+    if (safe) {
+      setMode("visual");
+      focusSurface("visual");
+    }
   }
 
-  function insertIntoTexInput(snippet: string, cursorBack = 0) {
-    const input = texInputRef.current;
-    if (!input) {
-      setTexInner(prev => prev + snippet);
+  function applyRaw(next: string) {
+    setTex(next);
+    setVisualSafe(true);
+    updateIssue(next, false);
+  }
+
+  function save() {
+    if (disabled) return;
+    const mf = field.current;
+    if (mode === "visual" && mf?.mode === "latex") mf.executeCommand(["complete", "accept-suggestion"]);
+    const body = mode === "visual" ? readVisual() : tex;
+    const actual = mode === "visual" ? mf?.getValue("latex") ?? "" : tex;
+    if (updateIssue(actual, mode === "visual") || !body?.trim()) return;
+    if (single && /[\\{}%\s]/.test(label.trim())) return;
+
+    const finalLabel = single ? label.trim() : "";
+    const labelTex = finalLabel ? "\\label{" + finalLabel + "}" : "";
+    if (insertDisplay) {
+      onSave(body, { latex: body, math_env: activeEnv, ...(finalLabel ? { label: finalLabel } : {}) });
       return;
     }
-    const start = input.selectionStart ?? texInner.length;
-    const end = input.selectionEnd ?? texInner.length;
-    const before = texInner.slice(0, start);
-    const after = texInner.slice(end);
-    const needsLeadSpace = Boolean(before && /\\[A-Za-z]+$/.test(before) && /^[A-Za-z]/.test(snippet));
-    const needsTrailSpace = Boolean(snippet.startsWith("\\") && /[A-Za-z]$/.test(snippet) && /^[A-Za-z]/.test(after));
-    const inserted = `${needsLeadSpace ? " " : ""}${snippet}${needsTrailSpace ? " " : ""}`;
-    const next = before + inserted + after;
-    setTexInner(next);
-    const caret = start + inserted.length - cursorBack - (needsTrailSpace ? 1 : 0);
+    if (inlineAligned) {
+      if (!ROW_METADATA.test(body)) onSave("$\\begin{aligned}" + body + "\n\\end{aligned}$");
+      return;
+    }
+    if (body === source.body && activeEnv === source.env && finalLabel === source.label && !labelMoved) {
+      onSave(source.original);
+      return;
+    }
+
+    const [open, close] = activeEnv === source.env ? [source.open, source.close] : wrappers(activeEnv);
+    const commentsAtEnd = (value: string) => hasComment(value.split(/\r?\n/).at(-1) ?? "");
+    let inner = body;
+    if (!labelMoved && body === source.body) {
+      const chars = Array.from(source.rawBody);
+      const span = source.spans?.label;
+      if (span && finalLabel !== source.label) chars.splice(span[0], span[1] - span[0], labelTex);
+      inner = chars.join("");
+      if (!span && labelTex) inner += (commentsAtEnd(inner) ? "\n" : "") + labelTex;
+    } else if (!labelMoved) {
+      inner += (commentsAtEnd(inner) ? "\n" : "") + source.tag + labelTex;
+    }
+    if (commentsAtEnd(inner) && close) inner += "\n";
+    const start = source.original.indexOf(source.trimmed);
+    const end = start + source.trimmed.length;
+    onSave(source.original.slice(0, start) + open + inner + close + source.original.slice(end));
+  }
+
+  useLayoutEffect(() => {
+    confirm.current = save;
+    escape.current = () => {
+      if (composing.current) return true;
+      const mf = field.current;
+      if (mode === "visual" && mf && (mf.mode === "latex" || suggestionOpen())) {
+        mf.executeCommand(["complete", "reject"]);
+        return true;
+      }
+      if (picker) {
+        setPicker(undefined);
+        return true;
+      }
+      return false;
+    };
+  });
+
+  useLayoutEffect(() => {
+    const host = visualHost.current;
+    const editor = root.current;
+    if (!host || !editor) return;
+    const mf = new MathfieldElement();
+    mf.setAttribute("aria-label", t("公式内容"));
+    mf.mathVirtualKeyboardPolicy = "manual";
+    mf.environmentPopoverPolicy = "off";
+    host.append(mf);
+    mf.menuItems = [];
+    mf.macros = Object.fromEntries(macros.filter(spec => !unsupportedMacros.has(spec.command))
+      .map(({ command, body, args }) => [command.slice(1), { def: body, args }]));
+    const shortcuts = { ...mf.inlineShortcuts };
+    for (const key of ["dx", "Re", "xx", "oo"]) delete shortcuts[key];
+    mf.inlineShortcuts = shortcuts;
+    field.current = mf;
+
+    const onInput = () => updateIssue(mf.getValue("latex"), true);
+    const onEscape = (event: Event) => { if (escape.current()) event.preventDefault(); };
+    const onCompositionStart = () => { composing.current = true; };
+    const onCompositionEnd = () => { composing.current = false; };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.isComposing || composing.current || event.keyCode === 229) return;
+      if (event.key === "Enter" && (event.ctrlKey || event.metaKey || !suggestionOpen())) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        confirm.current();
+      }
+    };
+    mf.addEventListener("input", onInput);
+    mf.addEventListener("keydown", onKey, true);
+    editor.addEventListener("formula-escape", onEscape);
+    editor.addEventListener("compositionstart", onCompositionStart);
+    editor.addEventListener("compositionend", onCompositionEnd);
+
+    const safe = load(source.body, activeEnv);
+    setMode(safe ? "visual" : "tex");
+    focusSurface(safe ? "visual" : "tex");
+    return () => {
+      editor.removeEventListener("formula-escape", onEscape);
+      editor.removeEventListener("compositionstart", onCompositionStart);
+      editor.removeEventListener("compositionend", onCompositionEnd);
+      field.current = null;
+      mf.remove();
+    };
+  }, [source]);
+
+  useLayoutEffect(() => {
+    if (field.current) {
+      field.current.readOnly = disabled;
+      field.current.setAttribute("aria-label", t("公式内容"));
+    }
+  }, [disabled, lang]);
+
+  useLayoutEffect(() => {
+    const previous = loaded.current.env;
+    if (previous === activeEnv || (previous && activeEnv && !SINGLE_DISPLAY.has(previous))) return;
+    if (mode === "visual" && (!previous || SINGLE_DISPLAY.has(previous)) &&
+        (!activeEnv || SINGLE_DISPLAY.has(activeEnv)) && field.current) {
+      // The math body survives a display-style switch without resetting undo.
+      field.current.defaultMode = activeEnv ? "math" : "inline-math";
+      loaded.current.env = activeEnv;
+    }
+  }, [activeEnv, mode]);
+
+  function insert(snippet: string, forceTex = false) {
+    if (disabled) return;
+    const mf = field.current;
+    if (mode === "visual" && mf && !forceTex) {
+      if (mf.mode === "latex") mf.executeCommand(["complete", "accept-suggestion"]);
+      mf.focus();
+      mf.insert(snippet, { format: "latex", selectionMode: "placeholder" });
+      updateIssue(mf.getValue("latex"), true);
+      return;
+    }
+    const replacement = snippet.replace(/#[@?]/g, "");
+    const input = raw.current;
+    const base = mode === "tex" ? tex : readVisual(true) ?? tex;
+    const start = mode === "tex" ? input?.selectionStart ?? base.length : base.length;
+    const end = mode === "tex" ? input?.selectionEnd ?? start : start;
+    applyRaw(base.slice(0, start) + replacement + base.slice(end));
+    setMode("tex");
     requestAnimationFrame(() => {
-      input.focus();
-      input.setSelectionRange(caret, caret);
+      raw.current?.focus();
+      raw.current?.setSelectionRange(start + replacement.length, start + replacement.length);
     });
   }
 
-  function currentSlotLatex(slot: SlotInfo): string {
-    const val = slotValues[slot.id] ?? slot.display;
-    if (val === slot.display) return slot.raw;
-    return normalizeTypedMathToLatex(val);
+  function numberEquation() {
+    const next = ["\\[", "$$", "displaymath"].includes(activeEnv) ? "equation"
+      : numbered ? activeEnv + "*" : activeEnv.replace(/\*$/, "");
+    if (!single && mode === "visual") {
+      const body = readVisual(PLACEHOLDER.test(field.current?.getValue("latex") ?? ""));
+      if (body === null) return;
+      setTex(body);
+      const safe = load(body, next);
+      setMode(safe ? "visual" : "tex");
+    }
+    setEnv(next);
   }
 
-  function handleStructureClick(btn: (typeof STRUCTURE_BUTTONS)[number]) {
-    if (disabled) return;
-    if (mode === "tex") {
-      insertIntoTexInput(btn.texSnippet, btn.cursorBack);
+  function addRow() {
+    const body = mode === "visual" ? readVisual(PLACEHOLDER.test(field.current?.getValue("latex") ?? "")) : tex;
+    if (body === null || !body.trim()) return;
+    if (!single && mode === "visual" && field.current?.executeCommand("addRowAfter")) {
+      updateIssue(field.current.getValue("latex"), true);
+      focusSurface("visual");
       return;
     }
-    const active = activeSlotId ? slotMap.get(activeSlotId) : undefined;
-    const activeIdx = active ? slotOrder.indexOf(active.id) : -1;
-    if (active && (active.kind === "leaf" || active.kind === "symbol" || active.kind === "macro")) {
-      const baseTex = currentSlotLatex(active);
-      if (baseTex) {
-        const wrapped = btn.kind === "sup" ? `${baseTex}^{}`
-          : btn.kind === "sub" ? `${baseTex}_{}`
-          : btn.kind === "frac" ? `\\frac{${baseTex}}{}`
-          : btn.kind === "sqrt" ? `\\sqrt{${baseTex}}`
-          : `(${baseTex})`;
-        const nextTex = serializeMathAst(astNodes, slotValues, { [active.id]: wrapped });
-        applyVisualAstTex(nextTex, btn.kind === "sqrt" || btn.kind === "paren" ? activeIdx : "first-empty");
-        return;
-      }
-      const nextTex = serializeMathAst(astNodes, slotValues, { [active.id]: btn.texSnippet });
-      applyVisualAstTex(nextTex, "first-empty");
-      return;
+    const next = single ? (numbered ? "align" : "align*") : activeEnv;
+    const metadata = single
+      ? (source.tag + (label.trim() ? "\\label{" + label.trim() + "}" : "")) : "";
+    const tail = hasComment(body.split(/\r?\n/).at(-1) ?? "") ? "\n" : "";
+    const aligned = single && !body.includes("&") ? "&" + body : body;
+    const expanded = aligned + tail + metadata + "\\\\\n&";
+    if (single) setLabelMoved(true);
+    setEnv(next);
+    applyRaw(expanded);
+    if (mode === "visual" && load(expanded, next)) {
+      focusSurface("visual");
+    } else {
+      setMode("tex");
+      focusSurface("tex");
     }
-    if (active) {
-      const baseTex = currentSlotLatex(active);
-      const nextTex = serializeMathAst(astNodes, slotValues, { [active.id]: `${baseTex} ${btn.texSnippet}` });
-      applyVisualAstTex(nextTex, "first-empty");
-      return;
-    }
-    const base = visualDirty ? serializeMathAst(astNodes, slotValues) : initialInner;
-    applyVisualAstTex(`${base} ${btn.texSnippet}`, "first-empty");
   }
 
-  function handleOperatorClick(latex: string) {
-    if (disabled) return;
-    if (mode === "tex") {
-      insertIntoTexInput(latex, 0);
-      return;
-    }
-    const active = activeSlotId ? slotMap.get(activeSlotId) : undefined;
-    const activeIdx = active ? slotOrder.indexOf(active.id) : -1;
-    if (active?.kind === "op") {
-      const nextTex = serializeMathAst(astNodes, slotValues, { [active.id]: latex });
-      applyVisualAstTex(nextTex, activeIdx);
-      return;
-    }
-    if (active) {
-      const baseTex = currentSlotLatex(active);
-      const sep = baseTex && /\\[A-Za-z]+$/.test(baseTex) && /^[A-Za-z]/.test(latex) ? " " : " ";
-      const nextTex = serializeMathAst(astNodes, slotValues, { [active.id]: `${baseTex}${sep}${latex}` });
-      applyVisualAstTex(nextTex, activeIdx + 1);
-      return;
-    }
-    const base = visualDirty ? serializeMathAst(astNodes, slotValues) : initialInner;
-    applyVisualAstTex(`${base} ${latex}`, "end");
+  function chip([face, snippet, title]: readonly [string, string, string]) {
+    return <button key={snippet} type="button" className={chipClass} title={t(title)}
+      aria-label={t(title)} onMouseDown={event => event.preventDefault()} disabled={disabled}
+      onClick={() => insert(snippet)}>{face}</button>;
   }
 
-  function handleSymbolClick(latex: string) {
-    if (disabled) return;
-    if (mode === "tex") {
-      insertIntoTexInput(latex, 0);
-      return;
-    }
-    const active = activeSlotId ? slotMap.get(activeSlotId) : undefined;
-    const activeIdx = active ? slotOrder.indexOf(active.id) : -1;
-    if (active && (active.kind === "symbol" || active.kind === "macro" || (active.kind === "leaf" && (slotValues[active.id] ?? active.display) === ""))) {
-      const nextTex = serializeMathAst(astNodes, slotValues, { [active.id]: latex });
-      applyVisualAstTex(nextTex, activeIdx);
-      return;
-    }
-    if (active) {
-      const baseTex = currentSlotLatex(active);
-      const nextTex = serializeMathAst(astNodes, slotValues, { [active.id]: `${baseTex} ${latex}` });
-      applyVisualAstTex(nextTex, activeIdx + 1);
-      return;
-    }
-    const base = visualDirty ? serializeMathAst(astNodes, slotValues) : initialInner;
-    applyVisualAstTex(`${base} ${latex}`, "end");
-  }
-
-  function handleSlotChange(id: string, rawNext: string) {
-    const slot = slotMap.get(id);
-    const displayNext = slot && (slot.kind === "op" || slot.kind === "symbol")
-      ? normalizeSlotDisplay(rawNext)
-      : rawNext;
-    setVisualDirty(true);
-    setSlotValues(prev => ({ ...prev, [id]: displayNext }));
-  }
-
-  function handleDeleteEmptySlot(id: string, slotIndex: number) {
-    const nextTex = serializeMathAst(astNodes, slotValues, { [id]: "" });
-    applyVisualAstTex(nextTex, Math.max(0, slotIndex - 1));
-  }
-
-  const canSwitchVisual = mode === "tex" && livePreviewParsed.supported && livePreviewParsed.slotCount > 0;
-  const openBadge = delim[0].trim();
-  const closeBadge = delim[1].trim();
-
-  const paletteBar = (
-    <div className="space-y-1.5 border-t border-border/60 pt-1.5">
-      {/* Row 1: Common Structures + Common Operators + [常见符号 ▾] */}
-      <div className="flex flex-wrap items-center gap-1">
-        {STRUCTURE_BUTTONS.map(btn => (
-          <button
-            key={btn.kind}
-            type="button"
-            title={btn.title}
-            disabled={disabled}
-            onMouseDown={e => e.preventDefault()}
-            onClick={() => handleStructureClick(btn)}
-            className="h-6 rounded border border-border/80 bg-muted/45 px-1.5 font-serif text-[11px] font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-primary/12 disabled:opacity-45"
-          >
-            {btn.label}
-          </button>
-        ))}
-        <span aria-hidden className="mx-0.5 h-3.5 w-px bg-border/80" />
-        {OPERATOR_BUTTONS.map(btn => (
-          <button
-            key={btn.latex}
-            type="button"
-            title={btn.title}
-            disabled={disabled}
-            onMouseDown={e => e.preventDefault()}
-            onClick={() => handleOperatorClick(btn.latex)}
-            className="h-6 min-w-6 rounded border border-border/75 bg-card px-1 font-serif text-xs text-foreground transition-colors hover:border-primary/50 hover:bg-primary/12 disabled:opacity-45"
-          >
-            {btn.label}
-          </button>
-        ))}
-        <button
-          type="button"
-          aria-expanded={showSymbols}
-          disabled={disabled}
-          onMouseDown={e => e.preventDefault()}
-          onClick={() => setShowSymbols(s => !s)}
-          className={cn(
-            "ml-auto inline-flex h-6 items-center gap-0.5 rounded border px-1.5 text-[11px] font-medium transition-colors disabled:opacity-45",
-            showSymbols
-              ? "border-border bg-card text-foreground shadow-xs ring-1 ring-border"
-              : "border-border/80 bg-muted/50 text-muted-foreground hover:text-foreground"
-          )}
-        >
-          <span>常见符号</span>
-          <ChevronDown className={cn("size-3 transition-transform duration-200", showSymbols && "rotate-180")} strokeWidth={2} />
-        </button>
-      </div>
-
-      {/* Row 2: Smooth Pure-CSS Accordion Common Symbols & Manuscript Macros Palette */}
-      <div className="ui-accordion" data-open={showSymbols ? "true" : "false"}>
-        <div>
-          <div className="space-y-1.5 rounded-md border border-border bg-muted/40 p-1.5">
-            {macroButtons.length > 0 && (
-              <div className="space-y-1">
-                <span className="block text-[10px] font-medium text-muted-foreground">稿件自定义符号</span>
-                <div className="flex flex-wrap gap-1">
-                  {macroButtons.map(m => (
-                    <button
-                      key={m.cmd}
-                      type="button"
-                      title={m.cmd}
-                      disabled={disabled || !showSymbols}
-                      onMouseDown={e => e.preventDefault()}
-                      onClick={() => handleSymbolClick(m.cmd)}
-                      className="h-6 rounded border border-input bg-card px-1.5 font-serif text-xs italic text-foreground transition-colors hover:bg-accent disabled:opacity-45"
-                    >
-                      {m.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-            <div className="space-y-1">
-              {macroButtons.length > 0 && (
-                <span className="block text-[10px] font-medium text-muted-foreground">常用希腊字母与物理符号</span>
-              )}
-              <div className="flex flex-wrap gap-1">
-                {COMMON_SYMBOL_BUTTONS.map(sym => (
-                  <button
-                    key={sym.latex}
-                    type="button"
-                    title={sym.latex}
-                    disabled={disabled || !showSymbols}
-                    onMouseDown={e => e.preventDefault()}
-                    onClick={() => handleSymbolClick(sym.latex)}
-                    className="h-6 min-w-6 rounded border border-border bg-card px-1 font-serif text-xs text-foreground transition-colors hover:bg-accent disabled:opacity-45"
-                  >
-                    {sym.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-
-  return mode === "visual" ? (
-    <div className="space-y-2">
-      <div className="flex items-center gap-1.5">
-        <div className="flex min-h-8 min-w-0 flex-1 flex-wrap items-center justify-center gap-y-1 rounded-md border border-border/75 bg-muted/35 px-2.5 py-1 font-serif text-[15px]">
-          {renderNodes(astNodes, {
-            interactive: true,
-            values: slotValues,
-            slotOrder,
-            activeSlotId,
-            slotRefs,
-            disabled,
-            onFocusSlot: setActiveSlotId,
-            onChangeSlot: handleSlotChange,
-            onDeleteEmptySlot: handleDeleteEmptySlot,
-            onSubmit: submit,
-          }, "v")}
-        </div>
-        <Button
-          type="button"
-          size="sm"
-          variant="ghost"
-          title="切换至 TeX 源码编辑"
-          className="h-7 shrink-0 px-1.5 font-mono text-[11px] text-muted-foreground hover:text-foreground"
-          disabled={disabled}
-          onClick={switchToTex}
-        >
-          TeX
-        </Button>
-        <Button
-          variant="brand"
-          size="sm"
-          className="h-7 shrink-0 px-2.5 text-xs"
-          disabled={disabled || !currentInner.trim()}
-          onClick={submit}
-        >
-          确认
-        </Button>
-      </div>
-      {paletteBar}
-    </div>
-  ) : (
-    <div className="space-y-2">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-[11px] font-medium text-muted-foreground">
-          公式 TeX 直改（实时渲染预览）
-        </span>
-        <Button
-          type="button"
-          size="sm"
-          variant="ghost"
-          className="h-5 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
-          disabled={disabled || !canSwitchVisual}
-          title={canSwitchVisual ? "切换回可视化直改" : "当前含复杂宏或结构，请在 TeX 模式编辑"}
-          onClick={switchToVisual}
-        >
-          可视化
-        </Button>
-      </div>
-      <form
-        className="space-y-2"
-        onSubmit={event => {
-          event.preventDefault();
-          submit();
-        }}
-      >
-        <div
-          aria-label="公式实时渲染预览"
-          className="flex min-h-10 flex-wrap items-center justify-center rounded-md border border-border/80 bg-muted/45 px-2.5 py-2 font-serif text-base text-foreground"
-        >
-          {texInner.trim()
-            ? renderNodes(livePreviewParsed.nodes, {
-              interactive: false,
-              values: {},
-              slotOrder: [],
-              activeSlotId: null,
-              slotRefs,
-              disabled: true,
-              onFocusSlot: () => {},
-              onChangeSlot: () => {},
-              onDeleteEmptySlot: () => {},
-              onSubmit: () => {},
-            }, "p")
-            : <span className="font-sans text-xs text-muted-foreground">输入 LaTeX 公式内容…</span>}
-        </div>
-        <div className="flex items-center gap-1.5">
-          {openBadge.length <= 2 && (
-            <span className="shrink-0 select-none font-mono text-xs text-muted-foreground" aria-hidden>
-              {openBadge}
-            </span>
-          )}
-          <Input
-            id="direct-edit-input"
-            ref={texInputRef}
-            aria-label="公式 LaTeX 内容"
-            value={texInner}
-            disabled={disabled}
-            onChange={event => setTexInner(event.target.value)}
-            className="h-7 min-w-0 flex-1 font-mono text-xs"
-          />
-          {closeBadge.length <= 2 && (
-            <span className="shrink-0 select-none font-mono text-xs text-muted-foreground" aria-hidden>
-              {closeBadge}
-            </span>
-          )}
-          <Button
-            variant="brand"
-            size="sm"
-            type="submit"
-            className="h-7 shrink-0 px-2.5 text-xs"
-            disabled={disabled || !texInner.trim()}
-          >
-            确认
+  const numbered = activeEnv === source.env ? source.numbered
+    : display && !["\\[", "$$", "displaymath"].includes(activeEnv) && !activeEnv.endsWith("*");
+  const invalidLabel = single && /[\\{}%\s]/.test(label.trim());
+  const inlineAligned = insertDisplay === false && ALIGN_DISPLAY.test(env);
+  const inlineLabelIssue = inlineAligned && hasRowMetadata ? t("带行标签或编号的对齐公式需独立插入") : "";
+  const macroLabels = new Set<string>();
+  const tabs = [["macros", "稿件宏"], ["greek", "希腊与物理"], ["structures", "修饰与结构"]] as const;
+  const drawerClass = "flex flex-wrap gap-1 rounded-md bg-muted/45 p-1.5";
+  return (
+    <div ref={root} data-formula-editor="" className="flex min-h-0 flex-1 flex-col">
+      <div className="sticky top-0 z-10 shrink-0 space-y-1 bg-popover pb-1.5">
+        <div className="flex items-start gap-1.5">
+          <div ref={visualHost} className="min-w-0 flex-1" hidden={mode !== "visual"} />
+          {mode === "tex" && <textarea ref={raw} aria-label={t("公式 LaTeX 内容")} rows={2}
+            spellCheck={false} value={tex} disabled={disabled}
+            className="formula-tex min-w-0 flex-1 resize-y rounded-md border border-input bg-muted/35 p-2 font-mono text-xs text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+            onChange={event => applyRaw(event.target.value)}
+            onKeyDown={event => {
+              if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                event.stopPropagation();
+                save();
+              }
+            }} />}
+          <Button type="button" size="sm" variant="ghost" className="h-8 shrink-0 px-1.5 text-xs"
+            disabled={disabled || (mode === "tex" && !visualSafe)}
+            title={mode === "tex" && !visualSafe ? t("此公式需在 TeX 模式编辑") : undefined}
+            onClick={mode === "visual" ? switchToTex : switchToVisual}>
+            {mode === "visual" ? "TeX" : t("可视化")}
           </Button>
+          <Button type="button" size="sm" variant="brand" className="h-8 shrink-0 px-2.5 text-xs"
+            disabled={disabled || empty || !!issue || invalidLabel || !!inlineLabelIssue} onClick={save}>{t("确认")}</Button>
         </div>
-        {paletteBar}
-      </form>
+        {(issue || invalidLabel || inlineLabelIssue) && <p role="status" className="px-1 text-xs text-destructive">
+          {invalidLabel ? t("标签不能包含空格或 TeX 特殊字符") : issue || inlineLabelIssue}
+        </p>}
+      </div>
+
+      <div className="min-h-0 space-y-2 overflow-auto overscroll-contain border-t border-border/70 pt-2">
+        <div className="flex flex-wrap gap-1" aria-label={t("常用公式结构")}>
+          {structures.map(chip)}
+          {([["accents", "修饰"], ["matrices", "矩阵与对齐"]] as const).map(([key, title]) =>
+            <button type="button" key={key} className={cn(chipClass, "gap-1 text-xs")} disabled={disabled}
+              aria-expanded={picker === key} onMouseDown={event => event.preventDefault()}
+              onClick={() => setPicker(current => current === key ? undefined : key)}>{t(title)} ▾</button>
+          )}
+        </div>
+        {picker && <div className="flex flex-wrap gap-1 rounded-md bg-muted/45 p-1.5">
+          {(picker === "accents" ? accents : matrices).map(chip)}
+        </div>}
+        <div className="flex flex-wrap gap-1" aria-label={t("运算符")}>
+          {operators.map(([face, snippet]) => chip([face, snippet, face]))}
+        </div>
+        <Tabs defaultValue="" className="space-y-1.5">
+          <TabsList aria-label={t("公式符号")}>
+            {tabs.map(([key, title]) => <TabsTrigger key={key} value={key}>{t(title)}</TabsTrigger>)}
+          </TabsList>
+          <TabsContent value="macros" className={drawerClass}>
+            {!macros.length ? <span className="px-1 text-xs text-muted-foreground">{t("这份稿件未定义宏")}</span> : macros.map(spec => {
+              const face = spec.args === 0 ? macroFace(spec.body) : null;
+              const sub = face?.[2] ?? face?.[3];
+              const visible = face ? face[1] + (sub ? "_" + sub : "") : spec.command;
+              if (macroLabels.has(visible)) return null;
+              macroLabels.add(visible);
+              const forceTex = unsupportedMacros.has(spec.command);
+              const required = Math.max(0, spec.args - (spec.optional_default === undefined ? 0 : 1));
+              const snippet = spec.command + "{#?}".repeat(required);
+              return <button type="button" key={spec.command} className={chipClass} title={spec.command}
+                aria-label={spec.command} onMouseDown={event => event.preventDefault()} disabled={disabled || spec.delimited}
+                onClick={() => insert(snippet, forceTex)}>
+                {face ? <i className="formula-macro-face">{face[1]}{sub && <sub>{sub}</sub>}</i>
+                  : <span className="font-mono text-xs">{spec.command}</span>}
+              </button>;
+            })}
+          </TabsContent>
+          <TabsContent value="greek" className={drawerClass}>
+            {Object.entries(greek).map(([name, face]) => chip([face, "\\" + name, "\\" + name]))}
+            {chip(["°", "^{\\circ}", "°"])}
+          </TabsContent>
+          <TabsContent value="structures" className={drawerClass}>
+            {[...accents, ...matrices, ["⏟", "\\underbrace{#@}_{#?}", "下括号标注"] as const].map(chip)}
+          </TabsContent>
+        </Tabs>
+        {(display || footer) && <div className="space-y-1.5 border-t border-border/70 pt-1.5">
+          {display && <div className="flex flex-wrap items-center gap-1.5">
+            <Button type="button" size="sm" variant="outline" className="h-7 px-2 text-xs"
+              aria-pressed={numbered} disabled={disabled} onClick={numberEquation}>
+              {numbered ? t("已编号") : t("未编号")}
+            </Button>
+            {single && <Input aria-label={t("公式标签")} placeholder="\label{eq:...}"
+              className="h-7 min-w-24 flex-1 font-mono text-xs" disabled={disabled}
+              value={label} onChange={event => setLabel(event.target.value)} />}
+            {(single || ALIGN_DISPLAY.test(activeEnv)) && <Button type="button" size="sm" variant="outline"
+              className="h-7 px-2 text-xs" disabled={disabled || empty || invalidLabel} onClick={addRow}>+ {t("换行对齐")}</Button>}
+          </div>}
+          {footer && <div className="flex justify-end">{footer}</div>}
+        </div>}
+      </div>
     </div>
   );
 }
-
-/* -------------------------------------------------------------------------- */
-/*  CitationEditor Component                                                  */
-/* -------------------------------------------------------------------------- */
-
 function parseCiteParts(anchor: Anchor): { cmd: string; opts: string; keys: string[] } {
   const raw = (anchor.phrase_tex ?? anchor.tex_snippet ?? "").trim();
   const m = raw.match(/^\\([A-Za-z*]+)((?:\[[^\]]*\])*)\{([^{}]+)\}$/);

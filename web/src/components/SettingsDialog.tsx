@@ -2,6 +2,7 @@ import * as RadixTabs from "@radix-ui/react-tabs";
 import { BookOpen, Bug, Check, Copy, ExternalLink, FileText, GitPullRequest, Github, Keyboard, MessageSquareHeart, SlidersHorizontal, Zap } from "lucide-react";
 import { Fragment, useState } from "react";
 import { createTranslator, type Lang } from "../lib/i18n";
+import { formulaLicenses } from "../lib/formulaLicenses";
 import { shortcutGroups } from "../lib/shortcuts";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -203,6 +204,11 @@ export function SettingsDialog({ open, onOpenChange, lang, onLangChange, turboAv
                 </div>
                 <p className="mt-1 text-xs text-muted-foreground">{t("在 PDF 上直接编辑 LaTeX。")}</p>
                 <p className="mt-1 text-xs text-muted-foreground">Powered by TeXpresso (MIT) &amp; Tectonic (MIT)</p>
+                <p className="mt-1 text-xs text-muted-foreground">MathLive (MIT) &amp; KaTeX Fonts (SIL OFL 1.1)</p>
+                <details className="mt-1 text-xs text-muted-foreground">
+                  <summary className="cursor-pointer">{t("许可声明")}</summary>
+                  <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap rounded bg-muted p-2">{formulaLicenses}</pre>
+                </details>
               </div>
             </div>
             <section>

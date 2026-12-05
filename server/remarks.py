@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 from .synctex_engine import (
-    _format_available_cites, _format_available_labels, _project_files, _strip_tex_comment,
+    _MATH_ONLY_ENVS, _format_available_cites, _format_available_labels, _project_files, _strip_tex_comment,
     decode_source, is_content_source, parse_bib_database, parse_document_labels,
 )
 from .win_proc import retry_file_op
@@ -939,13 +939,19 @@ def plan_insert_at_anchor(
         return {target: updated.encode(encoding)}
 
     if insert_kind == "display_math":
+        env = "equation"
         if isinstance(payload, dict):
-            body = str(payload.get("tex") or payload.get("latex") or "").strip()
+            body = str(payload.get("tex") or payload.get("latex") or "")
             label = str(payload.get("label") or "").strip()
+            env = payload.get("math_env") or env
+            if not isinstance(env, str) or env not in _MATH_ONLY_ENVS:
+                raise ValueError("不支持的独立公式环境")
+            if "math_env" not in payload:
+                body = body.strip()
         else:
             body = str(payload or "").strip()
             label = ""
-        if not body:
+        if not body.strip():
             raise ValueError("请输入独立公式内容")
         # Strip outer $ / $$ / \[ \] if present
         if body.startswith("$$") and body.endswith("$$") and len(body) > 4:
@@ -954,10 +960,10 @@ def plan_insert_at_anchor(
             body = body[1:-1].strip()
         elif body.startswith(r"\[") and body.endswith(r"\]") and len(body) > 4:
             body = body[2:-2].strip()
-        block_lines = [r"\begin{equation}", f"  {body}"]
+        block_lines = [rf"\begin{{{env}}}", f"  {body}"]
         if label:
             block_lines.append(f"  \\label{{{label}}}")
-        block_lines.append(r"\end{equation}")
+        block_lines.append(rf"\end{{{env}}}")
         if split:
             return {target: eol.join((split[0], *block_lines, split[1])).encode(encoding)}
         ins_after = max(1, min(len(lines), int(block_after_line or line))) if lines else 0
