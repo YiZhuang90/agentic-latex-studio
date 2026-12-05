@@ -40,7 +40,7 @@ from server.projects import MANIFEST_NAME, ProjectRegistry, find_project_root, r
 from server.superpowers import draft_markers, parse_tex_macros
 from server.renderer import Renderer
 from server.render_worker import encode
-from server.synctex_engine import SyncIndex, locate_text
+from server.synctex_engine import SyncIndex, _scoped_paragraph_break_tail, locate_text
 from server.turbo_bridge import _RELAY, TurboSession, _relay_output, crop_png_band, is_turbo_available
 from server.win_proc import Cancelled, run_tool
 
@@ -666,6 +666,45 @@ class TurboTests(TemporaryCase):
             studio.app_action("turbo_render_page", tex_path=source, page=4, dpi=144)
         for write in list(studio._turbo_writes.values()):
             write.timer.cancel()
+
+    def test_paragraph_split_writes_exact_line_endings_renders_full_frame_and_undoes_independently(self):
+        for eol in (b"\n", b"\r\n"):
+            with self.subTest(eol=eol), tempfile.TemporaryDirectory(dir=self.directory) as directory:
+                root = Path(directory)
+                source = root / "main.tex"
+                original = eol.join((b"\\documentclass{article}", b"\\begin{document}",
+                                     b"Puffs are triggered one at a time.", b"\\end{document}", b""))
+                source.write_bytes(original)
+                studio = Studio(root / "studio")
+                self.addCleanup(studio.close)
+                studio.select(source, "normal")
+                studio.documents[source].snapshots["normal"] = "preview"
+                bridge = self.mock_turbo(studio, source)
+                at = original.index(b"triggered")
+                split = studio.app_action("turbo_edit_frame", tex_path=source, page=1, byte_offset=at,
+                                          delete_len=0, insert_text=(eol * 2).decode(), dpi=108, typing=True,
+                                          include_text=False, clip_band_bp=[100, 140], flush_source=True)[1]
+                self.assertTrue(split["ok"], split)
+                self.assertEqual(source.read_bytes(), original[:at] + eol * 2 + original[at:])
+                bridge.render_page.assert_called_once_with(1, 144, include_text=True, clip_band_bp=None)
+                self.assertIn("text_lines", split)
+                self.assertEqual((split["structural_change"], split["invalidate_after_page"]), (True, 1))
+
+                undo = studio.app_action("undo", tex_path=source, page=1)[1]
+                studio.app_action("flush_source", tex_path=source)
+                self.assertTrue(undo["ok"], undo)
+                self.assertEqual((undo["structural_change"], undo["invalidate_after_page"]), (True, 1))
+                self.assertEqual(source.read_bytes(), original)
+                self.assertEqual(studio.app_action("undo", tex_path=source, page=1)[1]["reason"], "empty_history")
+
+    def test_scoped_paragraph_break_follows_closing_brace_labels_and_comment(self):
+        for command in ("section", "subsection", "subsubsection", "caption", "author"):
+            with self.subTest(command=command):
+                body = "\\" + command + r"[Short]{Measured \emph{lifetimes}"
+                tail = r"} \label{first}\label{second} % keep this on the command line"
+                source = body + tail + "\r\nFollowing prose."
+                self.assertEqual(_scoped_paragraph_break_tail(source, len(body)), tail)
+                self.assertIsNone(_scoped_paragraph_break_tail(source, len(body) - 3))
 
     def test_live_turbo_band_matches_full_frame_rows(self):
         if not is_turbo_available():
@@ -4134,6 +4173,28 @@ class PDFTests(TemporaryCase):
         self.assertEqual(restored, entries)
         self.assertEqual(annotations.project(restored, SimpleNamespace(forward=index.forward, build_id="new"))[0]["page"], 1)
         self.assertIsNotNone(locate_text(["a long paragraph with a typo"], "a long paragraph with typo"))
+
+    def test_annotations_keep_saved_text_and_box_geometry_on_the_current_build(self):
+        annotations = Annotations(self.directory)
+        rects = [[55, 90, 27, 12], [87, 91, 19, 12], [112, 90, 45, 12]]
+        box = [45, 130, 150, 57]
+        annotations.apply("add", self.source, {"page": 1, "build_id": "active", "rects_bp": rects,
+                                                "selected_text": "Puffs are triggered"})
+        annotations.apply("add", self.source, {"page": 1, "build_id": "active", "crop_box_bp": box})
+        restored = Annotations(self.directory).apply("list", self.source)
+        forward = Mock(return_value={"page": None, "rects_bp": []})
+        active = SimpleNamespace(build_id="active", forward=forward)
+        projected = annotations.project(restored, active)
+        self.assertEqual(projected[0]["rects_bp"], rects)
+        self.assertEqual(projected[1]["crop_box_bp"], box)
+        forward.assert_not_called()
+
+        rebuilt = SimpleNamespace(build_id="rebuilt", forward=forward)
+        self.assertEqual(annotations.project(restored, rebuilt), restored)
+        forward.return_value = {"page": 2, "rects_bp": [[65, 95, 20, 10], [66, 110, 30, 12]]}
+        projected = annotations.project(restored, rebuilt)
+        self.assertEqual((projected[1]["page"], projected[1]["build_id"]), (2, "rebuilt"))
+        self.assertEqual(projected[1]["crop_box_bp"], [65, 95, 31, 27])
 
     def test_photo_like_webp_stays_under_wire_limit(self):
         size = (1200, 1200)

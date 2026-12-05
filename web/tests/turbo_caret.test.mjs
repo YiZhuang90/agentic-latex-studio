@@ -35,6 +35,27 @@ test("word boundaries at line wraps retain both visible edges without snapping b
   assert.deepEqual(reconcileTurboCaret(matches, turboCursorAt(tex, 13), tex).caret, { lineIdx: 1, charIdx: 0 });
 });
 
+test("paragraph splitting follows file EOL and aligns both halves of a split word", () => {
+  const source = "Écart changes.";
+  for (const eol of ["\n", "\r\n"]) {
+    const { tex, cursor } = turboProseDelta(source, turboCursorAt(source, 2), { type: "paragraph" }, eol);
+    assert.equal(tex, "Éc" + eol.repeat(2) + "art changes.");
+    const lines = [{ text: "Éc" }, { text: "art changes." }];
+    assert.deepEqual(reconcileTurboCaret(matchTurboProse(tex, lines), cursor, tex).caret, { lineIdx: 1, charIdx: 0 });
+  }
+});
+
+test("a split can follow a scoped command and its labels only at the end of its argument", () => {
+  const body = "Research \\emph{results}";
+  const tail = "} \\label{sec:results}";
+  assert.equal(turboProseDelta(body, turboCursorAt(body, 4), { type: "paragraph" }, "\n", tail), undefined);
+  const nearEnd = turboCursorAt(body, body.length - 1);
+  assert.equal(turboProseDelta(body, nearEnd, { type: "paragraph" }), undefined);
+  const { tex, cursor } = turboProseDelta(body, nearEnd, { type: "paragraph" }, "\n", tail);
+  assert.equal(tex, body + tail + "\n\n");
+  assert.equal(cursor.offset, tex.length);
+});
+
 test("partial matching keeps prose beside opaque macros and ignores mismatched lines", () => {
   const tex = "Earlier copy. \\custom{turbulent} A turbulent flow persists.";
   const lines = [{ text: "content from the previous line" }, { text: "∗ A turbulent flow persists." }];

@@ -416,7 +416,7 @@ export function turboProseText(text: string, lineEnding = "\n") {
 }
 
 export type PdfCaret = { lineIdx: number; charIdx: number };
-export type StageAEdit = { type: "insert"; text: string } | { type: "backspace" } | { type: "delete" };
+export type StageAEdit = { type: "insert"; text: string } | { type: "backspace" } | { type: "delete" } | { type: "paragraph" };
 export type TurboCursor = { offset: number; start: number; end: number };
 
 function texGlyphs(text: string) {
@@ -431,14 +431,35 @@ function plainTurboRuns(tex: string, includeStyles = false, allowPartial = false
       if (node.kind !== "text") return [];
       const start = base + node.start;
       const end = base + node.end;
-      const glyphs = texGlyphs(tex.slice(start, end));
-      return glyphs.some(g => /^[%$&#_^{}\\]$/.test(g[0])) ? [] : [{ start, end, glyphs }];
+      const text = tex.slice(start, end);
+      const runs = [];
+      let from = start;
+      for (const separator of text.matchAll(/\r?\n(?:[ \t]*\r?\n)+|$/g)) {
+        const to = start + separator.index;
+        if (from < to) {
+          const glyphs = texGlyphs(tex.slice(from, to));
+          if (!glyphs.some(g => /^[%$&#_^{}\\]$/.test(g[0]))) runs.push({ start: from, end: to, glyphs });
+        }
+        from = to + separator[0].length;
+      }
+      return runs;
     });
   return parsed.supported || allowPartial ? collect(parsed.nodes, 0) : [];
 }
 
-export function turboProseDelta(tex: string, cursor: TurboCursor, action: StageAEdit, lineEnding?: string) {
+export function turboProseDelta(tex: string, cursor: TurboCursor, action: StageAEdit, lineEnding = "\n", paragraphTail?: string) {
   const { offset, start, end } = cursor;
+  if (action.type === "paragraph") {
+    const scoped = paragraphTail !== undefined;
+    if (scoped && !/^[^\s{}\\]?[\s}]*$/u.test(tex.slice(offset))) return undefined;
+    // A blank line inside a TeX group (such as \textbf{...}) can end its argument.
+    const braces = tex.slice(0, offset).match(/\\[\s\S]|%[^\r\n]*|[{}]/g) ?? [];
+    if (!scoped && braces.reduce((depth, ch) => depth + Number(ch === "{") - Number(ch === "}"), 0) !== 0) return undefined;
+    const left = scoped ? tex.length + paragraphTail.length : offset;
+    const next = (tex + (paragraphTail ?? "")).slice(0, left) + lineEnding + lineEnding + (scoped ? "" : tex.slice(left));
+    const at = left + 2 * lineEnding.length;
+    return { tex: next, cursor: turboCursorAt(next, at) ?? { offset: at, start: at, end: at } };
+  }
   let left = offset;
   let right = offset;
   const insert = action.type === "insert" ? turboProseText(action.text, lineEnding) : "";
@@ -1215,7 +1236,7 @@ function layoutEcho(ops: EchoOp[], painted: number, line: PdfLineMetric | undefi
       const last = typed.pop();
       if (last) x = last.x;
       else if (left > minChar) x = edge(--left);
-    } else right = Math.min(chars.length, right + 1);
+    } else if (action.type === "delete") right = Math.min(chars.length, right + 1);
   }
   const runs: typeof typed = [];
   for (const glyphRun of typed) {
@@ -1279,6 +1300,7 @@ export function InstantProseEditor({
   const initLineIdx = Math.max(0, Math.min(pdfLines.length - 1, anchor.clicked_line_index ?? 0));
   const initCharIdx = Math.max(minCharForLine(initLineIdx), Math.min(lineLength(initLineIdx), anchor.clicked_char_in_line ?? 0));
   const stageAInputRef = useRef<HTMLInputElement>(null);
+  const [focused, setFocused] = useState(true);
   const goalXRef = useRef<number | null>(null);
   const composingRef = useRef(false);
   const committedImeRef = useRef("");
@@ -1308,15 +1330,18 @@ export function InstantProseEditor({
   const geometry = turboGeometry ?? 0;
   const liveEchoOps = useMemo(() => echoOps.filter(op => op.n > geometry), [echoOps, geometry]);
   const echoPending = liveEchoOps.length > 0;
+  const paragraphPending = liveEchoOps.some(op => op.action.type === "paragraph");
   useEffect(() => {
     if (echoOps.length !== liveEchoOps.length) setEchoOps(liveEchoOps);
   }, [echoOps, liveEchoOps]);
+  const echoDeadline = (liveEchoOps.at(-1)?.at ?? 0) + 1200;
   useEffect(() => {
+    if (!focused || !echoPending || echoNow >= echoDeadline) return;
     const next = liveEchoOps.find(op => op.n > painted && op.at + 80 > echoNow);
-    if (!next) return;
-    const timer = window.setTimeout(() => setEchoNow(performance.now()), Math.max(1, next.at + 80 - performance.now()));
+    const due = next ? next.at + 80 : echoDeadline;
+    const timer = window.setTimeout(() => setEchoNow(performance.now()), Math.max(1, due - performance.now()));
     return () => window.clearTimeout(timer);
-  }, [liveEchoOps, painted, echoNow]);
+  }, [focused, echoPending, echoDeadline, echoNow, liveEchoOps, painted]);
   const echoLine = pdfLines[stageACaret.lineIdx];
   const echoFace = useMemo(() => echoTypeface(anchor, echoLine),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1410,17 +1435,20 @@ export function InstantProseEditor({
     let echoed = false;
     while (queue.length) {
       const input = queue[0];
-      if (!("action" in input)) {
+      if (!("action" in input) || input.action.type === "paragraph") {
         if (echoed) {
           onStageASettle();
           break;
         }
+      }
+      if (!("action" in input)) {
         queue.shift();
         if ("key" in input) moveCaret(nextCaret(caretRef.current, input.key));
         else placePoint(...input.point);
       } else {
         queue.shift();
         echoed = editStageA(input.action) || echoed;
+        if (echoed && input.action.type === "paragraph") break;
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1428,7 +1456,10 @@ export function InstantProseEditor({
   }, [echoPending, deactivated]);
 
   function handleEdit(action: StageAEdit) {
-    if (pendingInputRef.current.length) pendingInputRef.current.push({ action });
+    if (pendingInputRef.current.length || paragraphPending || (action.type === "paragraph" && echoPending)) {
+      pendingInputRef.current.push({ action });
+      if (!paragraphPending) onStageASettle();
+    }
     else editStageA(action);
   }
 
@@ -1459,7 +1490,8 @@ export function InstantProseEditor({
 
   const line = pdfLines[stageACaret.lineIdx] ?? pdfLines[0];
   if (!line || deactivated) return null;
-  const echo = layoutEcho(liveEchoOps, painted, echoLine, stageACaret,
+  const showEcho = focused && echoPending && echoNow < echoDeadline && !paragraphPending;
+  const echo = layoutEcho(showEcho ? liveEchoOps : [], painted, echoLine, stageACaret,
     getLineCharX(stageACaret.lineIdx, stageACaret.charIdx), minCharForLine(stageACaret.lineIdx), echoFace, echoNow);
   const caretX = echo.caretX;
   const echoTop = Math.min(line.y0_bp, line.baseline_y_bp - anchor.font_size_bp * 0.92);
@@ -1501,7 +1533,7 @@ export function InstantProseEditor({
           transition: caretGlides ? CARET_GLIDE : "none",
         }}
         className="pdf-caret pointer-events-none absolute top-0 left-0 w-[2px] rounded-full bg-brand shadow-[0_0_4px_rgba(5,150,105,0.3)]"
-      >{echoPending && <span key={liveEchoOps.at(-1)?.n} className="pdf-caret-ripple" />}</div>
+      >{showEcho && <span key={liveEchoOps.at(-1)?.n} className="pdf-caret-ripple" />}</div>
       <input
         ref={stageAInputRef}
         type="text"
@@ -1511,6 +1543,13 @@ export function InstantProseEditor({
         data-stage-a-caret=""
         value=""
         readOnly={false}
+        onFocus={() => {
+          if (!focused) {
+            setFocused(true);
+            setEchoNow(performance.now());
+          }
+        }}
+        onBlur={() => setFocused(false)}
         onChange={e => {
           const val = e.target.value;
           const input = e.nativeEvent as InputEvent;
@@ -1555,6 +1594,12 @@ export function InstantProseEditor({
           if (STAGE_A_NAV_KEYS.has(e.key)) {
             e.preventDefault();
             navigateStageA(e.key);
+            return;
+          }
+          if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            e.preventDefault();
+            e.stopPropagation();
+            handleEdit({ type: "paragraph" });
             return;
           }
           if (e.key === "Backspace") {

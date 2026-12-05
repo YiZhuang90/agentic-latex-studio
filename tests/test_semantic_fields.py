@@ -519,6 +519,11 @@ class SemanticFields(unittest.TestCase):
         renderer = Renderer(root)
         self.addCleanup(renderer.close)
         snapshot = renderer.snapshot(root / "main_v2.pdf", root / "unused.synctex.gz", source)
+        source_lines = source.read_text(encoding="utf-8").splitlines()
+        dean = r"\De = \Rey\sqrt{\delta} \approx 12"
+        scientific = r"2.5\times10^{-3}"
+        dean_line = next(i for i, line in enumerate(source_lines, 1) if dean in line)
+        scientific_line = next(i for i, line in enumerate(source_lines, 1) if scientific in line)
         with pymupdf.open(stream=snapshot.pdf, filetype="pdf") as pdf:
             page = pdf[1]
             beginning = page.search_for("De = Re")[0]
@@ -526,9 +531,9 @@ class SemanticFields(unittest.TestCase):
                        and abs(box.y0 - beginning.y0) < 4)
             click = next(box for box in page.search_for("Re") if beginning.contains(box))
             point = (click.tl + click.br) / 2
-            snapshot.index.by_page[2] = [(2, str(source), 53, (beginning.x0, beginning.y0, 120, 13), "h")]
+            snapshot.index.by_page[2] = [(2, str(source), dean_line, (beginning.x0, beginning.y0, 120, 13), "h")]
             field = snapshot.inverse(2, point.x, point.y, selected_text="Re", semantic=True)
-            self.assertEqual(field["math_inner"], r"\De = \Rey\sqrt{\delta} \approx 12")
+            self.assertEqual(field["math_inner"], dean)
             self.assertIn("√", field["selected_text"])
             self.assertAlmostEqual(min(rect[0] for rect in field["rects_bp"]), beginning.x0, delta=0.1)
             self.assertAlmostEqual(max(rect[0] + rect[2] for rect in field["rects_bp"]), end.x1, delta=0.1)
@@ -543,10 +548,10 @@ class SemanticFields(unittest.TestCase):
             number = abstract.search_for("2.5")[0]
             prose = next(box for box in abstract.search_for("perceptible") if abs(box.y0 - number.y0) < 3)
             next_line = next(box for box in abstract.search_for("Reynolds") if 0 < box.y0 - prose.y1 < 5)
-            snapshot.index.by_page[1] = [(1, str(source), 39, (number.x0, number.y0, 55, 13), "h")]
+            snapshot.index.by_page[1] = [(1, str(source), scientific_line, (number.x0, number.y0, 55, 13), "h")]
             point = (number.tl + number.br) / 2
             field = snapshot.inverse(1, point.x, point.y, selected_text="2.5", semantic=True)
-            self.assertEqual(field["math_inner"], r"2.5\times10^{-3}")
+            self.assertEqual(field["math_inner"], scientific)
             for _, top, _, height in field["rects_bp"]:
                 self.assertGreaterEqual(height, prose.height - 0.1)
                 self.assertLessEqual(height, prose.height + 1.5)

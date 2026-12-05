@@ -180,6 +180,7 @@ type TurboDraft = {
   deactivated?: boolean;
   flushedEdits?: number;
   discrete?: boolean;
+  paragraphBreak?: { scoped: boolean };
   failed?: boolean;
   preview?: { tex: string; frame: TurboEditFrameResponse };
 };
@@ -621,10 +622,11 @@ function Studio() {
   useViewportSafe(ctxMenuRef, ctxMenu);
   const [superpowersOpen, setSuperpowersOpen] = useState(false);
   const [agentQueueOpen, setAgentQueueOpen] = useState(false);
+  const queueFocus = useRef<string | null>(null);
   const agentTray = useRef<HTMLButtonElement>(null);
   const agentQueuePanel = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
-    if (agentQueueOpen) agentQueuePanel.current?.focus({ preventScroll: true });
+    if (agentQueueOpen && !queueFocus.current) agentQueuePanel.current?.focus({ preventScroll: true });
   }, [agentQueueOpen]);
   const queueEdits = useRef(new Map<string, { path: string; comment: string }>());
   const queueSaveTimer = useRef(0);
@@ -1648,9 +1650,10 @@ function Studio() {
       const { anchor } = await resolveCurrentPayload(current, note);
       const { crop_data_uri: _preview, ...source } = anchor ?? {};
       const file = anchor?.file ?? path;
+      const groundedRects = anchor?.build_id === build && anchor.rects_bp?.length ? anchor.rects_bp : selection.rects;
       await persistAnnotation("add", path, {
-        ...source, file, tex_file: file, line: anchor?.line_start, build_id: anchor?.build_id ?? build, page,
-        rects_bp: selection.box ? [selection.rect] : anchor?.rects_bp ?? selection.rects ?? [selection.rect],
+        ...source, file, tex_file: file, line: anchor?.line_start, build_id: build, page,
+        rects_bp: selection.box ? [selection.rect] : groundedRects?.length ? groundedRects : [selection.rect],
         ...(selection.box && { crop_box_bp: selection.rect }),
         selected_text: anchor?.semantic_kind ? anchor.selected_text : selection.text, comment: note, status: "open",
       }, undefined, origin);
@@ -1681,7 +1684,9 @@ function Studio() {
     if (action === "add" && latest.current?.active_doc?.tex_path === path) {
       const priorOpen = (latest.current.annotations ?? []).filter(item => item.status !== "resolved").length;
       const orbColor = FIREFLY_COLORS[priorOpen % FIREFLY_COLORS.length];
+      lookupSeq.current++;
       setGrounded(undefined);
+      window.getSelection()?.removeAllRanges();
       if (origin) await flyToAgentTray(origin, agentTray.current, orbColor);
       setFeedback({ text: "已保存批注。" });
     }
@@ -1726,8 +1731,22 @@ function Studio() {
   }
 
   function jumpToAnnotation(entry: Annotation) {
-    if (entry.page && entry.build_id && entry.build_id === doc?.build_id) highlight(entry.build_id, entry.page, entry.rects_bp ?? []);
-    else forward({ file: entry.file ?? entry.tex_file ?? null, line: entry.line_start ?? entry.line ?? null }, entry.selected_text);
+    if (entry.page && entry.build_id && entry.build_id === doc?.build_id) {
+      highlight(entry.build_id, entry.page, entry.crop_box_bp ? [entry.crop_box_bp] : entry.rects_bp ?? []);
+    } else forward({ file: entry.file ?? entry.tex_file ?? null, line: entry.line_start ?? entry.line ?? null }, entry.selected_text);
+  }
+
+  function openQueuedAnnotation(entry: Annotation) {
+    lookupSeq.current++;
+    setGrounded(undefined);
+    closePdfEditor();
+    queueFocus.current = entry.id;
+    setAgentQueueOpen(true);
+    requestAnimationFrame(() => {
+      if (queueFocus.current !== entry.id) return;
+      queueFocus.current = null;
+      document.getElementById(`queue-note-${entry.id}`)?.focus();
+    });
   }
 
   function importPdfAnnotations() {
@@ -1912,6 +1931,9 @@ function Studio() {
         else if ("png_b64" in result && result.png_b64) {
           const renderedPage = result.page ?? target;
           await presentTurbo(active.tex_path, renderedPage, markTurboEdit(active.tex_path, renderedPage), result);
+          if (result.invalidate_after_page != null) {
+            void refreshPagesAfter(active.tex_path, result.invalidate_after_page, previous?.anchor.file ?? active.tex_path);
+          }
           if (stageA && inPlacePara?.page === renderedPage) {
             const x = line?.char_xs_bp?.[previous?.caret.charIdx ?? 0] ?? inPlacePara.x_bp;
             const y = line ? (line.y0_bp + line.y1_bp) / 2 : inPlacePara.y_bp;
@@ -1980,8 +2002,35 @@ function Studio() {
     const margin = Math.max(40, draft.anchor.line_height_bp * 4);
     const nearby = (lines ?? []).filter(line => line.x0_bp >= x0 - margin && line.x0_bp < x1 &&
       line.x1_bp > x0 && line.y1_bp >= y0 - margin && line.y0_bp <= y1 + margin);
-    const matches = lines ? matchTurboProse(tex, nearby, draft.anchor.prefix_text, false, true, true) : [];
-    const closest = draft.cursor && reconcileTurboCaret(matches, draft.cursor, tex);
+    const paragraphBreak = draft.paragraphBreak;
+    const scoped = paragraphBreak?.scoped;
+    const matches = lines && !scoped ? matchTurboProse(tex, nearby, draft.anchor.prefix_text, false, true, true) : [];
+    let closest = draft.cursor && reconcileTurboCaret(matches, draft.cursor, tex);
+    if (lines && draft.cursor && paragraphBreak && (scoped || /^\s*$/.test(tex.slice(draft.cursor.offset)))) {
+      // TeX emits no glyphs for an empty paragraph. Place a caret on its first baseline until text is entered.
+      const previousIndex = matches.at(-1)?.caret.lineIdx ?? -1;
+      const previous = nearby[previousIndex] ?? draft.anchor.pdf_lines?.[draft.caret.lineIdx];
+      if (previous) {
+        const height = draft.anchor.line_height_bp;
+        const x = x0 - draft.anchor.first_line_indent_bp;
+        const line: PdfLineMetric = { ...previous, text: "", x0_bp: x, x1_bp: x, width_bp: 0,
+          y0_bp: previous.y0_bp + height, y1_bp: previous.y1_bp + height,
+          baseline_y_bp: previous.baseline_y_bp + height, char_xs_bp: [x], text_band_bp: undefined };
+        nearby.splice(scoped ? 0 : previousIndex + 1, nearby.length, line);
+        if (scoped) {
+          const start = draft.span[1];
+          draft.byteStart += utf8.encode(tex).length;
+          draft.span = [start, start];
+          draft.sent = draft.desired = tex = "";
+          draft.cursor = { offset: 0, start: 0, end: 0 };
+          draft.anchor = { ...draft.anchor, block_kind: "prose", prefix_text: "", paragraph_break_tail: undefined,
+            font_weight: "normal", font_style: "normal", first_line_indent_bp: 0 };
+        }
+        closest = { caret: { lineIdx: nearby.length - 1, charIdx: 0 }, cursor: draft.cursor };
+        matches.push(closest);
+      }
+    }
+    if (lines) draft.paragraphBreak = undefined;
     if (closest && lines) {
       const first = Math.min(...matches.map(match => match.caret.lineIdx));
       const last = Math.max(...matches.map(match => match.caret.lineIdx));
@@ -2003,7 +2052,7 @@ function Studio() {
     inPlaceLiveRef.current = { file: draft.anchor.file, span: draft.span, sha: draft.sha, tex };
     // The editor drops its optimistic echo for painted edits in this same render as the canvas paint.
     setInPlacePara(prev => prev?.id === draft.id ? { ...prev, anchor: draft.anchor, turboCaret: draft.caret,
-      turboPainted: edits, ...(closest ? { turboGeometry: edits } : {}) } : prev);
+      turboPainted: edits, ...(lines ? { turboGeometry: edits } : {}) } : prev);
   }
 
   /** The edited paragraph plus padding, once the page shows a Turbo frame that a strip can update. */
@@ -2042,11 +2091,17 @@ function Studio() {
         const frame = await requestTurbo(document, page, draft.anchor.file, sha,
           { byte_offset: draft.byteStart, delete_len: 0, insert_text: "", ...(flush && { flush_source: true }) }, "settle");
         if (frame.ok && flush) draft.flushedEdits = edits;
-        if (frame.ok && await presentTurbo(document, page, seq, frame, () => refreshTurboCaret(draft, frame.text_lines, tex, edits))) {
+        const shown = frame.ok && await presentTurbo(document, page, seq, frame,
+          () => refreshTurboCaret(draft, frame.text_lines, tex, edits));
+        if (shown && frame.text_lines) {
           draft.unsettled = false;
+          draft.settleRetried = false;
         } else if (!draft.settleRetried && draft.edits === edits) {
           draft.settleRetried = true;
           scheduleTurboSettle(draft);
+        } else if (draft.edits === edits && turboDraft.current === draft) {
+          // The source edit already succeeded. Release the editor even if fresh geometry is unavailable.
+          setInPlacePara(prev => prev?.id === draft.id ? { ...prev, turboPainted: edits, turboGeometry: edits } : prev);
         }
       } finally {
         draft.settling = false;
@@ -2068,9 +2123,9 @@ function Studio() {
           const tex = draft.desired;
           const edit = turboByteDelta(draft.sent, tex, draft.byteStart);
           const mode = draft.discrete ? "edit" : "typing";
+          draft.discrete = false;
           const frame = await requestTurbo(draft.document, draft.page, file, draft.sha, edit, mode,
             mode === "typing" ? turboTypingBand(draft) : undefined);
-          draft.discrete = false;
           if (frame.ok) draft.unsettled = !frame.text_lines || !!frame.band_bp || (frame.dpi ?? TURBO_SETTLE_DPI) < TURBO_SETTLE_DPI;
           if (frame.ok || frame.edit_applied) {
             draft.sent = tex;
@@ -2101,7 +2156,13 @@ function Studio() {
       if (!draft.failed && draft.preview && draft.preview.tex === draft.desired) {
         const { tex, frame } = draft.preview;
         const { edits } = draft;
-        presentTurbo(draft.document, draft.page, draft.seq, frame, () => refreshTurboCaret(draft, frame.text_lines, tex, edits));
+        const shown = await presentTurbo(draft.document, draft.page, draft.seq, frame,
+          () => refreshTurboCaret(draft, frame.text_lines, tex, edits));
+        if (!shown && draft.paragraphBreak && draft.edits === edits) {
+          draft.unsettled = true;
+          scheduleTurboSettle(draft);
+        }
+        if (frame.invalidate_after_page != null) void refreshPagesAfter(draft.document, frame.invalidate_after_page, file);
       } else if (draft.visualTex === draft.desired) {
         refreshTurboCaret(draft, draft.anchor.pdf_lines, draft.desired, draft.edits);
       } else if (turboPageSeq.current.get(turboPageKey(draft.document, draft.page)) === draft.seq) {
@@ -2129,9 +2190,15 @@ function Studio() {
     if (historyPending.current) return true;
     const draft = turboDraft.current;
     if (!draft || draft.id !== id || draft.failed) return true;
+    if (grounded) {
+      lookupSeq.current++;
+      setGrounded(undefined);
+    }
     if (!sameCaret(caret, draft.caret)) moveStageA(draft, caret);
     const cursor = draft.cursor;
-    const edit = cursor && turboProseDelta(draft.desired, cursor, action, draft.anchor.line_ending);
+    const tail = action.type === "paragraph" ? draft.anchor.paragraph_break_tail : undefined;
+    if (action.type === "paragraph" && (draft.anchor.block_kind ?? "prose") !== "prose" && tail === undefined) return true;
+    const edit = cursor && turboProseDelta(draft.desired, cursor, action, draft.anchor.line_ending, tail);
     if (!edit) {
       if (!cursor) setFeedback({ text: t("此处无法安全定位到源码，请使用原文窗口。"), warning: true });
       return true;
@@ -2139,6 +2206,14 @@ function Studio() {
     draft.cursor = edit.cursor;
     draft.caret = caret;
     if (edit.tex === draft.desired) return true;
+    if (action.type === "paragraph") {
+      if (tail) {
+        draft.sent += tail;
+        draft.span = [draft.span[0], draft.span[1] + Array.from(tail).length];
+      }
+      draft.discrete = true;
+      draft.paragraphBreak = { scoped: tail !== undefined };
+    }
     draft.desired = edit.tex;
     draft.edits = ++turboEditOrdinal.current;
     draft.seq = markTurboEdit(draft.document, draft.page);
@@ -2860,6 +2935,8 @@ function Studio() {
 
   function handleClickProse(info: { page: number; x_bp: number; y_bp: number; clicked_word: string; clientX?: number; clientY?: number }) {
     if (!doc?.build_id || working) return;
+    lookupSeq.current++;
+    setGrounded(undefined);
     const draft = turboDraft.current;
     if (draft?.page === info.page && info.clicked_word && !/\$|\\\(/.test(draft.desired) &&
         proseEditor.current?.move(info.x_bp, info.y_bp)) return;
@@ -2867,9 +2944,7 @@ function Studio() {
     setCtxMenu(undefined);
     setInsertPopup(undefined);
     setActiveRemark(undefined);
-    setGrounded(undefined);
     setSelectedFigureId(undefined);
-    lookupSeq.current++;
     closePdfEditor();
     const reqId = inPlaceSeq.current;
     void resolveParagraph(doc.tex_path, doc.build_id, info).then(anchor => {
@@ -3537,7 +3612,7 @@ className="agent-queue-panel flex shrink-0 flex-col overflow-hidden bg-card"
               <div className="min-h-0 flex-1 space-y-2 overflow-auto p-3">
                 {!pending.length && <p className="py-4 text-center text-xs text-muted-foreground">{t("在 PDF 中选择文字或框选区域，即可添加批注。")}</p>}
                 {pending.map(entry => (
-                  <Card key={entry.id}>
+                  <Card key={entry.id} id={`queue-note-${entry.id}`} tabIndex={-1} className="focus:ring-2 focus:ring-brand">
                     <CardContent className="space-y-2 p-3">
                       <div className="flex items-center justify-between gap-2">
                         <Badge variant="accent" className="tabular-nums">
@@ -3832,18 +3907,12 @@ className="agent-queue-panel flex shrink-0 flex-col overflow-hidden bg-card"
                 inWindow={pageDistance <= 2} isCurrent={pageDistance === 0} pageDistance={pageDistance}
                 matches={searchOverlays.get(target) ?? []}
                 activeMatch={activeMatch?.page === target ? activeMatch.rects : undefined}
-                annotations={pageAnnotations.flatMap(entry => entry.rects_bp ?? [])}
-                onPaperClick={(x, y) => {
+                annotations={pageAnnotations}
+                onAnnotationClick={openQueuedAnnotation}
+                onPaperClick={() => {
                   lookupSeq.current++;
                   setGrounded(undefined);
                   closePdfEditor();
-                  const entry = pageAnnotations.find(note => note.rects_bp?.some(([a, b, w, h]) => x >= a && x <= a + w && y >= b && y <= b + h));
-                  if (entry) {
-                    setTab("annotations");
-                    setDrawer(true);
-                    highlight(doc.build_id!, target, entry.rects_bp ?? []);
-                    requestAnimationFrame(() => document.getElementById(`note-${entry.id}`)?.focus());
-                  }
                 }}
                 remarks={pageRemarks}
                 activeRemarkId={pageActiveRemark?.id}

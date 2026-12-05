@@ -3115,6 +3115,22 @@ _LABEL_RUN_RE = re.compile(r"(?:[ \t]*\\label\s*\{[^{}]*\})+")
 _LABEL_TAIL_RE = re.compile(r"(?:[ \t]*\\label\s*\{[^{}]*\})+[ \t]*$")
 
 
+def _scoped_paragraph_break_tail(source, body_end):
+    """Return the source between the trimmed command body and a safe break after its labels."""
+    closing = re.match(r"[ \t\r\n]*\}", source[body_end:])
+    if closing is None:
+        return None
+    end = body_end + closing.end()
+    labels = re.match(r"(?:[ \t]*(?:(?:%[^\r\n]*)?\r?\n[ \t]*)?\\label[ \t]*\{[^{}\r\n]*\})+",
+                      source[end:])
+    if labels:
+        end += labels.end()
+    comment = re.match(r"[ \t]*%[^\r\n]*", source[end:])
+    if comment:
+        end += comment.end()
+    return source[body_end:end]
+
+
 def _attached_label(source, start, end, heading_last=None):
     """Return the \\label{...} run attached to a heading or a plain-prose heading candidate.
 
@@ -4938,6 +4954,8 @@ def resolve_paragraph_edit_anchor(
     caret_text_offset = max(0, min(max_editable_len, caret_text_offset))
 
     style_ctx = _detect_style_context(full_text, span_start, span_end)
+    break_tail = (_scoped_paragraph_break_tail(full_text, span_end)
+                  if block_kind in ("heading", "caption", "title", "metadata") else None)
     return {
         "direct_editable": True,
         "direct_edit_reason": "",
@@ -4946,6 +4964,7 @@ def resolve_paragraph_edit_anchor(
         "edit_span": {"start": span_start, "end": span_end},
         **({"byte_span": utf8_byte_span(full_text, span_start, span_end)} if encoding == "utf-8" else {}),
         **({"line_ending": "\r\n"} if "\r\n" in full_text else {}),
+        **({"paragraph_break_tail": break_tail} if break_tail is not None else {}),
         "phrase_span": [span_start, span_end],
         "tex_snippet": tex_snippet,
         "source_sha256": source_sha256,

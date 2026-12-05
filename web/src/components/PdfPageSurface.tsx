@@ -1,7 +1,7 @@
 // Stock shadcn/ui primitives cannot position a raster, fluid text ribbons, and
 // interactive overlays in the same two-dimensional PDF coordinate system.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
-import type { BBox, Rect, RenderedFigure, RenderedRemark, Selection, Size, Word } from "../lib/contracts";
+import type { Annotation, BBox, Rect, RenderedFigure, RenderedRemark, Selection, Size, Word } from "../lib/contracts";
 import type { Lang } from "../lib/i18n";
 import { rasterBucket, Scheduler, StaleView } from "../lib/scheduler";
 import {
@@ -10,6 +10,7 @@ import {
   compareTextHits,
   extractTextBetweenHits,
   hitTestPageLines,
+  mergeAnnotationLineRects,
   rectBetween,
   type PdfLine,
   type SelectionRibbon,
@@ -47,7 +48,8 @@ interface Props {
   pageDistance: number;
   matches: Rect[];
   activeMatch?: Rect[];
-  annotations: Rect[];
+  annotations: Annotation[];
+  onAnnotationClick: (entry: Annotation) => void;
   remarks?: RenderedRemark[];
   activeRemarkId?: string;
   figures?: RenderedFigure[];
@@ -274,6 +276,7 @@ export function PdfPageSurface({
   matches,
   activeMatch,
   annotations,
+  onAnnotationClick,
   remarks,
   activeRemarkId,
   figures,
@@ -481,6 +484,10 @@ export function PdfPageSurface({
     }
     return [buildPageLines(visibleWords.filter(w => !margin.has(w))), margin];
   }, [shouldRender, visibleWords, size[0]]);
+  const annotationBands = useMemo(() => annotations.map((entry, index) => ({
+    entry, index, box: !!entry.crop_box_bp,
+    rects: entry.crop_box_bp ? [entry.crop_box_bp] : mergeAnnotationLineRects(entry.rects_bp ?? [], marginNumbers),
+  })), [annotations, marginNumbers]);
   const linesRef = useRef(lines);
   useLayoutEffect(() => { linesRef.current = lines; }, [lines]);
 
@@ -841,7 +848,20 @@ export function PdfPageSurface({
       </div>}
       {matches.map((rect, i) => <div key={i} className="pointer-events-none absolute bg-brand/22" style={position(rect, size)} />)}
       {activeMatch?.map((rect, i) => <div key={i} aria-hidden className="pointer-events-none absolute rounded-[2px] bg-brand/35 ring-1 ring-brand" style={position(rect, size)} />)}
-      {annotations.map((rect, i) => <div key={i} className="pointer-events-none absolute border-b-2 border-brand/65" style={position(rect, size)} />)}
+      {annotationBands.map(({ entry, index, box, rects }) => rects.map((rect, line) => (
+        <button key={`${entry.id}:${line}`} type="button" data-pdf-control="" data-annotation-id={entry.id}
+          data-annotation-overlay={box ? "box" : "text"}
+          aria-label={`${lang === "en" ? "Open annotation" : "打开批注"} #${index + 1}`}
+          className={`absolute z-10 cursor-pointer p-0 hover:bg-brand/24 focus-visible:outline-2 focus-visible:outline-brand ${
+            box ? "rounded-[4px] border-[1.5px] border-dashed border-brand/80 bg-brand/10" :
+              "rounded-[2px] bg-brand/16 border-b border-brand/70"
+          } ${altHeld || !interactive ? "pointer-events-none" : ""}`}
+          disabled={!interactive} style={position(rect, size)} onClick={() => onAnnotationClick(entry)}>
+          {box && <span className="pointer-events-none absolute -top-2 right-1 rounded bg-brand-soft px-1 text-[10px] text-brand">
+            #{index + 1}
+          </span>}
+        </button>
+      )))}
       {!!remarks?.length && (
         <svg
           viewBox={`0 0 ${size[0]} ${size[1]}`}

@@ -296,6 +296,11 @@ _STRUCTURE_TOKEN_RE = re.compile(
     r"|\\begin\s*\{(?:figure|table|equation|align|gather|multline|eqnarray|flalign|enumerate|itemize|appendix)\*?\}"
     r"|\$\$|\\\[|\\ref(?![A-Za-z@])|\\eqref(?![A-Za-z@])"
 )
+_PARAGRAPH_BREAK_RE = re.compile(r"\n(?=[ \t]*\r?\n)")
+
+
+def _paragraph_break_count(source):
+    return len(_PARAGRAPH_BREAK_RE.findall(source))
 
 
 def structural_flags(changes, page):
@@ -307,7 +312,9 @@ def structural_flags(changes, page):
     def signature(raw):
         text = raw.decode("utf-8", errors="ignore") if isinstance(raw, (bytes, bytearray)) else str(raw)
         counts = {}
-        for match in _STRUCTURE_TOKEN_RE.finditer(_strip_tex_comments_for_signature(text)):
+        uncommented = _strip_tex_comments_for_signature(text)
+        counts["paragraph breaks"] = _paragraph_break_count(text)
+        for match in _STRUCTURE_TOKEN_RE.finditer(uncommented):
             counts[match.group(0)] = counts.get(match.group(0), 0) + 1
         return counts
 
@@ -1018,7 +1025,9 @@ class Studio:
                 try:
                     frame = self._render_turbo_frame(main, session, page, dpi, started, build_id)
                     restored = next(iter(changes.values()))[2]
-                    return {**frame, "source_sha256": hashlib.sha256(restored).hexdigest()}
+                    return {**frame, "source_sha256": hashlib.sha256(restored).hexdigest(),
+                            **structural_flags({path: (current, target)
+                                                for path, (_, current, target) in changes.items()}, page)}
                 except TurboError:
                     self._flush_turbo_writes(main)
         if mode == "diff" and record.old_target:
@@ -1106,6 +1115,10 @@ class Studio:
                     if needs_package:
                         preamble = main_disk, main_live
                 updated = session.apply_change(rel, byte_offset, delete_len, insert_text)
+                paragraph_layout = (_paragraph_break_count(live.decode("utf-8")) !=
+                                    _paragraph_break_count(updated.decode("utf-8")))
+                if paragraph_layout:
+                    dpi, include_text, clip_band_bp = 144, True, None
                 changes = {path: (live, updated)}
                 if preamble is not None:
                     main_disk, main_live = preamble
@@ -1122,7 +1135,7 @@ class Studio:
                     changes[path] = (live, updated)
                     if main != path and preamble is not None:
                         self._queue_turbo_write(main, main, main_disk, main_updated)
-                    self._record_edit(main, changes, page, typing=typing)
+                    self._record_edit(main, changes, page, typing=typing and not _PARAGRAPH_BREAK_RE.search(insert_text))
                     self._queue_turbo_write(main, path, current, updated)
                     if not any(write.main == main for write in self._turbo_writes.values()):
                         # An edit burst can end at the already compiled disk contents.
@@ -2252,7 +2265,11 @@ class Studio:
             entries = self.annotations.apply(action, path, annotation, annotation_id)
             if action != "list":
                 self.seq += 1
-            snapshot = self.snapshot_for(path, self.mode if path == self.active else "normal")
+            mode = self.mode if path == self.active else "normal"
+            record = self.documents.get(path)
+            notes = self.snapshot_for(path, "notes") if (
+                mode == "normal" and record and record.show_remarks and not record.turbo_remarks) else None
+            snapshot = notes or self.snapshot_for(path, mode)
         return "Annotations", {"annotations": self.annotations.project(entries, snapshot)}
 
     @tool("latex_get_proofread_chunks", "Read uncached manuscript prose chunks",

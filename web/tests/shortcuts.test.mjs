@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { searchPage } from "../src/lib/selection.ts";
+import { mergeAnnotationLineRects, searchPage } from "../src/lib/selection.ts";
 import { getShortcut, headingConflict, headingLevels, shortcutGroups } from "../src/lib/shortcuts.ts";
 
 test("every advertised shortcut resolves with Ctrl and Cmd", () => {
@@ -49,4 +49,10 @@ test("PDF search yields precise rectangles across adjacent text-layer lines", ()
   ];
   assert.deepEqual(searchPage(words, "alpha"), [[[10, 20, 30, 10]], [[65, 40, 30, 10]]]);
   assert.deepEqual(searchPage(words, "ha be"), [[[28, 20, 12, 10], [10, 40, 25, 10]]]);
+});
+
+test("annotation bands join word gaps across each line and omit margin numbers", () => {
+  const rects = [[77, 84, 25, 11], [12, 58, 10, 10], [62, 61, 25, 10], [40, 59, 17, 12], [40, 83, 22, 12]];
+  const marginNumbers = new Set([[12, 58, 22, 68, "21"]]);
+  assert.deepEqual(mergeAnnotationLineRects(rects, marginNumbers), [[40, 59, 47, 12], [40, 83, 62, 12]]);
 });

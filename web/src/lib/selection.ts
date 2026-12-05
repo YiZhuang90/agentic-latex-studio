@@ -377,3 +377,22 @@ export function buildSelectionRibbons(
   }
   return ribbons;
 }
+
+export function mergeAnnotationLineRects(rects: Rect[], marginNumbers: ReadonlySet<Word>): Rect[] {
+  const margin = Array.from(marginNumbers);
+  const valid = rects.filter(([x, y, w, h]) => [x, y, w, h].every(Number.isFinite) && w > 0 && h > 0 &&
+    !margin.some(([mx, my, mr, mb]) => Math.abs(x - mx) <= 2 && Math.abs(y - my) <= 4 &&
+      Math.abs(x + w - mr) <= 2 && Math.abs(y + h - mb) <= 4));
+  const rows: { first: Rect; band: Rect }[] = [];
+  for (const rect of valid.sort((a, b) => a[1] - b[1] || a[0] - b[0])) {
+    const [x, y, w, h] = rect;
+    const row = rows.find(({ first: [, top, , height] }) =>
+      Math.abs(top - y) <= 4 || Math.min(top + height, y + h) - Math.max(top, y) >= 0.45 * Math.min(height, h));
+    if (row) {
+      const [left, top, width, height] = row.band;
+      const start = Math.min(x, left);
+      row.band = [start, top, Math.max(x + w, left + width) - start, Math.max(y + h, top + height) - top];
+    } else rows.push({ first: rect, band: rect });
+  }
+  return rows.map(({ band }) => band);
+}

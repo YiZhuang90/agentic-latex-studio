@@ -67,7 +67,8 @@ after(async () => {
 // `turbo` serves frames that the test releases one at a time. `paragraph` resolves direct-edit clicks.
 function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45, 88, 58], paragraph, words, field,
                    actionFrames = false, existingAnnotations = [], reviewAnnotations, insertAnchor, heading, figures, documentClass,
-                   message = false, diagnostics = null, fixDiagnostics, initialAvailability = turbo, deferFigureEdit = false }) {
+                   message = false, diagnostics = null, fixDiagnostics, initialAvailability = turbo, deferFigureEdit = false,
+                   undoFrame, syncRects }) {
   let seq = 1;
   let mode = "normal";
   let word = "Sample";
@@ -80,6 +81,7 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
   const insertLookups = [];
   const insertions = [];
   const turboRequests = [];
+  const historyRequests = [];
   const unexpected = [];
   const lookups = [];
   const annotations = [];
@@ -170,6 +172,10 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
               skipped_count: imported ? 0 : reviewAnnotations.length });
           }
           if (args.action === "turbo_prepare") return ok({ turbo_available: health.turbo_available, turbo_active: health.turbo_available });
+          if (args.action === "undo" && undoFrame) {
+            historyRequests.push(args);
+            return ok({ ...actionFrame(args), ...undoFrame() });
+          }
           if (args.action === "turbo_edit_frame" && turbo) {
             return new Promise(resolve => turboRequests.push({ args, release: frame => resolve(ok({
               ok: true, turbo: true, page: args.page, png_b64: pixel.split(",")[1], page_count: 1, band_bp: null,
@@ -209,6 +215,7 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
           return ok({
             build_id: buildId(), file: texPath, direct_editable: true, source_sha256: "fixture-sha",
             edit_span: [0, word.length], tex_snippet: word, selected_text: word,
+            ...(syncRects && { rects_bp: syncRects }),
             ...(args.semantic_field && field),
             ...(typeof heading === "function" ? heading(directEdits) : heading),
           });
@@ -242,7 +249,7 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
     return error(`Unexpected mock request: ${label}`);
   }
 
-  return { reply, directEdits, insertLookups, insertions, turboRequests, unexpected, lookups, annotations, annotationMutations,
+  return { reply, directEdits, insertLookups, insertions, turboRequests, historyRequests, unexpected, lookups, annotations, annotationMutations,
     remarkActions, messages, messageMetadata, figureEdits, pdfImports, exports, healthChecks, flushes, compiles,
     setHealth: next => { health = next; }, finishFigureEdit: () => finishFigureEdit() };
 }
@@ -519,7 +526,9 @@ test("modeless text and box drags expand their AI composer on demand", async () 
     }
     await page.mouse.click(...point(37, 76));
     await page.mouse.click(...point(65, 156));
-    await app.getByRole("button", { name: "Saved annotation" }).waitFor();
+    const queue = app.getByRole("complementary", { name: "待发送给 Agent" });
+    await queue.waitFor();
+    assert.equal(await queue.getByRole("textbox", { name: "修改要求" }).inputValue(), "Saved annotation");
     assert.equal(await composer.count(), 0);
     assert.equal(mock.lookups.length, 6);
   });
@@ -1578,6 +1587,99 @@ const selectionHighlight = "[data-pdf-selection]";
 const metric = text => stageAParagraph({ tex: text, box: sampleBox }).pdf_lines[0];
 const caretTargetX = locator => locator.evaluate(node => new DOMMatrix(node.style.transform).m41);
 
+test("plain Enter splits Stage A prose in a full Turbo frame and Ctrl+Z rejoins it in one step", async () => {
+  const original = "Puffs are triggered one at a time.";
+  const splitAt = original.indexOf("triggered");
+  const top = original.slice(0, splitAt).trimEnd();
+  const bottom = original.slice(splitAt);
+  const base = stageAParagraph({ tex: original, box: sampleBox });
+  const paragraph = { ...base, block_kind: "prose", clicked_char_in_line: splitAt };
+  const second = stageAParagraph({ tex: bottom, box: [52, 69, 150, 82] }).pdf_lines[0];
+  let source = original;
+  await withStudio({ apiVersion: 4, turbo: true, paragraph, undoFrame: () => {
+    source = original;
+    return { text_lines: base.pdf_lines, structural_change: true, invalidate_after_page: 1 };
+  } }, async ({ page, app, mock }) => {
+    await page.mouse.click(...(await pagePoint(app))(65, 51));
+    const input = app.locator(stageA);
+    const caret = app.locator(visualCaret);
+    await input.waitFor({ state: "attached" });
+    for (const modifier of ["Shift", "Control", "Alt", "Meta"]) await page.keyboard.press(modifier + "+Enter");
+    await input.dispatchEvent("keydown", { key: "Enter", isComposing: true, bubbles: true });
+    assert.equal(mock.turboRequests.length, 0);
+    await page.keyboard.press("Enter");
+    await waitUntil(() => mock.turboRequests.length === 1, "paragraph edit");
+    const { args, release } = mock.turboRequests[0];
+    assert.equal(args.insert_text, "\n\n");
+    assert.equal(args.byte_offset, base.byte_span[0] + splitAt);
+    assert.equal(args.delete_len, 0);
+    assert.equal(args.include_text, true);
+    assert.equal(args.dpi, 144);
+    assert.equal(args.typing, false);
+    assert.equal(args.clip_band_bp, undefined);
+    source = source.slice(0, splitAt) + args.insert_text + source.slice(splitAt);
+    assert.equal(source, "Puffs are \n\ntriggered one at a time.");
+    const before = await caret.evaluate(node => new DOMMatrix(node.style.transform).m42);
+    release({ text_lines: [metric(top), second], structural_change: true, invalidate_after_page: 1 });
+    await app.locator("canvas[data-turbo-strips]").waitFor();
+    await waitUntil(async () => await caret.getAttribute("data-stage-a-char") === "0", "first glyph of the second paragraph");
+    assert.ok(await caret.evaluate(node => new DOMMatrix(node.style.transform).m42) > before);
+    assert.equal(await input.evaluate(node => node === node.ownerDocument.activeElement), true);
+    const scale = (await app.locator("[data-page]").boundingBox()).width / 300;
+    assert.ok(Math.abs(await caretTargetX(caret) - (second.x0_bp * scale - 1)) < .5);
+    await page.keyboard.press("Control+z");
+    await waitUntil(() => mock.historyRequests.length === 1, "one undo request");
+    assert.equal(source, original);
+    assert.equal(mock.directEdits.length, 0);
+  });
+});
+
+test("Enter inside a heading is ignored until its end, then typing starts after the attached label", async () => {
+  const heading = "Measured lifetimes";
+  const tail = "}\\label{sec:lifetimes}";
+  const paragraph = { ...stageAParagraph({ tex: heading, box: sampleBox }),
+    block_kind: "heading", paragraph_break_tail: tail, line_ending: "\r\n", clicked_char_in_line: 4 };
+  await withStudio({ apiVersion: 4, turbo: true, paragraph }, async ({ page, app, mock }) => {
+    await page.mouse.click(...(await pagePoint(app))(65, 51));
+    await app.locator(stageA).waitFor({ state: "attached" });
+    await page.keyboard.press("Enter");
+    assert.equal(mock.turboRequests.length, 0);
+    await page.keyboard.press("End");
+    await page.keyboard.press("Enter");
+    await waitUntil(() => mock.turboRequests.length === 1, "break after heading");
+    const { args, release } = mock.turboRequests[0];
+    const afterLabel = paragraph.byte_span[1] + tail.length;
+    assert.deepEqual([args.byte_offset, args.insert_text, args.include_text], [afterLabel, "\r\n\r\n", true]);
+    await page.keyboard.press("x");
+    assert.equal(mock.turboRequests.length, 1);
+    release({ text_lines: paragraph.pdf_lines, structural_change: true, invalidate_after_page: 1 });
+    await waitUntil(() => mock.turboRequests.length === 2, "queued character after heading break");
+    assert.deepEqual([mock.turboRequests[1].args.byte_offset, mock.turboRequests[1].args.insert_text], [afterLabel + 4, "x"]);
+    mock.turboRequests[1].release({ text_lines: [metric("x")] });
+  });
+});
+
+test("a stalled Turbo echo stops covering the PDF and a settled or blurred editor leaves no dotted ink", async () => {
+  const paragraph = stageAParagraph({ tex: "Sample", box: sampleBox });
+  await withStudio({ apiVersion: 3, turbo: true, paragraph }, async ({ page, app, mock }) => {
+    await page.mouse.click(...(await pagePoint(app))(85, 51));
+    await app.locator(stageA).waitFor({ state: "attached" });
+    await page.keyboard.press("x");
+    const echo = app.locator(echoStrip);
+    await echo.locator('text[style*="dotted"]').waitFor();
+    await echo.waitFor({ state: "detached" });
+    mock.turboRequests[0].release({});
+    await waitUntil(() => mock.turboRequests.length === 2, "text geometry after a slow edit");
+    mock.turboRequests[1].release({ text_lines: [metric("Samplex")] });
+    await waitUntil(async () => await app.locator(visualCaret).getAttribute("data-stage-a-char") === "7", "settled x");
+    await page.keyboard.press("y");
+    await echo.locator('text[style*="dotted"]').waitFor();
+    await app.locator("[data-page]").focus();
+    await echo.waitFor({ state: "detached" });
+    mock.turboRequests[2].release({ text_lines: [metric("Samplexy")] });
+  });
+});
+
 for (const [label, original, index, typed] of [
   ["line end", "Sample", 6, "speed"],
   ["before punctuation", "Sample, again", 6, "speed"],
@@ -1866,6 +1968,69 @@ test("the Agent Queue skips flight with reduced motion and imports PDF notes int
   });
 });
 
+test("saved text and box annotations stay above the live Turbo canvas and focus their queue cards", async () => {
+  const words = [[13, 45, 24, 58, "42"], [55, 45, 86, 58, "Puffs"], [92, 46, 111, 58, "are"],
+    [119, 44, 165, 58, "triggered"], [55, 62, 73, 75, "one"], [79, 62, 88, 75, "at"],
+    [94, 62, 100, 75, "a"], [106, 62, 130, 75, "time"]];
+  const syncRects = words.map(([x, y, x1, y1]) => [x, y, x1 - x, y1 - y]);
+  const existingAnnotations = [{ id: "box-only", page: 1, build_id: "build-1", status: "open",
+    crop_box_bp: [181, 95, 42, 32] }];
+  const spare = [55, 150, 95, 163];
+  const paragraph = stageAParagraph({ tex: "Spare", box: spare });
+  await withStudio({ apiVersion: 4, words: [...words, [...spare, "Spare"]], syncRects,
+    existingAnnotations, turbo: true, paragraph }, async ({ page, app, mock }) => {
+    const point = await pagePoint(app);
+    await app.locator("[data-page] canvas").first().waitFor();
+    await app.locator('[data-annotation-id="box-only"][data-annotation-overlay="box"]').waitFor();
+    const tray = app.locator("[data-agent-tray-btn]");
+    for (const [i, [start, end, note]] of [
+      [[56, 51], [129, 68], "Review trigger timing"],
+      [[45, 92], [122, 124], "Review the box"],
+    ].entries()) {
+      await page.mouse.move(...point(...start));
+      await page.mouse.down();
+      await page.mouse.move(...point(...end), { steps: 6 });
+      await page.mouse.up();
+      await app.getByRole("button", { name: "发给 AI" }).click();
+      await app.locator("#annotation").fill(note);
+      await app.getByRole("button", { name: "加入批注" }).click();
+      await tray.locator("[data-jar-firefly]").nth(i + 1).waitFor();
+      assert.equal(await app.locator(selectionHighlight).count(), 0);
+    }
+    assert.match(mock.annotations[0].selected_text, /Puffs are triggered\s+one at a time/);
+    assert.deepEqual(mock.annotations[0].rects_bp, syncRects);
+    assert.ok(mock.annotations[1].crop_box_bp);
+
+    await page.mouse.click(...point(82, 156));
+    await app.locator(stageA).waitFor({ state: "attached" });
+    await page.keyboard.press(".");
+    await waitUntil(() => mock.turboRequests.length === 1, "live frame under annotations");
+    mock.turboRequests[0].release({});
+    await app.locator("canvas[data-turbo-strips]").waitFor();
+    const text = app.locator('[data-annotation-overlay="text"]');
+    const box = app.locator('[data-annotation-id="added-2"][data-annotation-overlay="box"]');
+    assert.equal(await text.count(), 2);
+    for (const [i, [left, right]] of [[55, 165], [55, 130]].entries()) {
+      const bounds = await text.nth(i).boundingBox();
+      assert.ok(Math.abs(bounds.x - point(left, 0)[0]) < 1);
+      assert.ok(Math.abs(bounds.x + bounds.width - point(right, 0)[0]) < 1);
+      assert.equal(await text.nth(i).evaluate(node => node.ownerDocument.elementFromPoint(
+        node.getBoundingClientRect().x + node.offsetWidth / 2, node.getBoundingClientRect().y + node.offsetHeight / 2
+      ) === node), true);
+    }
+    assert.equal(await box.evaluate(node => getComputedStyle(node).borderTopStyle), "dashed");
+    assert.equal(await box.textContent(), "#3");
+    const drawer = app.getByRole("complementary", { name: "待发送给 Agent" });
+    for (const [i, overlay] of [text.first(), box].entries()) {
+      await overlay.click();
+      await drawer.waitFor();
+      const item = drawer.locator(`#queue-note-added-${i + 1}`);
+      await waitUntil(() => item.evaluate(node => node === node.ownerDocument.activeElement), "focused annotation");
+      await drawer.getByRole("button", { name: "关闭", exact: true }).click();
+    }
+  });
+});
+
 test("AI Fix sends the cited compile error to a new Flash background conversation", async () => {
   const first_error = { file: texPath, line: 12, message: "Missing $ inserted" };
   const diagnostics = { first_error, errors: [first_error], error_count: 1, warnings_count: 0,
@@ -2033,6 +2198,12 @@ for (const [kind, selected, tex, words, rects, point] of [
       assert.deepEqual(mock.annotations[0].rects_bp, rects);
 
       await app.locator("[data-agent-tray-badge]").filter({ hasText: /^1$/ }).waitFor();
+      assert.equal(await app.locator(selectionHighlight).count(), 0);
+      await app.locator('[data-annotation-overlay="text"]').first().click();
+      const queue = app.getByRole("complementary", { name: "待发送给 Agent" });
+      await queue.getByRole("button", { name: "移除" }).click();
+      await app.locator('[data-annotation-overlay="text"]').first().waitFor({ state: "detached" });
+      await queue.getByRole("button", { name: "关闭", exact: true }).click();
       await page.mouse.dblclick(...(await pagePoint(app))(...point));
       await waitUntil(() => mock.lookups.filter(request => request.semantic_field).length === 2, "direct field lookup");
       await app.locator(`[data-pdf-selection="${kind}"]`).first().waitFor();

@@ -142,13 +142,27 @@ class Annotations:
             file = entry.get("tex_file") or entry.get("file")
             line = entry.get("line") or entry.get("line_start")
             search = entry.get("search_text") or entry.get("selected_text")
-            pinned = entry.get("semantic_kind") or entry.get("crop_box_bp") or entry.get("pdf_import_id")
-            if not snapshot or (pinned and entry.get("rects_bp") and entry.get("build_id") == snapshot.build_id):
+            has_geometry = entry.get("rects_bp") or entry.get("crop_box_bp")
+            build = entry.get("build_id")
+            if not snapshot or (has_geometry and build == snapshot.build_id):
                 output.append(entry)
+                continue
+            if not build and has_geometry and entry.get("page") and not entry.get("pdf_import_id"):
+                output.append({**entry, "build_id": snapshot.build_id})
                 continue
             try:
                 focus = snapshot.forward(file, line, search)
             except (OSError, TypeError, ValueError):
                 focus = {"page": None, "rects_bp": [], "resolved_line_range": None}
-            output.append({**entry, **focus, "build_id": snapshot.build_id})
+            if has_geometry and (not focus.get("page") or not focus.get("rects_bp")):
+                output.append(entry)
+                continue
+            projected = {**entry, **focus, "build_id": snapshot.build_id}
+            if entry.get("crop_box_bp") and focus.get("rects_bp"):
+                # On reflow, fit the frame to the relocated source instead of reusing old page coordinates.
+                xs, ys, widths, heights = zip(*focus["rects_bp"])
+                left, top = min(xs), min(ys)
+                projected["crop_box_bp"] = [left, top, max(x + w for x, w in zip(xs, widths)) - left,
+                                            max(y + h for y, h in zip(ys, heights)) - top]
+            output.append(projected)
         return output

@@ -80,6 +80,7 @@ export interface ParagraphEditAnchor extends HeadingContext, MathSource {
   edit_span: [number, number] | { start: number; end: number };
   byte_span?: [number, number];
   line_ending?: "\r\n";
+  paragraph_break_tail?: string;
   tex_snippet: string;
   paragraph_box_bp: BBox;
   pdf_lines?: PdfLineMetric[];
