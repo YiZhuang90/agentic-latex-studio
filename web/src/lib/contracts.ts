@@ -298,6 +298,7 @@ export interface Annotation extends Partial<Anchor>, Partial<Projection> {
   tex_file?: string;
   line?: number;
   comment?: string;
+  note?: string;
   instruction?: string;
   status?: string;
   resolved?: boolean;
@@ -424,6 +425,8 @@ export interface TurboEditFrameResponse {
   dpi?: number;
   /** The [y0, y1] page-point strip in png_b64, or null for a whole page. */
   band_bp?: [number, number] | null;
+  /** The [y0, y1] range covered by partial text_lines. */
+  text_band_bp?: [number, number];
   /** Integer pixel rows [y0, y1] of the strip within the page raster at `dpi`. */
   band_px?: [number, number] | null;
   /** Page raster size [width, height] in pixels at `dpi`. */

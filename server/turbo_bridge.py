@@ -582,16 +582,18 @@ class TurboSession:
             self._tex_stamps[path] = file_stamp(path)
 
     def render_page(self, page_1idx: int, dpi: int = 144, *, include_text: bool = True,
-                    clip_band_bp=None) -> dict:
-        """Render a page, optionally as a horizontal strip and without its text geometry.
+                    clip_band_bp=None, include_band_text: bool = False, clip_band_raster: bool = True) -> dict:
+        """Render a page or strip with optional full-page or band text geometry.
 
         clip_band_bp is (y0, y1) in 72-DPI page points. The result's band_bp names the strip that
-        came back, or is None when the relay returned the whole page.
+        came back, or is None when the relay returned the whole page. Set clip_band_raster=False
+        when building a fresh full-page raster that still needs only band text.
         """
         page = _page_index(page_1idx)
         if type(dpi) is not int or not 1 <= dpi <= 1200:
             raise ValueError("Turbo DPI must be an integer between 1 and 1200")
         command = _command("dump-page", page, dpi, f"{self._remote}/.frame.png")
+        text_band = None
         if clip_band_bp is not None:
             try:
                 y0, y1 = (float(value) for value in clip_band_bp)
@@ -600,7 +602,10 @@ class TurboSession:
             if not (math.isfinite(y0) and math.isfinite(y1) and 0 <= y0 < y1):
                 raise ValueError("Turbo clip band must satisfy 0 <= y0 < y1")
             scale = dpi / 72
-            command = _command("als-band", math.floor(y0 * scale), min(_MAX_INT, math.ceil(y1 * scale))) + command
+            if clip_band_raster:
+                command = _command("als-band", math.floor(y0 * scale), min(_MAX_INT, math.ceil(y1 * scale))) + command
+            if include_band_text:
+                text_band = [y0, y1]
         started = time.perf_counter()
         with self._lock:
             reply, data, band = self._request(command, b"DUMP")
@@ -608,7 +613,7 @@ class TurboSession:
                     or (band is None and int(reply[2]) != len(data))):
                 raise TurboError("TeXpresso returned an invalid PNG frame")
             rendered = time.perf_counter()
-            text = self._page_text(page) if include_text else None
+            text = self._page_text(page) if include_text or text_band is not None else None
         height = band[2] if band else int.from_bytes(data[20:24], "big")
         width = int.from_bytes(data[16:20], "big")
         # band_px / page_px are exact integer pixels at the requested DPI (1:1 blit); band_bp is derived from them.
@@ -617,7 +622,13 @@ class TurboSession:
                  "page_px": [width, int(height)],
                  "page_height_bp": height * 72 / dpi, "render_ms": (rendered - started) * 1000}
         if text is not None:
-            frame.update(lines=text["lines"], text_ms=(time.perf_counter() - rendered) * 1000)
+            lines = text["lines"]
+            if text_band is not None:
+                y0, y1 = frame["band_bp"] or text_band
+                y0, y1 = min(y0, frame["page_height_bp"]), min(y1, frame["page_height_bp"])
+                lines = [line for line in lines if line["y0"] < y1 and line["y1"] > y0] if y0 < y1 else []
+                frame["text_band_bp"] = [y0, y1]
+            frame.update(lines=lines, text_ms=(time.perf_counter() - rendered) * 1000)
         return frame
 
     def render_page_png(self, page_1idx: int, dpi: int = 144) -> tuple[bytes, float]:

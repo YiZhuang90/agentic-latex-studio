@@ -1573,7 +1573,7 @@ test("Turbo typing sends fast band frames, echoes at 0 ms, and settles at 144 DP
       baseline_y_bp: 55, width_bp: 63, char_xs_bp: xs }] });
     await waitUntil(async () => await canvas.getAttribute("data-turbo-strips") === "0", "the full settle repaint");
     const scale = (await app.getByLabel("第 1 页", { exact: true }).boundingBox()).width / 300;
-    await waitUntil(async () => Math.abs(await caretX() - (103 * scale - 1)) < 0.5, "the caret on the real glyph edge");
+    await waitUntil(async () => Math.abs(await caretX() - 103 * scale) < 0.5, "the caret on the real glyph edge");
     assert.equal(await echo.count(), 0);
     assert.equal(mock.turboRequests.length, 3, "no frames after the settle");
   });
@@ -1586,6 +1586,47 @@ const echoStrip = "[data-turbo-echo]";
 const selectionHighlight = "[data-pdf-selection]";
 const metric = text => stageAParagraph({ tex: text, box: sampleBox }).pdf_lines[0];
 const caretTargetX = locator => locator.evaluate(node => new DOMMatrix(node.style.transform).m41);
+
+test("typing test input keeps the painted caret at each Turbo glyph edge before settle", async () => {
+  const original = "Sample";
+  const paragraph = stageAParagraph({ tex: original, box: sampleBox });
+  await withStudio({ apiVersion: 5, turbo: true, paragraph }, async ({ page, app, mock }) => {
+    await page.mouse.click(...(await pagePoint(app))(85, 51));
+    await app.locator(stageA).waitFor({ state: "attached" });
+    const caret = app.locator(visualCaret);
+    const echo = app.locator(echoStrip);
+    const canvas = app.locator("canvas[data-turbo-strips]");
+    const scale = (await app.locator("[data-page='1']").boundingBox()).width / 300;
+    let source = original;
+    for (const [i, char] of Array.from("test input ").entries()) {
+      await page.keyboard.insertText(char);
+      source += char;
+      await waitUntil(() => mock.turboRequests.length === i + 1, `typing frame ${i + 1}`);
+      const request = mock.turboRequests[i];
+      assert.deepEqual([request.args.include_text, request.args.include_band_text, request.args.clip_band_raster],
+        [false, true, i !== 0]);
+      assert.deepEqual(request.args.clip_band_bp, [0, 106]);
+      assert.equal(request.args.insert_text, char);
+      const text = source.trimEnd();
+      const xs = Array.from(text).reduce((edges, glyph) =>
+        [...edges, edges.at(-1) + (glyph === "i" || glyph === "t" ? 4 : 7)], [40]);
+      const right = xs.at(-1) + 0.4;
+      request.release({
+        band_bp: i === 0 ? null : [0, 106], text_band_bp: [0, 106],
+        text_lines: [{ ...metric(text), x1_bp: xs.at(-1), width_bp: xs.at(-1) - xs[0], char_xs_bp: xs,
+          char_rights_bp: [...xs.slice(1, -1), right] }],
+      });
+      await echo.waitFor({ state: "detached" });
+      await waitUntil(async () => await canvas.getAttribute("data-turbo-strips") === String(i), "raster painted");
+      const actual = await caret.evaluate(node => new DOMMatrix(node.ownerDocument.defaultView.getComputedStyle(node).transform).m41);
+      const target = right * scale;
+      assert.ok(Math.abs(await caretTargetX(caret) - target) < 0.02, `caret target for ${JSON.stringify(source)}`);
+      assert.ok(Math.abs(actual - target) < 0.02, `painted caret for ${JSON.stringify(source)}: ${actual} vs ${target}`);
+      assert.equal(await caret.getAttribute("data-stage-a-char"), String(text.length));
+    }
+    assert.equal(mock.turboRequests.length, 11, "all painted geometry came from typing requests");
+  });
+});
 
 test("plain Enter splits Stage A prose in a full Turbo frame and Ctrl+Z rejoins it in one step", async () => {
   const original = "Puffs are triggered one at a time.";
@@ -1626,7 +1667,7 @@ test("plain Enter splits Stage A prose in a full Turbo frame and Ctrl+Z rejoins 
     assert.ok(await caret.evaluate(node => new DOMMatrix(node.style.transform).m42) > before);
     assert.equal(await input.evaluate(node => node === node.ownerDocument.activeElement), true);
     const scale = (await app.locator("[data-page]").boundingBox()).width / 300;
-    assert.ok(Math.abs(await caretTargetX(caret) - (second.x0_bp * scale - 1)) < .5);
+    assert.ok(Math.abs(await caretTargetX(caret) - second.x0_bp * scale) < .5);
     await page.keyboard.press("Control+z");
     await waitUntil(() => mock.historyRequests.length === 1, "one undo request");
     assert.equal(source, original);
@@ -1664,9 +1705,21 @@ test("a stalled Turbo echo stops covering the PDF and a settled or blurred edito
   await withStudio({ apiVersion: 3, turbo: true, paragraph }, async ({ page, app, mock }) => {
     await page.mouse.click(...(await pagePoint(app))(85, 51));
     await app.locator(stageA).waitFor({ state: "attached" });
+    await page.clock.install();
+    await page.clock.pauseAt(new Date(Date.now() + 100));
     await page.keyboard.press("x");
     const echo = app.locator(echoStrip);
-    await echo.locator('text[style*="dotted"]').waitFor();
+    const glyph = echo.locator("text").first();
+    assert.match(await glyph.evaluate(node => getComputedStyle(node).fontFamily), /^"?KaTeX_Main"?[, ]/);
+    assert.equal(await glyph.evaluate(node => node.ownerDocument.fonts.check("12px KaTeX_Main")), true);
+    const dotted = echo.locator('text[style*="dotted"]');
+    await page.clock.runFor(150);
+    assert.equal(await dotted.count(), 0, "typing at 150 ms has no dotted underline");
+    await page.clock.runFor(299);
+    assert.equal(await dotted.count(), 0, "the underline stays hidden through 449 ms");
+    await page.clock.runFor(1);
+    await dotted.waitFor();
+    await page.clock.resume();
     await echo.waitFor({ state: "detached" });
     mock.turboRequests[0].release({});
     await waitUntil(() => mock.turboRequests.length === 2, "text geometry after a slow edit");
@@ -1727,7 +1780,7 @@ for (const [label, original, index, typed] of [
       if (index === original.length) settled.char_xs_bp.pop();
       mock.turboRequests[2].release({ text_lines: [settled] });
       const scale = (await app.locator("[data-page]").boundingBox()).width / 300;
-      await waitUntil(async () => Math.abs(await caretTargetX(caret) - ((40 + 8 * (index + typed.length)) * scale - 1)) < .5,
+      await waitUntil(async () => Math.abs(await caretTargetX(caret) - (40 + 8 * (index + typed.length)) * scale) < .5,
         "settled caret at the trailing edge of d");
       assert.equal(await caret.getAttribute("data-stage-a-char"), String(index + typed.length));
       assert.equal(mock.directEdits.length, 0);
@@ -1974,14 +2027,19 @@ test("saved text and box annotations stay above the live Turbo canvas and focus 
     [94, 62, 100, 75, "a"], [106, 62, 130, 75, "time"]];
   const syncRects = words.map(([x, y, x1, y1]) => [x, y, x1 - x, y1 - y]);
   const existingAnnotations = [{ id: "box-only", page: 1, build_id: "build-1", status: "open",
-    crop_box_bp: [181, 95, 42, 32] }];
+    crop_box_bp: [181, 95, 42, 32], author: "Reviewer", pdf_subtype: "Square", note: "Check the imported region." }];
   const spare = [55, 150, 95, 163];
   const paragraph = stageAParagraph({ tex: "Spare", box: spare });
   await withStudio({ apiVersion: 4, words: [...words, [...spare, "Spare"]], syncRects,
     existingAnnotations, turbo: true, paragraph }, async ({ page, app, mock }) => {
     const point = await pagePoint(app);
     await app.locator("[data-page] canvas").first().waitFor();
-    await app.locator('[data-annotation-id="box-only"][data-annotation-overlay="box"]').waitFor();
+    const imported = app.locator('[data-annotation-id="box-only"][data-annotation-overlay="box"]');
+    await imported.hover();
+    const preview = app.locator("[data-annotation-preview]");
+    await preview.waitFor();
+    assert.equal(await preview.locator("p").textContent(), "Check the imported region.");
+    assert.match(await preview.textContent(), /@Agent #1.*\[PDF · Reviewer · Square\]/s);
     const tray = app.locator("[data-agent-tray-btn]");
     for (const [i, [start, end, note]] of [
       [[56, 51], [129, 68], "Review trigger timing"],
@@ -2012,17 +2070,32 @@ test("saved text and box annotations stay above the live Turbo canvas and focus 
     assert.equal(await text.count(), 2);
     for (const [i, [left, right]] of [[55, 165], [55, 130]].entries()) {
       const bounds = await text.nth(i).boundingBox();
+      assert.match(await text.nth(i).getAttribute("class"), /\bborder-blue-500\/75\b/);
+      assert.match(await text.nth(i).getAttribute("class"), /\bbg-blue-500\/12\b/);
+      assert.equal(await text.nth(i).evaluate(node => getComputedStyle(node).borderTopStyle), "solid");
       assert.ok(Math.abs(bounds.x - point(left, 0)[0]) < 1);
       assert.ok(Math.abs(bounds.x + bounds.width - point(right, 0)[0]) < 1);
       assert.equal(await text.nth(i).evaluate(node => node.ownerDocument.elementFromPoint(
         node.getBoundingClientRect().x + node.offsetWidth / 2, node.getBoundingClientRect().y + node.offsetHeight / 2
       ) === node), true);
     }
+    assert.match(await box.getAttribute("class"), /\bborder-dashed\b/);
+    assert.match(await box.getAttribute("class"), /\bborder-blue-500\/80\b/);
+    assert.match(await box.getAttribute("class"), /\bbg-blue-500\/10\b/);
     assert.equal(await box.evaluate(node => getComputedStyle(node).borderTopStyle), "dashed");
     assert.equal(await box.textContent(), "#3");
     const drawer = app.getByRole("complementary", { name: "待发送给 Agent" });
     for (const [i, overlay] of [text.first(), box].entries()) {
+      await overlay.hover();
+      await preview.waitFor();
+      assert.equal(await preview.locator("p").textContent(), i === 0 ? "Review trigger timing" : "Review the box");
+      assert.match(await preview.textContent(), new RegExp(`@Agent #${i + 2}`));
+      assert.equal(await preview.evaluate(node => getComputedStyle(node).pointerEvents), "none");
+      const bounds = await preview.boundingBox();
+      const { width, height } = page.viewportSize();
+      assert.ok(bounds.x >= 0 && bounds.y >= 0 && bounds.x + bounds.width <= width && bounds.y + bounds.height <= height);
       await overlay.click();
+      await preview.waitFor({ state: "hidden" });
       await drawer.waitFor();
       const item = drawer.locator(`#queue-note-added-${i + 1}`);
       await waitUntil(() => item.evaluate(node => node === node.ownerDocument.activeElement), "focused annotation");

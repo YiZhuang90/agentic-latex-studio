@@ -17,6 +17,7 @@ import {
   type TextHit,
 } from "../lib/selection";
 import { ViewportSafe } from "../lib/safeViewport";
+import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 
 /** A typing frame: a horizontal strip of the page in 72-DPI page points. */
 export type TurboStrip = {
@@ -48,7 +49,7 @@ interface Props {
   pageDistance: number;
   matches: Rect[];
   activeMatch?: Rect[];
-  annotations: Annotation[];
+  annotations: { entry: Annotation; number: number; instruction: string }[];
   onAnnotationClick: (entry: Annotation) => void;
   remarks?: RenderedRemark[];
   activeRemarkId?: string;
@@ -484,8 +485,8 @@ export function PdfPageSurface({
     }
     return [buildPageLines(visibleWords.filter(w => !margin.has(w))), margin];
   }, [shouldRender, visibleWords, size[0]]);
-  const annotationBands = useMemo(() => annotations.map((entry, index) => ({
-    entry, index, box: !!entry.crop_box_bp,
+  const annotationBands = useMemo(() => annotations.map(({ entry, number, instruction }) => ({
+    entry, number, instruction, box: !!entry.crop_box_bp,
     rects: entry.crop_box_bp ? [entry.crop_box_bp] : mergeAnnotationLineRects(entry.rects_bp ?? [], marginNumbers),
   })), [annotations, marginNumbers]);
   const linesRef = useRef(lines);
@@ -848,19 +849,34 @@ export function PdfPageSurface({
       </div>}
       {matches.map((rect, i) => <div key={i} className="pointer-events-none absolute bg-brand/22" style={position(rect, size)} />)}
       {activeMatch?.map((rect, i) => <div key={i} aria-hidden className="pointer-events-none absolute rounded-[2px] bg-brand/35 ring-1 ring-brand" style={position(rect, size)} />)}
-      {annotationBands.map(({ entry, index, box, rects }) => rects.map((rect, line) => (
-        <button key={`${entry.id}:${line}`} type="button" data-pdf-control="" data-annotation-id={entry.id}
-          data-annotation-overlay={box ? "box" : "text"}
-          aria-label={`${lang === "en" ? "Open annotation" : "打开批注"} #${index + 1}`}
-          className={`absolute z-10 cursor-pointer p-0 hover:bg-brand/24 focus-visible:outline-2 focus-visible:outline-brand ${
-            box ? "rounded-[4px] border-[1.5px] border-dashed border-brand/80 bg-brand/10" :
-              "rounded-[2px] bg-brand/16 border-b border-brand/70"
-          } ${altHeld || !interactive ? "pointer-events-none" : ""}`}
-          disabled={!interactive} style={position(rect, size)} onClick={() => onAnnotationClick(entry)}>
-          {box && <span className="pointer-events-none absolute -top-2 right-1 rounded bg-brand-soft px-1 text-[10px] text-brand">
-            #{index + 1}
-          </span>}
-        </button>
+      {annotationBands.map(({ entry, number, instruction, box, rects }) => rects.map((rect, line) => (
+        <Tooltip key={`${entry.id}:${line}`} delayDuration={100}>
+          <TooltipTrigger asChild>
+            <button type="button" data-pdf-control="" data-annotation-id={entry.id}
+              data-annotation-overlay={box ? "box" : "text"}
+              aria-label={`${lang === "en" ? "Open annotation" : "打开批注"} #${number}`}
+              className={`absolute z-10 cursor-pointer p-0 hover:bg-blue-500/24 focus-visible:outline-2 focus-visible:outline-blue-500 ${
+                box ? "rounded-[4px] border-2 border-dashed border-blue-500/80 bg-blue-500/10" :
+                  "rounded-[3px] border border-blue-500/75 bg-blue-500/12"
+              } ${altHeld || !interactive ? "pointer-events-none" : ""}`}
+              disabled={!interactive} style={position(rect, size)} onClick={() => onAnnotationClick(entry)}>
+              {box && <span className="pointer-events-none absolute top-0 left-0 rounded-br bg-blue-600 px-1 text-[10px] text-white">
+                #{number}
+              </span>}
+            </button>
+          </TooltipTrigger>
+          <TooltipContent data-annotation-preview="" side="top" align="start" collisionPadding={8} hideWhenDetached
+            collisionBoundary={viewport.current ?? undefined}
+            className="w-max max-w-[min(22rem,var(--radix-tooltip-content-available-width))] border-blue-500/35 p-2.5">
+            <div className="flex flex-wrap gap-x-2">
+              <span className="font-semibold text-blue-700 dark:text-blue-300">@Agent #{number}</span>
+              {(entry.author || entry.pdf_subtype) && <span className="text-muted-foreground">
+                [{["PDF", entry.author, entry.pdf_subtype].filter(Boolean).join(" · ")}]
+              </span>}
+            </div>
+            {instruction && <p className="mt-1 whitespace-pre-wrap wrap-anywhere">{instruction}</p>}
+          </TooltipContent>
+        </Tooltip>
       )))}
       {!!remarks?.length && (
         <svg

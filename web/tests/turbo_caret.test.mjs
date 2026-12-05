@@ -8,7 +8,7 @@ const { outputFiles: [module] } = await build({
   absWorkingDir: fileURLToPath(new URL("..", import.meta.url)),
   bundle: true, write: false, format: "esm", define: { "process.env.NODE_ENV": '"production"' },
 });
-const { headingEdit, matchTurboProse, reconcileTurboCaret, turboCursorAt, turboProseDelta } =
+const { headingEdit, matchTurboProse, pdfCaretX, reconcileTurboCaret, turboCursorAt, turboProseDelta } =
   await import(`data:text/javascript;base64,${Buffer.from(module.contents).toString("base64")}`);
 
 test("insertion maps to the trailing glyph edge before punctuation and through Unicode", () => {
@@ -33,6 +33,18 @@ test("word boundaries at line wraps retain both visible edges without snapping b
   const matches = matchTurboProse(tex, [{ text: "Sample speed" }, { text: "continues" }]);
   assert.deepEqual(reconcileTurboCaret(matches, turboCursorAt(tex, 12), tex).caret, { lineIdx: 0, charIdx: 12 });
   assert.deepEqual(reconcileTurboCaret(matches, turboCursorAt(tex, 13), tex).caret, { lineIdx: 1, charIdx: 0 });
+});
+
+test("band metrics place the insertion caret at the last glyph edge, including PDF-elided trailing space", () => {
+  const tex = "A test input ";
+  const line = { text: tex.trimEnd(), x0_bp: 40, x1_bp: 88, width_bp: 48,
+    char_xs_bp: [40, 45, 48, 53, 57, 61, 65, 68, 71, 76, 81, 86, 88],
+    char_rights_bp: [45, 48, 53, 57, 61, 65, 68, 71, 76, 81, 86, 89] };
+  const matches = matchTurboProse(tex, [line]);
+  const caret = reconcileTurboCaret(matches, turboCursorAt(tex, tex.length), tex).caret;
+  assert.deepEqual(caret, { lineIdx: 0, charIdx: line.text.length });
+  assert.equal(pdfCaretX(line, caret.charIdx), 89);
+  assert.equal(pdfCaretX({ ...line, char_rights_bp: [46] }, 1), 46);
 });
 
 test("paragraph splitting follows file EOL and aligns both halves of a split word", () => {

@@ -1164,10 +1164,16 @@ export function CrossRefEditor({
 }
 
 const STAGE_A_NAV_KEYS = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"]);
-const ECHO_SERIF = '"Times New Roman", Times, Georgia, serif';
-const ECHO_SANS = 'Arial, Helvetica, "Liberation Sans", sans-serif';
+const ECHO_SERIF = '"KaTeX_Main", "Computer Modern", "Times New Roman", serif';
+const ECHO_PENDING_MS = 450;
 const CARET_GLIDE = "transform 60ms cubic-bezier(0.22, 1, 0.36, 1)";
 let echoMeasure: CanvasRenderingContext2D | null | undefined;
+
+if (typeof document !== "undefined") {
+  for (const style of ["normal 400", "normal 700", "italic 400", "italic 700"]) {
+    void document.fonts.load(`${style} 12px KaTeX_Main`).catch(() => {});
+  }
+}
 
 function measureEcho(text: string, font: string) {
   if (echoMeasure === undefined) echoMeasure = document.createElement("canvas").getContext("2d");
@@ -1178,10 +1184,10 @@ function measureEcho(text: string, font: string) {
 
 type EchoTypeface = { font: string; scale: number; size: number };
 
-/** Pick the serif or sans fallback whose widths best match the line's real glyphs, and calibrate to them. */
+/** Calibrate the bundled Computer Modern face to the line's real advances. */
 function echoTypeface(anchor: ParagraphEditAnchor, line: PdfLineMetric | undefined): EchoTypeface {
   const size = anchor.font_size_bp;
-  const prefix = `${anchor.font_style === "italic" ? "italic " : ""}${anchor.font_weight === "bold" ? 700 : 400} ${size}px `;
+  const font = `${anchor.font_style === "italic" ? "italic " : ""}${anchor.font_weight === "bold" ? 700 : 400} ${size}px ${ECHO_SERIF}`;
   const chars = Array.from(line?.text ?? "");
   const xs = line?.char_xs_bp;
   let ink = "";
@@ -1194,18 +1200,8 @@ function echoTypeface(anchor: ParagraphEditAnchor, line: PdfLineMetric | undefin
       }
     });
   }
-  let best: EchoTypeface = { font: prefix + ECHO_SERIF, scale: 1, size };
-  let bestError = Infinity;
-  for (const family of ink ? [ECHO_SERIF, ECHO_SANS] : []) {
-    const measured = measureEcho(ink, prefix + family);
-    if (!(measured > 0)) continue;
-    const error = Math.abs(Math.log(width / measured));
-    if (error < bestError) {
-      bestError = error;
-      best = { font: prefix + family, scale: Math.min(1.25, Math.max(0.8, width / measured)), size };
-    }
-  }
-  return best;
+  const measured = ink ? measureEcho(ink, font) : 0;
+  return { font, size, scale: measured > 0 ? Math.min(1.25, Math.max(0.8, width / measured)) : 1 };
 }
 
 type EchoOp = { n: number; action: StageAEdit; at: number };
@@ -1229,7 +1225,7 @@ function layoutEcho(ops: EchoOp[], painted: number, line: PdfLineMetric | undefi
       for (const char of Array.from(action.text.replace(/[\r\n]+/g, " "))) {
         const measured = measureEcho(char, typeface.font);
         const width = (measured >= 0 ? measured : typeface.size * 0.5) * typeface.scale;
-        typed.push({ x, width, text: char, pending: n > painted && now - at >= 80 });
+        typed.push({ x, width, text: char, pending: n > painted && now - at >= ECHO_PENDING_MS });
         x += width;
       }
     } else if (action.type === "backspace") {
@@ -1270,6 +1266,16 @@ export function medianProseHeight(lines: PdfLineMetric[], fallback: number) {
   return heights.length ? (heights[middle] + heights[Math.floor((heights.length - 1) / 2)]) / 2 : fallback;
 }
 
+export function pdfCaretX(line: PdfLineMetric, charIdx: number): number {
+  const length = Array.from(line.text).length;
+  const xs = line.char_xs_bp;
+  if (charIdx >= length) return Math.max(line.x1_bp, xs?.[charIdx] ?? line.x1_bp,
+    line.char_rights_bp?.[length - 1] ?? line.x1_bp);
+  const index = Math.max(0, charIdx);
+  const x = xs?.length ? xs[Math.min(xs.length - 1, index)] : line.x0_bp + index / length * line.width_bp;
+  return Math.max(x, line.char_rights_bp?.[index - 1] ?? x);
+}
+
 export function InstantProseEditor({
   anchor, pageSize, pageWidthPx, onClose, onContextMenu, turboCaret, turboPainted,
   turboGeometry, deactivated, onStageAEdit, onStageASettle, onStageAMove, controls,
@@ -1304,21 +1310,21 @@ export function InstantProseEditor({
   const goalXRef = useRef<number | null>(null);
   const composingRef = useRef(false);
   const committedImeRef = useRef("");
-  const [stageACaret, setStageACaret] = useState<PdfCaret>({
-    lineIdx: initLineIdx,
-    charIdx: initCharIdx,
-  });
+  const [placement, setPlacement] = useState({ caret: { lineIdx: initLineIdx, charIdx: initCharIdx }, turboCaret, glide: false });
+  // Apply a confirmed caret in the same commit as the new canvas, before React runs any effects.
+  if (placement.turboCaret !== turboCaret) setPlacement({ caret: turboCaret ?? placement.caret, turboCaret, glide: false });
+  const stageACaret = placement.caret;
   // Handlers read the caret through this ref so replayed keys see each other's moves.
   const caretRef = useRef(stageACaret);
   const placeCaret = (caret: PdfCaret) => {
     caretRef.current = caret;
-    setStageACaret(caret);
+    setPlacement({ caret, turboCaret, glide: true });
   };
   const moveCaret = (caret: PdfCaret) => {
     placeCaret(caret);
     onStageAMove(caret);
   };
-  useLayoutEffect(() => { if (turboCaret) placeCaret(turboCaret); }, [turboCaret]);
+  useLayoutEffect(() => { caretRef.current = stageACaret; }, [stageACaret]);
   useLayoutEffect(() => { stageAInputRef.current?.focus({ preventScroll: true }); }, []);
 
   // Optimistic echo: Stage A edits that Turbo accepted but whose frame (painted) or line
@@ -1337,29 +1343,25 @@ export function InstantProseEditor({
   const echoDeadline = (liveEchoOps.at(-1)?.at ?? 0) + 1200;
   useEffect(() => {
     if (!focused || !echoPending || echoNow >= echoDeadline) return;
-    const next = liveEchoOps.find(op => op.n > painted && op.at + 80 > echoNow);
-    const due = next ? next.at + 80 : echoDeadline;
+    const next = liveEchoOps.find(op => op.n > painted && op.at + ECHO_PENDING_MS > echoNow);
+    const due = next ? next.at + ECHO_PENDING_MS : echoDeadline;
     const timer = window.setTimeout(() => setEchoNow(performance.now()), Math.max(1, due - performance.now()));
     return () => window.clearTimeout(timer);
   }, [focused, echoPending, echoDeadline, echoNow, liveEchoOps, painted]);
   const echoLine = pdfLines[stageACaret.lineIdx];
+  const echoFontLoaded = document.fonts.check(`${anchor.font_style ?? "normal"} ${anchor.font_weight ?? "normal"} 12px KaTeX_Main`);
   const echoFace = useMemo(() => echoTypeface(anchor, echoLine),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [echoLine, anchor.font_size_bp, anchor.font_style, anchor.font_weight]);
+    [echoLine, anchor.font_size_bp, anchor.font_style, anchor.font_weight, echoFontLoaded]);
   const scale = pageWidthPx / Math.max(1, pageSize[0]);
-  // The caret glides between positions but snaps on first placement and when the zoom changes.
+  // Snap when a new raster and its glyph geometry arrive together.
   const glideRef = useRef({ scale, placed: false });
-  const caretGlides = glideRef.current.placed && glideRef.current.scale === scale;
+  const caretGlides = glideRef.current.placed && glideRef.current.scale === scale && (echoPending || placement.glide);
   useEffect(() => { glideRef.current = { scale, placed: !deactivated }; });
   const [x0, y0, x1, y1] = anchor.paragraph_box_bp;
   function getLineCharX(li: number, ci: number): number {
     const line = pdfLines[li];
-    if (!line) return x0;
-    if (ci >= lineLength(li)) return Math.max(line.x1_bp, line.char_xs_bp?.[ci] ?? line.x1_bp);
-    const xs = line.char_xs_bp;
-    if (xs && xs.length > 0) return xs[Math.max(0, Math.min(xs.length - 1, ci))];
-    const len = Math.max(1, lineLength(li));
-    return line.x0_bp + (Math.max(0, Math.min(len, ci)) / len) * line.width_bp;
+    return line ? pdfCaretX(line, ci) : x0;
   }
 
   function nearestCharOnLine(li: number, targetX: number): number {
@@ -1529,7 +1531,7 @@ export function InstantProseEditor({
         data-stage-a-char={echo.charIdx}
         style={{
           height: `${caretHeightBp * scale}px`,
-          transform: `translate3d(${caretX * scale - 1}px, ${caretTopBp * scale}px, 0)`,
+          transform: `translate3d(${caretX * scale}px, ${caretTopBp * scale}px, 0)`,
           transition: caretGlides ? CARET_GLIDE : "none",
         }}
         className="pdf-caret pointer-events-none absolute top-0 left-0 w-[2px] rounded-full bg-brand shadow-[0_0_4px_rgba(5,150,105,0.3)]"

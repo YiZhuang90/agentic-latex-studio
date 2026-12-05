@@ -792,7 +792,8 @@ class Studio:
         return {**frame, **self._history_state(record), "turbo_revision": self._turbo_revision,
                 **structural_flags({path: (live[path], content) for path, content in changes.items()}, page)}
 
-    def _action_turbo_render_page(self, main, root, page, dpi, include_text, clip_band_bp):
+    def _action_turbo_render_page(self, main, root, page, dpi, include_text, clip_band_bp,
+                                  include_band_text=False, clip_band_raster=True):
         """Render any page from the live Instant Engine buffer (no edit, no pdflatex).
 
         Used after a structural edit on page P so the frontend can refresh numbering on pages Q > P.
@@ -818,7 +819,8 @@ class Studio:
                 count = session.frame_page_count(page)
                 if page > count:
                     raise ValueError(f"Page {page} is beyond the {count}-page document")
-                return self._render_turbo_frame(main, session, page, dpi, started, build_id, include_text, clip_band_bp)
+                return self._render_turbo_frame(main, session, page, dpi, started, build_id, include_text,
+                                                clip_band_bp, include_band_text, clip_band_raster)
             except TurboError as exc:
                 return {"ok": False, "turbo_available": True, "turbo_active": self._turbo_active(main),
                         "fallback": "pdflatex", "error": str(exc),
@@ -841,24 +843,28 @@ class Studio:
                 self.seq += 1
         return session
 
-    def _render_turbo_frame(self, main, session, page, dpi, started, build_id, include_text=True, clip_band_bp=None):
-        frame = session.render_page(page, dpi, include_text=include_text, clip_band_bp=clip_band_bp)
+    def _render_turbo_frame(self, main, session, page, dpi, started, build_id, include_text=True, clip_band_bp=None,
+                            include_band_text=False, clip_band_raster=True):
+        frame = session.render_page(page, dpi, include_text=include_text, clip_band_bp=clip_band_bp,
+                                    include_band_text=include_band_text, clip_band_raster=clip_band_raster)
         page_count = session.frame_page_count(page)
-        lines = normalize_text_lines(frame["lines"]) if include_text else None
+        lines = normalize_text_lines(frame["lines"]) if "lines" in frame else None
+        text_band = frame.get("text_band_bp")
         with self.lock:
             record = self.documents[main]
-            # None marks geometry that a typing frame skipped; a click lookup extracts it on demand.
-            record.turbo_previews[page] = (build_id, lines)
+            # A click lookup needs complete page geometry. It extracts it on demand after a typing frame.
+            record.turbo_previews[page] = (build_id, lines if text_band is None else None)
             counts = self._history_state(record)
         timing = {"render_ms": round(frame["render_ms"], 3)}
-        if include_text:
+        if lines is not None:
             timing["text_ms"] = round(frame["text_ms"], 3)
         return {"ok": True, "turbo": True, "page": page, "build_id": build_id,
                 "png_b64": base64.b64encode(frame["png"]).decode("ascii"),
                 "dpi": dpi, "band_bp": frame["band_bp"], "band_px": frame.get("band_px"),
                 "page_px": frame.get("page_px"), "page_height_bp": frame["page_height_bp"],
                 "page_count": page_count, "turbo_revision": self._turbo_revision, **counts,
-                **({"text_lines": lines} if include_text else {}), **timing,
+                **({"text_lines": lines} if lines is not None else {}),
+                **({"text_band_bp": text_band} if text_band is not None else {}), **timing,
                 "elapsed_ms": round((time.perf_counter() - started) * 1000, 3)}
 
     def _action_turbo_insert(self, main, root, target, page, mode, sha, options, show):
@@ -1055,7 +1061,8 @@ class Studio:
             temporary.unlink(missing_ok=True)
 
     def _turbo_edit_frame(self, tex_path, page, byte_offset, delete_len, insert_text, dpi, include_text,
-                          char_span=None, file=None, source_sha256=None, typing=False, clip_band_bp=None, flush_source=False):
+                          char_span=None, file=None, source_sha256=None, typing=False, clip_band_bp=None, flush_source=False,
+                          include_band_text=False, clip_band_raster=True):
         if not is_turbo_available():
             return {"ok": False, "turbo_available": False, "turbo_active": False, "fallback": "pdflatex"}
         if (type(page) is not int or not 1 <= page < 2**31 or type(dpi) is not int or not 1 <= dpi <= 1200 or
@@ -1151,7 +1158,7 @@ class Studio:
                 if flush_source:
                     self._flush_turbo_writes(main)
                 return {**self._render_turbo_frame(main, session, page, dpi, started, build_id, include_text,
-                                                   clip_band_bp), **metadata}
+                                                   clip_band_bp, include_band_text, clip_band_raster), **metadata}
             except TurboError as exc:
                 return {"ok": False, "turbo_available": True, "turbo_active": self._turbo_active(main),
                         "fallback": "pdflatex", "edit_applied": accepted, "error": str(exc), **metadata,
@@ -1349,7 +1356,7 @@ class Studio:
                     record.last_attempted["normal"] = sig
                     trigger_initial = mounted
                     busy = True
-            state = {"backend_api_version": 4,
+            state = {"backend_api_version": 5,
                      "changed": since_seq != self.seq or include_text_layer or bool(trigger_auto) or bool(trigger_initial),
                      "state_seq": self.seq, "stale_source": stale, "build_in_progress": busy}
             if path:
@@ -2661,7 +2668,9 @@ class Studio:
         "insert_text": STRING,
         "dpi": prop("integer", minimum=1, maximum=1200),
         "include_text": prop("boolean"),
+        "include_band_text": prop("boolean", default=False),
         "clip_band_bp": prop("array", minItems=2, maxItems=2, items=prop("number", minimum=0)),
+        "clip_band_raster": prop("boolean", default=True),
         "typing": prop("boolean"),
         "flush_source": prop("boolean"),
         "recheck": prop("boolean", default=False),
@@ -2704,6 +2713,8 @@ class Studio:
         source_window=False,
         doc_mode=None,
         pdf_path=None,
+        include_band_text=False,
+        clip_band_raster=True,
     ):
         if action == "turbo_health":
             path = self.current_path(tex_path) if tex_path else self.active
@@ -2755,14 +2766,16 @@ class Studio:
             return "Instant Engine preparation", {"turbo_available": available, "turbo_active": active}
         if action == "turbo_edit_frame":
             frame = self._turbo_edit_frame(tex_path, page, byte_offset, delete_len, insert_text, dpi, include_text,
-                                           char_span, file, source_sha256, typing, clip_band_bp, flush_source)
+                                           char_span, file, source_sha256, typing, clip_band_bp, flush_source,
+                                           include_band_text, clip_band_raster)
             return ("Instant Engine frame" if frame["ok"] else "Instant Engine frame unavailable"), frame
         if action == "turbo_render_page":
             document = self.current_path(tex_path)
             root = (find_project_root(document) or document.parent).resolve()
             manifest = read_manifest(root)
             main = (root / manifest["main_tex"]).resolve() if manifest else document
-            frame = self._action_turbo_render_page(main, root, page, dpi, include_text, clip_band_bp)
+            frame = self._action_turbo_render_page(main, root, page, dpi, include_text, clip_band_bp,
+                                                   include_band_text, clip_band_raster)
             return ("Instant Engine page" if frame["ok"] else "Instant Engine page unavailable"), frame
         path = self.current_path(tex_path)
         project_root = (find_project_root(path) or path.parent).resolve()

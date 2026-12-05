@@ -56,7 +56,8 @@ class TemporaryCase(unittest.TestCase):
 
 def serve_render_page(bridge):
     """Answer a mocked TurboSession.render_page from its mocked PNG and text methods."""
-    def render_page(page, dpi=144, *, include_text=True, clip_band_bp=None):
+    def render_page(page, dpi=144, *, include_text=True, clip_band_bp=None,
+                    include_band_text=False, clip_band_raster=True):
         png, elapsed = bridge.render_page_png(page, dpi)
         frame = {"png": png, "dpi": dpi, "band_bp": list(clip_band_bp) if clip_band_bp else None,
                  "band_px": ([math.floor(clip_band_bp[0] * dpi / 72), math.ceil(clip_band_bp[1] * dpi / 72)]
@@ -577,6 +578,41 @@ class TurboTests(TemporaryCase):
             with self.subTest(band=band), self.assertRaises(ValueError):
                 session.render_page(1, clip_band_bp=band)
 
+    def test_turbo_edit_returns_only_overlapping_band_text_and_keeps_full_lookup_lazy(self):
+        source = self.directory / "main.tex"
+        source.write_text("Some prose.\n", encoding="utf-8")
+        studio = Studio(self.directory / "studio")
+        studio.select(source, "normal")
+        studio.documents[source].snapshots["normal"] = "preview"
+        bridge = self.mock_turbo(studio, source)
+        session = object.__new__(TurboSession)
+        session._lock, session._remote = RLock(), "/tmp/als_turbo/test"
+        bridge.render_page.side_effect = session.render_page
+        rows = [(1, 10, "A"), (8, 12, "B"), (12, 15, "C"), (18, 22, "D"), (20, 28, "E")]
+        lines = [{"x0": 3, "y0": y0, "x1": 8, "y1": y1, "baseline_y": y1 - 1,
+                  "chars": [{"c": char, "x0": 3, "x1": 8}]} for y0, y1, char in rows]
+        full = png_rows([[255] * 4] * 60)
+        strip = png_rows([[255] * 4] * 20)
+        reply_strip = ([b"DONE-DUMP", b"0", b"4096"], strip, (20, 40, 60))
+        reply_full = ([b"DONE-DUMP", b"0", str(len(full)).encode()], full, None)
+        with patch.object(TurboSession, "_request", side_effect=[reply_full, reply_strip]) as request, \
+                patch.object(session, "_page_text", return_value={"lines": lines}) as dump_text:
+            for clip_raster in (False, True):
+                with self.subTest(clip_raster=clip_raster):
+                    _, frame = studio.app_action("turbo_edit_frame", tex_path=source, page=1,
+                                                 byte_offset=0, delete_len=0, insert_text="", typing=True,
+                                                 include_text=False, clip_band_bp=[10, 20], include_band_text=True,
+                                                 clip_band_raster=clip_raster)
+                    self.assertTrue(frame["ok"], frame)
+                    self.assertEqual(frame["band_bp"], [10, 20] if clip_raster else None)
+                    self.assertEqual(frame["text_band_bp"], [10, 20])
+                    self.assertEqual([line["text"] for line in frame["text_lines"]], ["B", "C", "D"])
+                    self.assertEqual(frame["text_lines"][0]["char_xs_bp"], [3, 8])
+                    self.assertEqual(studio.documents[source].turbo_previews[1], ("preview", None))
+            self.assertEqual(dump_text.call_count, 2)
+            self.assertFalse(request.call_args_list[0].args[0].startswith(b"(als-band "))
+            self.assertTrue(request.call_args_list[1].args[0].startswith(b"(als-band 20 40)"))
+
     def test_typing_frames_skip_text_until_a_click_needs_geometry(self):
         source = self.directory / "main.tex"
         original = b"\\documentclass{article}\n\\begin{document}\nOld ordinary prose.\n\\end{document}\n"
@@ -605,7 +641,8 @@ class TurboTests(TemporaryCase):
         self.assertFalse(response.get("isError"), response)
         frame = response["structuredContent"]
         studio._turbo_writes[source].timer.cancel()
-        bridge.render_page.assert_called_once_with(1, 108, include_text=False, clip_band_bp=[162, 268])
+        bridge.render_page.assert_called_once_with(1, 108, include_text=False, clip_band_bp=[162, 268],
+                                                   include_band_text=False, clip_band_raster=True)
         bridge.extract_page_text.assert_not_called()
         self.assertTrue(frame["ok"], frame)
         self.assertNotIn("text_lines", frame)
@@ -661,7 +698,8 @@ class TurboTests(TemporaryCase):
         self.assertEqual((later["page"], later["page_count"], later["dpi"]), (3, 3, 144))
         self.assertIn("png_b64", later)
         self.assertNotIn("text_lines", later)
-        bridge.render_page.assert_called_with(3, 144, include_text=False, clip_band_bp=None)
+        bridge.render_page.assert_called_with(3, 144, include_text=False, clip_band_bp=None,
+                                             include_band_text=False, clip_band_raster=True)
         with self.assertRaises(ValueError):
             studio.app_action("turbo_render_page", tex_path=source, page=4, dpi=144)
         for write in list(studio._turbo_writes.values()):
@@ -686,7 +724,8 @@ class TurboTests(TemporaryCase):
                                           include_text=False, clip_band_bp=[100, 140], flush_source=True)[1]
                 self.assertTrue(split["ok"], split)
                 self.assertEqual(source.read_bytes(), original[:at] + eol * 2 + original[at:])
-                bridge.render_page.assert_called_once_with(1, 144, include_text=True, clip_band_bp=None)
+                bridge.render_page.assert_called_once_with(1, 144, include_text=True, clip_band_bp=None,
+                                                           include_band_text=False, clip_band_raster=True)
                 self.assertIn("text_lines", split)
                 self.assertEqual((split["structural_change"], split["invalidate_after_page"]), (True, 1))
 
@@ -945,7 +984,7 @@ class TurboTests(TemporaryCase):
         line = next(line for line in first["text_lines"] if "transition" in line["text"])
         band = [max(0, line["y0_bp"] - 48), line["y1_bp"] + 48]
         modes = {"full": {"dpi": 144, "include_text": True},
-                 "fast": {"dpi": 108, "include_text": False, "clip_band_bp": band}}
+                 "fast": {"dpi": 144, "include_text": False, "include_band_text": True, "clip_band_bp": band}}
         samples = {name: {"server": [], "tool": [], "bytes": []} for name in modes}
         for _ in range(2):  # Warm both paths before measuring.
             for options in modes.values():
@@ -959,10 +998,14 @@ class TurboTests(TemporaryCase):
                     samples[name]["tool"].append(tool_ms)
                     samples[name]["bytes"].append(len(frame["png_b64"]))
                     if name == "fast":
-                        self.assertNotIn("text_lines", frame)
-                        self.assertEqual(frame["dpi"], 108)
+                        self.assertEqual(frame["dpi"], 144)
                         self.assertLessEqual(frame["band_bp"][0], band[0])
                         self.assertGreaterEqual(frame["band_bp"][1], band[1])
+                        self.assertEqual(frame["text_band_bp"], frame["band_bp"])
+                        self.assertTrue(frame["text_lines"])
+                        top, bottom = frame["text_band_bp"]
+                        self.assertTrue(all(line["y0_bp"] < bottom and line["y1_bp"] > top
+                                            for line in frame["text_lines"]))
                         with Image.open(BytesIO(base64.b64decode(frame["png_b64"]))) as strip:
                             strip.verify()
                     else:
@@ -979,7 +1022,7 @@ class TurboTests(TemporaryCase):
         self.assertEqual(source.read_bytes(), raw)
         print(f"Turbo Puff typing frames (median of 12 warm edits): full 144 DPI + text "
               f"{median['full']['server']:.1f} ms server / {median['full']['tool']:.1f} ms tool / "
-              f"{median['full']['bytes'] / 1024:.0f} KiB; fast 108 DPI band, no text "
+              f"{median['full']['bytes'] / 1024:.0f} KiB; fast 144 DPI band + band text "
               f"{median['fast']['server']:.1f} ms server / {median['fast']['tool']:.1f} ms tool / "
               f"{median['fast']['bytes'] / 1024:.0f} KiB")
 
@@ -4887,7 +4930,7 @@ class IntegrationTests(TemporaryCase):
                 self.assertEqual(opened["available_tex_files"], [str(main)])
                 self.assertIsNone(opened["active_doc"])
                 self.assertIn("text_layer", replies[6]["result"]["structuredContent"])
-                self.assertEqual(replies[6]["result"]["structuredContent"]["backend_api_version"], 4)
+                self.assertEqual(replies[6]["result"]["structuredContent"]["backend_api_version"], 5)
                 self.assertTrue(replies[7]["result"]["isError"])
                 self.assertTrue(replies[8]["result"]["isError"])
                 html.write_text("<!doctype html><title>Updated UI</title>", encoding="utf-8")
@@ -4914,7 +4957,7 @@ class IntegrationTests(TemporaryCase):
             first = studio.state(since_seq=studio.seq)
             path.write_text("edited source", encoding="utf-8")
             second = studio.state(since_seq=studio.seq)
-        self.assertEqual(first, {"backend_api_version": 4, "changed": False, "state_seq": studio.seq, "stale_source": False,
+        self.assertEqual(first, {"backend_api_version": 5, "changed": False, "state_seq": studio.seq, "stale_source": False,
                                  "build_in_progress": False, "checkpoints_seq": 0,
                                  "checkpoint_head_id": None, "checkpoint_count": 0})
         self.assertTrue(second["stale_source"])

@@ -237,8 +237,9 @@ const superpowerInfos: Record<string, { title: string; desc: string }> = {
 };
 const manualOption = "__manual_path__";
 const unresolved = (entry: Annotation) => entry.status !== "resolved" && !entry.resolved;
+const annotationInstruction = (entry: Annotation) => entry.comment ?? entry.note ?? entry.instruction ?? "";
 const annotationComment = (entry: Annotation, fallback = "") =>
-  (entry.author ? "[PDF · " + entry.author + "] " : "") + ((entry.comment ?? entry.instruction) || fallback);
+  (entry.author ? "[PDF · " + entry.author + "] " : "") + (annotationInstruction(entry) || fallback);
 
 const AGENT_ORB_MS = 1400;
 const FIREFLY_COLORS = ["#EA4335", "#FBBC05", "#4285F4", "#34A853"] as const;
@@ -1825,17 +1826,19 @@ function Studio() {
 
   async function requestTurbo(document: string, page: number, file: string, sha: string,
                               edit: Record<string, unknown>, mode: TurboRequestMode = "edit",
-                              band?: [number, number]): Promise<TurboEditFrameResponse> {
+                              band?: [number, number], clipRaster = true): Promise<TurboEditFrameResponse> {
     const started = performance.now();
     // Version 3 backends accept the fast typing options; older ones keep full frames with text.
-    const current = (latest.current?.backend_api_version ?? 1) >= 3;
+    const version = latest.current?.backend_api_version ?? 1;
+    const current = version >= 3;
     const fast = mode === "typing" && current;
     let frame: TurboEditFrameResponse;
     try {
       frame = await scheduler.call<TurboEditFrameResponse>(tool.action, {
         action: "turbo_edit_frame", tex_path: document, file, page, source_sha256: sha, typing: mode === "typing",
         include_text: !fast, ...(current ? { dpi: fast ? TURBO_TYPING_DPI : TURBO_SETTLE_DPI } : {}),
-        ...(fast && band ? { clip_band_bp: band } : {}), ...edit,
+        ...(fast && band && (clipRaster || version >= 5) ? { clip_band_bp: band } : {}),
+        ...(fast && band && version >= 5 ? { include_band_text: true, clip_band_raster: clipRaster } : {}), ...edit,
       });
     } catch (error) {
       frame = { ok: false, error: error instanceof Error ? error.message : String(error) };
@@ -1861,7 +1864,16 @@ function Studio() {
       const base = turboFramesRef.current[key];
       // A strip needs a Turbo base below it; the idle settle frame repaints the page otherwise.
       if (band && !base) return false;
-      const words = frame.text_lines ? turboWords(frame.text_lines) : base?.words;
+      const textBand = frame.text_band_bp ?? band;
+      let words = base?.words;
+      if (frame.text_lines) {
+        words = turboWords(frame.text_lines);
+        if (textBand) {
+          const [top, bottom] = textBand;
+          const previous = base?.words ?? latest.current?.text_layer?.[page - 1] ?? emptyWords;
+          words = [...previous.filter(word => word[3] <= top || word[1] >= bottom), ...words];
+        }
+      }
       setTurboFrames(prev => {
         if (turboPageSeq.current.get(key) !== seq) return prev;
         const previous = prev[key];
@@ -1994,9 +2006,9 @@ function Studio() {
 
   /**
    * Record that a frame for `tex` (Stage A edits up to `edits`) is on the page. With text_lines it also
-   * moves the caret and paragraph geometry; typing frames without text keep the last geometry.
+   * moves the caret and paragraph geometry; older backends can omit text during typing.
    */
-  function refreshTurboCaret(draft: TurboDraft, lines: PdfLineMetric[] | undefined, tex: string, edits: number) {
+  function refreshTurboCaret(draft: TurboDraft, lines: PdfLineMetric[] | undefined, tex: string, edits: number, partial = false) {
     if (turboDraft.current !== draft || draft.edits !== edits || draft.desired !== tex) return;
     const [x0, y0, x1, y1] = draft.anchor.paragraph_box_bp;
     const margin = Math.max(40, draft.anchor.line_height_bp * 4);
@@ -2052,13 +2064,11 @@ function Studio() {
     inPlaceLiveRef.current = { file: draft.anchor.file, span: draft.span, sha: draft.sha, tex };
     // The editor drops its optimistic echo for painted edits in this same render as the canvas paint.
     setInPlacePara(prev => prev?.id === draft.id ? { ...prev, anchor: draft.anchor, turboCaret: draft.caret,
-      turboPainted: edits, ...(lines ? { turboGeometry: edits } : {}) } : prev);
+      turboPainted: edits, ...(lines && (!partial || closest) ? { turboGeometry: edits } : {}) } : prev);
   }
 
-  /** The edited paragraph plus padding, once the page shows a Turbo frame that a strip can update. */
-  function turboTypingBand(draft: TurboDraft): [number, number] | undefined {
-    const base = turboFramesRef.current[turboPageKey(draft.document, draft.page)];
-    if (!base || base.strips.length >= TURBO_MAX_STRIPS) return undefined;
+  /** The edited paragraph plus padding for overlapping lines and reflow. */
+  function turboTypingBand(draft: TurboDraft): [number, number] {
     const [, y0, , y1] = draft.anchor.paragraph_box_bp;
     return [Math.max(0, y0 - TURBO_BAND_PAD_BP), y1 + TURBO_BAND_PAD_BP];
   }
@@ -2124,9 +2134,11 @@ function Studio() {
           const edit = turboByteDelta(draft.sent, tex, draft.byteStart);
           const mode = draft.discrete ? "edit" : "typing";
           draft.discrete = false;
+          const base = turboFramesRef.current[turboPageKey(draft.document, draft.page)];
           const frame = await requestTurbo(draft.document, draft.page, file, draft.sha, edit, mode,
-            mode === "typing" ? turboTypingBand(draft) : undefined);
-          if (frame.ok) draft.unsettled = !frame.text_lines || !!frame.band_bp || (frame.dpi ?? TURBO_SETTLE_DPI) < TURBO_SETTLE_DPI;
+            mode === "typing" ? turboTypingBand(draft) : undefined, !!base && base.strips.length < TURBO_MAX_STRIPS);
+          if (frame.ok) draft.unsettled = !frame.text_lines || !!frame.text_band_bp || !!frame.band_bp ||
+            (frame.dpi ?? TURBO_SETTLE_DPI) < TURBO_SETTLE_DPI;
           if (frame.ok || frame.edit_applied) {
             draft.sent = tex;
             draft.sha = frame.source_sha256 ?? draft.sha;
@@ -2157,7 +2169,7 @@ function Studio() {
         const { tex, frame } = draft.preview;
         const { edits } = draft;
         const shown = await presentTurbo(draft.document, draft.page, draft.seq, frame,
-          () => refreshTurboCaret(draft, frame.text_lines, tex, edits));
+          () => refreshTurboCaret(draft, frame.text_lines, tex, edits, !!frame.text_band_bp || !!frame.band_bp));
         if (!shown && draft.paragraphBreak && draft.edits === edits) {
           draft.unsettled = true;
           scheduleTurboSettle(draft);
@@ -3630,7 +3642,7 @@ className="agent-queue-panel flex shrink-0 flex-col overflow-hidden bg-card"
                       </blockquote>
                       {entry.author && <p className="truncate text-xs text-muted-foreground">{entry.author}</p>}
                       <Textarea aria-label={t("修改要求", "Revision instruction")} rows={2} disabled={working}
-                        className="min-h-14" defaultValue={queueEdits.current.get(entry.id)?.comment ?? entry.comment ?? entry.instruction ?? ""}
+                        className="min-h-14" defaultValue={queueEdits.current.get(entry.id)?.comment ?? annotationInstruction(entry)}
                         onChange={event => editQueueInstruction(doc.tex_path, entry.id, event.target.value)} />
                     </CardContent>
                   </Card>
@@ -3897,7 +3909,10 @@ className="agent-queue-panel flex shrink-0 flex-col overflow-hidden bg-card"
               const pageSelectedFig = selectedFigure?.page === target ? selectedFigure : undefined;
               const pageInsert = insertPopup?.page === target ? insertPopup : undefined;
               const pageInPlace = inPlacePara?.page === target ? inPlacePara : undefined;
-              const pageAnnotations = pending.filter(entry => entry.page === target && entry.build_id === doc.build_id);
+              const pageAnnotations = pending.flatMap((entry, index) =>
+                entry.page === target && entry.build_id === doc.build_id
+                  ? [{ entry, number: index + 1, instruction: queueEdits.current.get(entry.id)?.comment ?? annotationInstruction(entry) }]
+                  : []);
               const frameKey = turboPageKey(doc.tex_path, target);
               const turboFrame = doc.doc_mode === "normal" ? turboFrames[frameKey] : undefined;
               return <PdfPageSurface key={`${doc.tex_path}:${target}`} build={doc.build_id!} page={target} fingerprint={doc.page_fps?.[index] ?? ""}
