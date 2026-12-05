@@ -29,7 +29,7 @@ export type TurboStrip = {
   pagePx?: [number, number];
 };
 /** A Turbo page: its last full frame and the typing strips drawn over it since. */
-export type TurboPageFrame = { image: HTMLImageElement; strips: TurboStrip[]; words?: Word[] };
+export type TurboPageFrame = { image: HTMLImageElement; strips: TurboStrip[]; words?: Word[]; dpi?: number };
 
 interface Props {
   build: string;
@@ -842,7 +842,7 @@ export function PdfPageSurface({
       }}
     >
       {shouldRender && <canvas ref={canvas} className="pointer-events-none absolute inset-0 size-full" aria-hidden
-        data-turbo-strips={liveTurbo ? liveTurbo.strips.length : undefined} />}
+        data-turbo-strips={liveTurbo ? liveTurbo.strips.length : undefined} data-turbo-dpi={liveTurbo?.dpi} />}
       {activeTile && <canvas ref={tileCanvas} className="pointer-events-none absolute" style={position(activeTile.clip, size)} aria-hidden />}
       {!image && <div className="pointer-events-none absolute inset-0 grid place-items-center text-muted-foreground">
         {failed ? (lang === "en" ? "Failed to load page" : "页面加载失败") : shouldRender ? (lang === "en" ? "Loading page…" : "正在加载页面…") : (lang === "en" ? `Page ${page}` : `第 ${page} 页`)}

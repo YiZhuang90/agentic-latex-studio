@@ -1103,14 +1103,16 @@ class TurboTests(TemporaryCase):
                 edit(page, offset, len(old), new)
                 edit(page, offset, len(new), old.decode())
                 changed = edit(page, offset, len(old), new, include_text=page == 1)
+                restored = edit(page, offset, len(new), old.decode())
                 timings[page] = changed["elapsed_ms"]
                 if page == 1:
-                    self.assertIn("supercritical new transition", " ".join(line["text"] for line in changed["text_lines"]))
+                    self.assertRegex(" ".join(line["text"] for line in changed["text_lines"]),
+                                     r"\bsupercritical(?: \d+)? new(?: \d+)? transition\b")
                 with Image.open(BytesIO(base64.b64decode(changed["png_b64"]))) as image:
                     image.verify()
                 self.assertNotEqual(changed["png_b64"], baseline["png_b64"])
                 self.assertLess(timings[page], 120)
-                self.assertEqual(edit(page, offset, len(new), old.decode())["png_b64"], baseline["png_b64"])
+                self.assertEqual(restored["png_b64"], baseline["png_b64"])
 
         offset = raw.index(b"one transition")
         changed = edit(1, offset, 3, "new")

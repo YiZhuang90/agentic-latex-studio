@@ -8,8 +8,33 @@ const { outputFiles: [module] } = await build({
   absWorkingDir: fileURLToPath(new URL("..", import.meta.url)),
   bundle: true, write: false, format: "esm", define: { "process.env.NODE_ENV": '"production"' },
 });
-const { headingEdit, matchTurboProse, pdfCaretX, reconcileTurboCaret, turboCursorAt, turboProseDelta } =
+const { headingEdit, matchTurboProse, pdfCaretX, reconcileTurboCaret, turboCursorAt, turboDisplayDpi, turboProseDelta } =
   await import(`data:text/javascript;base64,${Buffer.from(module.contents).toString("base64")}`);
+
+test("Turbo display DPI follows physical zoom and device pixel ratio", () => {
+  const page = [595, 842];
+  const atZoom = (zoom, dpr = 1) => turboDisplayDpi(page[0] * (96 / 72) * zoom, page, dpr);
+  assert.equal(atZoom(1), 144);
+  assert.equal(atZoom(1.2), 144);
+  assert.equal(atZoom(2.2), 216);
+  assert.equal(atZoom(4), 406);
+  assert.equal(turboDisplayDpi(1_600, [300, 400], 1), 432);
+  assert.equal(atZoom(1, 2), 216);
+  assert.equal(turboDisplayDpi(3_200, [300, 400], 2), 576);
+});
+
+test("Turbo display DPI caps large rasters between buckets and falls back for invalid dimensions", () => {
+  const page = [1_000, 2_000];
+  const dpi = turboDisplayDpi(5_000, page, 2);
+  assert.equal(dpi, 203);
+  const pixels = page.map(bp => Math.ceil(bp * dpi / 72));
+  assert.ok(pixels[0] * pixels[1] <= 16_000_000);
+  assert.equal(turboDisplayDpi(2_000, [4_000, 8_000], 1), 144, "minimum DPI");
+  for (const [width, size, dpr] of [[0, page, 1], [NaN, page, 1], [500, [0, 400], 1],
+    [500, [300, NaN], 1], [500, page, 0], [500, page, NaN]]) {
+    assert.equal(turboDisplayDpi(width, size, dpr), 144);
+  }
+});
 
 test("insertion maps to the trailing glyph edge before punctuation and through Unicode", () => {
   const tex = "Écart, then stop.";

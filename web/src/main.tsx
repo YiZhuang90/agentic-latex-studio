@@ -27,7 +27,7 @@ import type { ImportPdfAnnotationsResponse } from "./lib/contracts";
 import type { AgentFixItem, AgyProjectItem, Anchor, Annotation, BBox, CheckpointEntry, CheckpointListResponse, ExportMode, ExportResponse, FixDiagnosticsResponse, Focus, InsertAnchor, InsertKind, LocalReplacementItem, ParagraphEditAnchor, PdfLineMetric, ProjectListResponse, Projection, ProofreadCategory, ProofreadResponse, Rect, RenderedFigure, RenderedRemark, RestorePreview, Selection, SourceLocation, StateStamp, StudioState, SuperpowerMode, SuperpowerPacket, TurboEditFrameResponse, TurboHealth, WarningItem, Word } from "./lib/contracts";
 import { createTranslator, loadLang, saveLang, SUPERPOWER_DESC_EN, type Lang } from "./lib/i18n";
 import { CitationEditor, handleFormulaEscape, keepFormulaPopover, VisualMathEditor } from "./lib/mathEdit";
-import { CrossRefEditor, headingDepth, headingEdit, InstantProseEditor, matchTurboProse, medianProseHeight, phraseDeletion, phraseFormatEdit, ProseFormatPill, reconcileTurboCaret, SendToAiButton, SourceEditor, turboCursorAt, turboProseDelta, turboProseText, type PdfCaret, type ProseEditorControls, type StageAEdit, type TurboCursor } from "./lib/proseEdit";
+import { CrossRefEditor, headingDepth, headingEdit, InstantProseEditor, matchTurboProse, medianProseHeight, phraseDeletion, phraseFormatEdit, ProseFormatPill, reconcileTurboCaret, SendToAiButton, SourceEditor, TURBO_SETTLE_DPI, turboCursorAt, turboDisplayDpi, turboProseDelta, turboProseText, type PdfCaret, type ProseEditorControls, type StageAEdit, type TurboCursor } from "./lib/proseEdit";
 import { Scheduler } from "./lib/scheduler";
 import { anchorMarkdown, filename, formatOutline, projectLabel, searchPage } from "./lib/selection";
 import { getShortcut, headingConflict, headingLevels, type HeadingLevel } from "./lib/shortcuts";
@@ -145,11 +145,9 @@ const toolbarTabActive = "bg-background text-brand shadow-xs ring-1 ring-brand/3
 const toolbarTabInactive = "text-muted-foreground hover:text-foreground";
 const turboPageKey = (path: string, page: number) => `${path}:${page}`;
 
-// Typing frames skip text, render at the same 144 DPI as resting pages, and crop to the edited band once the page
-// shows a Turbo base. 250 ms after the last keystroke a full-page frame with text_lines settles the page.
-const TURBO_TYPING_DPI = 144;
-const TURBO_SETTLE_DPI = 144;
+const TURBO_MAX_TYPING_DPI = 288;
 const TURBO_SETTLE_MS = 250;
+const TURBO_ZOOM_RENDER_MS = 120;
 const TURBO_BAND_PAD_BP = 48;
 const TURBO_MAX_STRIPS = 48;
 type TurboRequestMode = "typing" | "settle" | "edit";
@@ -171,7 +169,7 @@ type TurboDraft = {
   queued: boolean;
   /** Ordinal of the latest Stage A edit in `desired`; the editor echoes edits above the painted ordinal. */
   edits: number;
-  /** The page shows a fast typing frame that a full 144 DPI frame with text_lines must replace. */
+  /** The page needs a full display-resolution frame with text_lines. */
   unsettled?: boolean;
   settleWhenIdle?: boolean;
   settling?: boolean;
@@ -647,6 +645,8 @@ function Studio() {
   const [query, setQuery] = useState("");
   const [match, setMatch] = useState(0);
   const [fitWidth, setFitWidth] = useState(620);
+  const turboView = useRef({ zoom, fitWidth });
+  turboView.current = { zoom, fitWidth };
   const [epoch, setEpoch] = useState(0);
   const motion = useRef(0);
   const motionTimer = useRef<number | undefined>(undefined);
@@ -1819,13 +1819,55 @@ function Studio() {
     return seq;
   }
 
+  function turboSettleDpi(document: string, page: number) {
+    const active = latest.current?.active_doc;
+    const size = active?.tex_path === document ? active.page_sizes_bp?.[page - 1] : undefined;
+    if (!size) return TURBO_SETTLE_DPI;
+    const { zoom, fitWidth } = turboView.current;
+    const pageWidthPx = zoom === null ? fitWidth : physicalPageWidth(size[0]) * zoom;
+    return turboDisplayDpi(pageWidthPx, size, window.devicePixelRatio || 1);
+  }
+
+  useEffect(() => {
+    if (!doc || doc.doc_mode !== "normal" || doc.show_remarks) return;
+    const path = doc.tex_path;
+    const key = turboPageKey(path, page);
+    const liveTurbo = turboFrames[key];
+    if (!liveTurbo) return;
+    const currentDpi = liveTurbo.dpi ?? TURBO_SETTLE_DPI;
+    if (currentDpi >= turboSettleDpi(path, page)) return;
+    const previousSeq = turboPageSeq.current.get(key);
+    let live = true;
+    const timer = window.setTimeout(() => {
+      queueTurbo(async () => {
+        if (!live || turboPageSeq.current.get(key) !== previousSeq) return;
+        const draft = turboDraft.current;
+        if (draft?.document === path && draft.page === page &&
+            (draft.queued || draft.settling || (draft.unsettled && draft.settleTimer !== undefined))) return;
+        const targetDpi = turboSettleDpi(path, page);
+        if (targetDpi <= currentDpi) return;
+        const seq = markTurboEdit(path, page);
+        const valid = () => live && turboPageSeq.current.get(key) === seq;
+        try {
+          const frame = await scheduler.call<TurboEditFrameResponse>(tool.action, {
+            action: "turbo_render_page", tex_path: path, page, dpi: targetDpi, include_text: false,
+          }, "render", valid);
+          if (valid() && frame.ok && (frame.dpi ?? TURBO_SETTLE_DPI) > currentDpi) {
+            await presentTurbo(path, page, seq, frame);
+          }
+        } catch { /* Keep the current preview if the upgrade is unavailable. */ }
+      });
+    }, TURBO_ZOOM_RENDER_MS);
+    return () => { live = false; window.clearTimeout(timer); };
+  }, [zoom, fitWidth, page, doc?.tex_path, doc?.doc_mode, doc?.show_remarks, turboFrames]);
+
   function traceTurbo(mode: string, reason: string, server_ms: number | undefined, started: number, page: number) {
     console.debug("[turbo-trace]", { mode, reason, server_ms: server_ms ?? null,
       e2e_ms: Math.round(performance.now() - started), page });
   }
 
   async function requestTurbo(document: string, page: number, file: string, sha: string,
-                              edit: Record<string, unknown>, mode: TurboRequestMode = "edit",
+                              edit: Record<string, unknown>, settleDpi = turboSettleDpi(document, page), mode: TurboRequestMode = "edit",
                               band?: [number, number], clipRaster = true): Promise<TurboEditFrameResponse> {
     const started = performance.now();
     // Version 3 backends accept the fast typing options; older ones keep full frames with text.
@@ -1836,7 +1878,7 @@ function Studio() {
     try {
       frame = await scheduler.call<TurboEditFrameResponse>(tool.action, {
         action: "turbo_edit_frame", tex_path: document, file, page, source_sha256: sha, typing: mode === "typing",
-        include_text: !fast, ...(current ? { dpi: fast ? TURBO_TYPING_DPI : TURBO_SETTLE_DPI } : {}),
+        include_text: !fast, ...(current ? { dpi: fast ? Math.min(TURBO_MAX_TYPING_DPI, settleDpi) : settleDpi } : {}),
         ...(fast && band && (clipRaster || version >= 5) ? { clip_band_bp: band } : {}),
         ...(fast && band && version >= 5 ? { include_band_text: true, clip_band_raster: clipRaster } : {}), ...edit,
       });
@@ -1862,8 +1904,9 @@ function Studio() {
       if (active?.tex_path !== document || active.doc_mode !== "normal" || !!active.show_remarks !== !!frame.show_remarks || turboPageSeq.current.get(key) !== seq) return false;
       const band = frame.band_bp && frame.page_height_bp ? frame.band_bp : undefined;
       const base = turboFramesRef.current[key];
-      // A strip needs a Turbo base below it; the idle settle frame repaints the page otherwise.
-      if (band && !base) return false;
+      const dpi = frame.dpi ?? TURBO_SETTLE_DPI;
+      // Only composite strips onto a base rendered at the same DPI.
+      if (band && (!base || (base.dpi ?? TURBO_SETTLE_DPI) !== dpi)) return false;
       const textBand = frame.text_band_bp ?? band;
       let words = base?.words;
       if (frame.text_lines) {
@@ -1877,7 +1920,7 @@ function Studio() {
       setTurboFrames(prev => {
         if (turboPageSeq.current.get(key) !== seq) return prev;
         const previous = prev[key];
-        if (!band) return { ...prev, [key]: { image, strips: [], words } };
+        if (!band) return { ...prev, [key]: { image, strips: [], words, dpi } };
         if (!previous) return prev;
         return { ...prev, [key]: { ...previous, words,
           strips: [...previous.strips, { image, band, pageHeightBp: frame.page_height_bp!,
@@ -1900,7 +1943,7 @@ function Studio() {
       let frame: TurboEditFrameResponse;
       try {
         frame = await scheduler.call<TurboEditFrameResponse>(tool.action, {
-          action: "turbo_render_page", tex_path: document, file, page: target, dpi: TURBO_SETTLE_DPI, include_text: true,
+          action: "turbo_render_page", tex_path: document, file, page: target, dpi: turboSettleDpi(document, target), include_text: true,
         });
       } catch {
         frame = { ok: false };
@@ -1918,7 +1961,8 @@ function Studio() {
     const target = page;
     const size = active.page_sizes_bp?.[target - 1];
     const scale = zoom === null ? fitWidth / physicalPageWidth(size?.[0]) : zoom;
-    const dpi = size ? Math.max(1, Math.min(1200, Math.round(96 * scale * window.devicePixelRatio))) : 144;
+    const dpi = active.doc_mode === "normal" ? turboSettleDpi(active.tex_path, target)
+      : size ? Math.max(1, Math.min(1200, Math.round(96 * scale * window.devicePixelRatio))) : TURBO_SETTLE_DPI;
     historyPending.current++;
     queueTurbo(async () => {
       try {
@@ -2078,9 +2122,10 @@ function Studio() {
     draft.settleTimer = window.setTimeout(() => settleTurboDraft(draft), TURBO_SETTLE_MS);
   }
 
-  /** After typing pauses, replace fast typing frames with a 144 DPI page and fresh text_lines. */
+  /** After typing pauses, render a full page at display resolution with fresh text_lines. */
   function settleTurboDraft(draft: TurboDraft) {
     window.clearTimeout(draft.settleTimer);
+    draft.settleTimer = undefined;
     if (draft.failed) return;
     if (draft.queued || draft.settling) {
       draft.settleWhenIdle = true;
@@ -2099,7 +2144,8 @@ function Studio() {
       try {
         if (draft.failed || draft.desired !== tex || draft.sha !== sha) return;
         const frame = await requestTurbo(document, page, draft.anchor.file, sha,
-          { byte_offset: draft.byteStart, delete_len: 0, insert_text: "", ...(flush && { flush_source: true }) }, "settle");
+          { byte_offset: draft.byteStart, delete_len: 0, insert_text: "", ...(flush && { flush_source: true }) },
+          turboSettleDpi(document, page), "settle");
         if (frame.ok && flush) draft.flushedEdits = edits;
         const shown = frame.ok && await presentTurbo(document, page, seq, frame,
           () => refreshTurboCaret(draft, frame.text_lines, tex, edits));
@@ -2135,10 +2181,14 @@ function Studio() {
           const mode = draft.discrete ? "edit" : "typing";
           draft.discrete = false;
           const base = turboFramesRef.current[turboPageKey(draft.document, draft.page)];
-          const frame = await requestTurbo(draft.document, draft.page, file, draft.sha, edit, mode,
-            mode === "typing" ? turboTypingBand(draft) : undefined, !!base && base.strips.length < TURBO_MAX_STRIPS);
+          const settleDpi = turboSettleDpi(draft.document, draft.page);
+          const typingDpi = Math.min(TURBO_MAX_TYPING_DPI, settleDpi);
+          // A DPI change needs a new base before typing strips can be blitted at native resolution.
+          const clipRaster = base?.dpi === typingDpi && base.strips.length < TURBO_MAX_STRIPS;
+          const frame = await requestTurbo(draft.document, draft.page, file, draft.sha, edit, settleDpi, mode,
+            mode === "typing" ? turboTypingBand(draft) : undefined, clipRaster);
           if (frame.ok) draft.unsettled = !frame.text_lines || !!frame.text_band_bp || !!frame.band_bp ||
-            (frame.dpi ?? TURBO_SETTLE_DPI) < TURBO_SETTLE_DPI;
+            (frame.dpi ?? TURBO_SETTLE_DPI) < settleDpi;
           if (frame.ok || frame.edit_applied) {
             draft.sent = tex;
             draft.sha = frame.source_sha256 ?? draft.sha;

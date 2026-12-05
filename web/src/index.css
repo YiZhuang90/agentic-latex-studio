@@ -241,6 +241,10 @@ math-field::part(menu-toggle) {
   .pdf-caret { animation: pdf-caret-blink 1.05s ease-in-out infinite; }
   .pdf-caret-ripple { position: absolute; inset: 0; background: inherit; animation: pdf-caret-ripple 160ms ease-out both; }
 }
+.pdf-caret[data-caret-solid="true"] {
+  animation: none;
+  opacity: 1;
+}
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

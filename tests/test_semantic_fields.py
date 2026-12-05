@@ -1,5 +1,6 @@
 """Source spans and PDF geometry for double-click selections."""
 from pathlib import Path
+import re
 import shutil
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -444,38 +445,33 @@ class SemanticFields(unittest.TestCase):
 
         rows, margins, *_ = _extract_pdf_lines_fast(snapshot.pdf, 1, keep_math_glyphs=True)
         live_rows = [pdf_line_metric(row, semantic=True) for row in rows + margins]
+        # The live manuscript can reflow the prose around these formulas and citations.
+        rendered = " ".join(row["text"] for row in rows)
         cases = [
-            (r"$2.5\times10^{-3}$", ("to ", "2.5 × 10−3")),
+            (r"$2.5\times10^{-3}$", ("", "2.5 × 10−3")),
             (r"$10^{-4}$", ("", "10−4")),
             (r"$e = m \times c^{2}$", ("altering ", "𝑒= 𝑚× 𝑐2")),
             (r"$\Rey \approx 2040$", ("at ", "Re ≈2040")),
-            (r"$\sqrt{20^{5}}$", ("super-exponential ", "205")),
+            (r"$\sqrt{20^{5}}$", ("", "205")),
             (r"\citep{avila2011}", ("values. ", "(Avila et al. 2011)")),
             (r"\citet{hof2023directed}", ("units. ", "Hof (2023)")),
             (r"\citep{nishi2008laminar,shimizu2014splitting}", ("two ", "(Nishi et al. 2008; Shimizu et al. 2014)")),
             (r"\citep{hof2008repeller,avila2011}", ("decreasing ", "(Hof et al. 2008; Avila et al. 2011)")),
         ]
-        for expected_tex, *parts in cases:
+        for expected_tex, (before, printed) in cases:
             with self.subTest(field=expected_tex):
                 expected_bounds, points = [], []
-                (before, printed), = parts
-                if expected_tex.startswith(r"\cite"):
-                    # Puff is a live manuscript. Unrelated prose edits can
-                    # change where its citations wrap in a freshly compiled PDF.
-                    rendered = " ".join(row["text"] for row in rows)
-                    start = rendered.index(before + printed) + len(before)
-                    stop = start + len(printed)
-                    fragments = []
-                    offset = 0
-                    for row in rows:
-                        end = offset + len(row["text"])
-                        if offset < stop and start < end:
-                            fragments.append((row, max(0, start - offset), min(end, stop) - offset))
-                        offset = end + 1
-                else:
-                    row = next(row for row in rows if before + printed in row["text"])
-                    start = row["text"].index(before + printed) + len(before)
-                    fragments = [(row, start, start + len(printed))]
+                ink = r"\s*".join(map(re.escape, printed.split())) if expected_tex.startswith("$") else re.escape(printed)
+                match = re.search(re.escape(before) + f"({ink})", rendered)
+                self.assertIsNotNone(match, printed)
+                start, stop = match.span(1)
+                fragments = []
+                offset = 0
+                for row in rows:
+                    end = offset + len(row["text"])
+                    if offset < stop and start < end:
+                        fragments.append((row, max(0, start - offset), min(end, stop) - offset))
+                    offset = end + 1
                 for row, start, end in fragments:
                     line_y = row["baseline_y"]
                     glyphs = row["char_boxes"][start:end]
@@ -492,12 +488,20 @@ class SemanticFields(unittest.TestCase):
                 for x, y in points:
                     field = snapshot.inverse(1, x, y, semantic=True)
                     self.assertEqual(field.get("phrase_tex"), expected_tex, field)
-                    self.assertEqual(len(field["rects_bp"]), len(fragments), field)
                     for live in (None, live_rows):
                         paragraph = resolve_paragraph_edit_anchor(snapshot, 1, x, y, "", root, source, live_lines=live)
                         self.assertEqual(paragraph.get("rects_bp"), field["rects_bp"],
                                          (paragraph.get("block_kind"), paragraph.get("tex_snippet")))
-                    for (left, right, base_y, next_top), (x0, y0, width, height) in zip(expected_bounds, field["rects_bp"]):
+                    rects = field["rects_bp"]
+                    if expected_tex.startswith(r"$\sqrt") and len(rects) == 2:
+                        # Reflow can split the radical and radicand into adjacent PDF text runs.
+                        (left, top, width, height), (right, right_top, right_width, right_height) = sorted(rects)
+                        self.assertAlmostEqual(left + width, right, delta=0.3)
+                        self.assertAlmostEqual(top, right_top, delta=0.3)
+                        self.assertAlmostEqual(top + height, right_top + right_height, delta=0.3)
+                        rects = [(left, top, right + right_width - left, height)]
+                    self.assertEqual(len(rects), len(fragments), field)
+                    for (left, right, base_y, next_top), (x0, y0, width, height) in zip(expected_bounds, rects):
                         self.assertAlmostEqual(x0, left, delta=0.3)
                         self.assertAlmostEqual(x0 + width, right, delta=0.3)
                         self.assertGreaterEqual(y0 + height, base_y - 0.05)

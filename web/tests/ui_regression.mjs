@@ -68,7 +68,7 @@ after(async () => {
 function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45, 88, 58], paragraph, words, field,
                    actionFrames = false, existingAnnotations = [], reviewAnnotations, insertAnchor, heading, figures, documentClass,
                    message = false, diagnostics = null, fixDiagnostics, initialAvailability = turbo, deferFigureEdit = false,
-                   undoFrame, syncRects }) {
+                   deferTurboRender = false, undoFrame, syncRects }) {
   let seq = 1;
   let mode = "normal";
   let word = "Sample";
@@ -81,6 +81,7 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
   const insertLookups = [];
   const insertions = [];
   const turboRequests = [];
+  const turboRenders = [];
   const historyRequests = [];
   const unexpected = [];
   const lookups = [];
@@ -182,6 +183,15 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
               page_height_bp: 400, dpi: args.dpi ?? 144, source_sha256: `sha-${turboRequests.length}`, ...frame,
             })) }));
           }
+          if (args.action === "turbo_render_page" && turbo) {
+            const render = frame => ok({ ok: true, turbo: true, page: args.page, png_b64: pixel.split(",")[1],
+              dpi: args.dpi, ...(args.include_text && { text_lines: [] }), ...frame });
+            if (deferTurboRender) {
+              return new Promise(resolve => turboRenders.push({ args, release: frame => resolve(render(frame)) }));
+            }
+            turboRenders.push({ args });
+            return render({});
+          }
           if (args.action === "resolve_insert_anchor") {
             insertLookups.push(args);
             if ((apiVersion ?? 1) < 2 && "selected_text" in args) {
@@ -249,7 +259,7 @@ function mockMcp({ apiVersion, theme = "light", turbo = false, wordBox = [40, 45
     return error(`Unexpected mock request: ${label}`);
   }
 
-  return { reply, directEdits, insertLookups, insertions, turboRequests, historyRequests, unexpected, lookups, annotations, annotationMutations,
+  return { reply, directEdits, insertLookups, insertions, turboRequests, turboRenders, historyRequests, unexpected, lookups, annotations, annotationMutations,
     remarkActions, messages, messageMetadata, figureEdits, pdfImports, exports, healthChecks, flushes, compiles,
     setHealth: next => { health = next; }, finishFigureEdit: () => finishFigureEdit() };
 }
@@ -1523,7 +1533,8 @@ test("a modeless click edits prose next to a macro while engine health is still 
 test("Turbo typing sends fast band frames, echoes at 0 ms, and settles at 144 DPI", async () => {
   const paragraph = stageAParagraph({ tex: "Sample", box: [40, 45, 88, 58] });
   await withStudio({ apiVersion: 3, turbo: true, paragraph }, async ({ page, app, mock }) => {
-      const point = await pagePoint(app);
+    await app.getByRole("textbox", { name: "页码" }).press("Control+0");
+    const point = await pagePoint(app);
     await page.mouse.click(...point(64, 51));
     const input = app.getByRole("textbox", { name: "原位光标输入" });
     await input.waitFor({ state: "attached" });
@@ -1587,6 +1598,155 @@ const selectionHighlight = "[data-pdf-selection]";
 const metric = text => stageAParagraph({ tex: text, box: sampleBox }).pdf_lines[0];
 const caretTargetX = locator => locator.evaluate(node => new DOMMatrix(node.style.transform).m41);
 
+async function zoomToMaximum(app) {
+  await app.getByLabel("第 1 页", { exact: true }).evaluate(paper => {
+    const box = paper.getBoundingClientRect();
+    for (let step = 0; step < 5; step++) {
+      paper.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, ctrlKey: true, deltaY: -120,
+        clientX: box.left + box.width * 64 / 300, clientY: box.top + box.height * 51 / 400 }));
+    }
+  });
+  await app.getByRole("toolbar", { name: "PDF 导航与缩放" }).getByText("400%", { exact: true }).waitFor();
+}
+
+test("Turbo at 400% types at 288 DPI and settles at 432 DPI", async () => {
+  await withStudio({ apiVersion: 5, turbo: true, paragraph: stageAParagraph({ tex: "Sample", box: sampleBox }) },
+    async ({ page, app, mock }) => {
+      await app.getByRole("textbox", { name: "页码" }).press("Control+0");
+      await zoomToMaximum(app);
+      await page.mouse.click(...(await pagePoint(app))(64, 51));
+      const input = app.locator(stageA);
+      const canvas = app.locator("canvas[data-turbo-dpi]");
+      await input.press("a");
+      await waitUntil(() => mock.turboRequests.length === 1, "full typing frame at 400%");
+      const first = mock.turboRequests[0];
+      assert.deepEqual([first.args.typing, first.args.dpi, first.args.clip_band_raster], [true, 288, false]);
+      first.release({ text_lines: [metric("Samplea")], text_band_bp: [0, 106] });
+      await app.locator('canvas[data-turbo-dpi="288"][data-turbo-strips="0"]').waitFor();
+
+      await input.press("b");
+      await waitUntil(() => mock.turboRequests.length === 2, "same-DPI typing strip");
+      const strip = mock.turboRequests[1];
+      assert.deepEqual([strip.args.dpi, strip.args.clip_band_raster], [288, true]);
+      strip.release({ band_bp: [0, 106], text_lines: [metric("Sampleab")], text_band_bp: [0, 106] });
+      await app.locator('canvas[data-turbo-dpi="288"][data-turbo-strips="1"]').waitFor();
+
+      await waitUntil(() => mock.turboRequests.length === 3, "sharp idle settle");
+      const settle = mock.turboRequests[2];
+      assert.deepEqual([settle.args.typing, settle.args.dpi, settle.args.include_text], [false, 432, true]);
+      assert.equal(settle.args.clip_band_bp, undefined);
+      settle.release({ text_lines: [metric("Sampleab")] });
+      await app.locator('canvas[data-turbo-dpi="432"][data-turbo-strips="0"]').waitFor();
+      assert.equal(mock.turboRenders.length, 0, "the draft settles without a competing zoom render");
+
+      await input.press("c");
+      await waitUntil(() => mock.turboRequests.length === 4, "new typing frame over a different-DPI base");
+      const next = mock.turboRequests[3];
+      assert.deepEqual([next.args.dpi, next.args.clip_band_raster, next.args.include_band_text], [288, false, true]);
+      next.release({ text_lines: [metric("Sampleabc")], text_band_bp: [0, 106] });
+      await waitUntil(async () => await canvas.getAttribute("data-turbo-dpi") === "288", "new full typing base");
+      assert.equal(await canvas.getAttribute("data-turbo-strips"), "0");
+    });
+});
+
+test("zooming in upgrades a settled 144 DPI Turbo raster and keeps its searchable text", async () => {
+  await withStudio({ apiVersion: 5, turbo: true, deferTurboRender: true, paragraph: stageAParagraph({ tex: "Sample", box: sampleBox }) },
+    async ({ page, app, mock }) => {
+      await app.getByRole("textbox", { name: "页码" }).press("Control+0");
+      await page.mouse.click(...(await pagePoint(app))(64, 51));
+      await app.locator(stageA).press("a");
+      await waitUntil(() => mock.turboRequests.length === 1, "100% typing frame");
+      assert.equal(mock.turboRequests[0].args.dpi, 144);
+      mock.turboRequests[0].release({ text_lines: [metric("Samplea")], text_band_bp: [0, 106] });
+      await waitUntil(() => mock.turboRequests.length === 2, "100% settle");
+      assert.equal(mock.turboRequests[1].args.dpi, 144);
+      mock.turboRequests[1].release({ text_lines: [metric("Samplea")] });
+      const caret = app.locator(visualCaret);
+      await waitUntil(async () => await caret.getAttribute("data-caret-solid") === null, "settled caret at 100%");
+      await app.locator('canvas[data-turbo-dpi="144"]').waitFor();
+
+      await zoomToMaximum(app);
+      await waitUntil(() => mock.turboRenders.length === 1, "debounced zoom upgrade");
+      const { args, release } = mock.turboRenders[0];
+      assert.deepEqual([args.page, args.dpi, args.include_text], [1, 432, false]);
+      await app.locator('canvas[data-turbo-dpi="144"]').waitFor();
+      const png = await caret.evaluate(() => {
+        const raster = document.createElement("canvas");
+        raster.width = 2;
+        raster.height = 3;
+        return raster.toDataURL().split(",")[1];
+      });
+      release({ png_b64: png });
+      const canvas = app.locator('canvas[data-turbo-dpi="432"]');
+      await canvas.waitFor();
+      assert.deepEqual(await canvas.evaluate(node => [node.width, node.height]), [2, 3]);
+      await app.getByRole("button", { name: "文内搜索" }).click();
+      await app.getByRole("textbox", { name: "搜索 PDF 文本…" }).fill("Samplea");
+      await app.getByRole("search").getByText("1/1", { exact: true }).waitFor();
+    });
+});
+
+test("the Stage A caret stays solid through typing and navigation and blinks again at idle", async () => {
+  await withStudio({ apiVersion: 3, turbo: true, paragraph: stageAParagraph({ tex: "Sample", box: sampleBox }) },
+    async ({ page, app, mock }) => {
+      await page.mouse.click(...(await pagePoint(app))(64, 51));
+      const input = app.locator(stageA);
+      const caret = app.locator(visualCaret);
+      const solid = () => caret.getAttribute("data-caret-solid");
+      const animation = () => caret.evaluate(node => getComputedStyle(node).animationName);
+      await caret.waitFor();
+      assert.equal(await solid(), "true", "initial placement");
+      await waitUntil(async () => await solid() === null, "idle caret after placement");
+      assert.equal(await animation(), "pdf-caret-blink");
+
+      await input.press("a");
+      await waitUntil(() => mock.turboRequests.length === 1, "held typing frame");
+      await pause(575);
+      assert.equal(await solid(), "true", "pending echo holds the caret past the activity timer");
+      assert.equal(await animation(), "none");
+      assert.equal(await caret.evaluate(node => getComputedStyle(node).opacity), "1");
+      mock.turboRequests[0].release({ text_lines: [metric("Samplea")] });
+      await waitUntil(async () => await solid() === null, "idle caret after confirmation");
+
+      await input.press("ArrowLeft");
+      assert.equal(await solid(), "true", "arrow navigation");
+      await pause(300);
+      await input.press("ArrowLeft");
+      await pause(300);
+      assert.equal(await solid(), "true", "a second arrow resets the idle timer");
+      await waitUntil(async () => await solid() === null, "idle caret after navigation");
+      assert.equal(await animation(), "pdf-caret-blink");
+    });
+});
+
+for (const family of ["KaTeX_Main", "Times New Roman", "Arial"]) {
+  test(`the instant echo matches ${family} ink advances`, async () => {
+    const paragraph = stageAParagraph({ tex: "Sample", box: sampleBox });
+    await withStudio({ apiVersion: 3, turbo: true, paragraph }, async ({ page, app, mock }) => {
+      const paper = app.getByLabel("第 1 页", { exact: true });
+      const line = paragraph.pdf_lines[0];
+      const { xs, loaded } = await paper.evaluate(async (_, { family, text, x0, size }) => {
+        const font = `400 ${size}px "${family}"`;
+        const faces = await document.fonts.load(font, text);
+        const context = document.createElement("canvas").getContext("2d");
+        context.font = font;
+        return { loaded: faces.some(face => face.status === "loaded"),
+          xs: [x0, ...Array.from(text, (_, i) => x0 + context.measureText(text.slice(0, i + 1)).width)] };
+      }, { family, text: line.text, x0: line.x0_bp, size: paragraph.font_size_bp });
+      if (family === "KaTeX_Main") assert.equal(loaded, true, "bundled Computer Modern is loaded");
+      line.char_xs_bp = xs;
+      line.x1_bp = xs.at(-1);
+      line.width_bp = line.x1_bp - line.x0_bp;
+      await page.mouse.click(...(await pagePoint(app))(60, 51));
+      await app.locator(stageA).press("a");
+      const echo = app.locator(echoStrip).locator("text").first();
+      assert.equal(await echo.evaluate(node => node.style.fontFamily.split(",")[0].replaceAll('"', "")), family);
+      await waitUntil(() => mock.turboRequests.length === 1, "typing request after the echo");
+      mock.turboRequests[0].release({ text_lines: [metric("Samplea")] });
+    });
+  });
+}
+
 test("typing test input keeps the painted caret at each Turbo glyph edge before settle", async () => {
   const original = "Sample";
   const paragraph = stageAParagraph({ tex: original, box: sampleBox });
@@ -1641,6 +1801,7 @@ test("plain Enter splits Stage A prose in a full Turbo frame and Ctrl+Z rejoins 
     source = original;
     return { text_lines: base.pdf_lines, structural_change: true, invalidate_after_page: 1 };
   } }, async ({ page, app, mock }) => {
+    await app.getByRole("textbox", { name: "页码" }).press("Control+0");
     await page.mouse.click(...(await pagePoint(app))(65, 51));
     const input = app.locator(stageA);
     const caret = app.locator(visualCaret);
@@ -1709,9 +1870,6 @@ test("a stalled Turbo echo stops covering the PDF and a settled or blurred edito
     await page.clock.pauseAt(new Date(Date.now() + 100));
     await page.keyboard.press("x");
     const echo = app.locator(echoStrip);
-    const glyph = echo.locator("text").first();
-    assert.match(await glyph.evaluate(node => getComputedStyle(node).fontFamily), /^"?KaTeX_Main"?[, ]/);
-    assert.equal(await glyph.evaluate(node => node.ownerDocument.fonts.check("12px KaTeX_Main")), true);
     const dotted = echo.locator('text[style*="dotted"]');
     await page.clock.runFor(150);
     assert.equal(await dotted.count(), 0, "typing at 150 ms has no dotted underline");
@@ -1724,7 +1882,9 @@ test("a stalled Turbo echo stops covering the PDF and a settled or blurred edito
     mock.turboRequests[0].release({});
     await waitUntil(() => mock.turboRequests.length === 2, "text geometry after a slow edit");
     mock.turboRequests[1].release({ text_lines: [metric("Samplex")] });
-    await waitUntil(async () => await app.locator(visualCaret).getAttribute("data-stage-a-char") === "7", "settled x");
+    const caret = app.locator(visualCaret);
+    await waitUntil(async () => await caret.getAttribute("data-caret-solid") === null, "idle after the confirmed x");
+    assert.equal(await caret.getAttribute("data-stage-a-char"), "7");
     await page.keyboard.press("y");
     await echo.locator('text[style*="dotted"]').waitFor();
     await app.locator("[data-page]").focus();

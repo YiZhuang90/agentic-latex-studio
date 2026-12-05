@@ -8,7 +8,7 @@ import {
   Underline,
   X,
 } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from "react";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
@@ -413,6 +413,20 @@ const TURBO_UNESCAPES = new Map(Object.entries(TURBO_ESCAPES).map(([glyph, tex])
 
 export function turboProseText(text: string, lineEnding = "\n") {
   return text.replace(/\r\n?|\n/g, lineEnding).replace(/[\\~^$&%#_{}]/g, ch => TURBO_ESCAPES[ch]);
+}
+
+export const TURBO_SETTLE_DPI = 144;
+const TURBO_DPI_BUCKETS = [TURBO_SETTLE_DPI, 216, 288, 360, 432, 504, 576];
+
+export function turboDisplayDpi(pageWidthPx: number, pageSizeBp: [number, number], dpr: number): number {
+  const [widthBp, heightBp] = pageSizeBp;
+  if (![pageWidthPx, widthBp, heightBp, dpr].every(value => Number.isFinite(value) && value > 0)) {
+    return TURBO_SETTLE_DPI;
+  }
+  const raw = Math.round(pageWidthPx * dpr * 72 / Math.max(1, widthBp));
+  const maxByPixels = Math.floor(72 * Math.sqrt(16_000_000 / Math.max(1, widthBp * heightBp)));
+  const ceiling = Math.max(TURBO_SETTLE_DPI, Math.min(576, maxByPixels));
+  return Math.min(ceiling, TURBO_DPI_BUCKETS.find(dpi => dpi >= raw) ?? ceiling);
 }
 
 export type PdfCaret = { lineIdx: number; charIdx: number };
@@ -1164,8 +1178,11 @@ export function CrossRefEditor({
 }
 
 const STAGE_A_NAV_KEYS = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"]);
-const ECHO_SERIF = '"KaTeX_Main", "Computer Modern", "Times New Roman", serif';
+const ECHO_CM = '"KaTeX_Main", "Computer Modern", serif';
+const ECHO_TIMES = '"Times New Roman", Times, Georgia, serif';
+const ECHO_SANS = 'Arial, Helvetica, "Liberation Sans", sans-serif';
 const ECHO_PENDING_MS = 450;
+const CARET_SOLID_MS = 550;
 const CARET_GLIDE = "transform 60ms cubic-bezier(0.22, 1, 0.36, 1)";
 let echoMeasure: CanvasRenderingContext2D | null | undefined;
 
@@ -1184,10 +1201,10 @@ function measureEcho(text: string, font: string) {
 
 type EchoTypeface = { font: string; scale: number; size: number };
 
-/** Calibrate the bundled Computer Modern face to the line's real advances. */
+/** Match the echo face and scale to the line's real ink advances. */
 function echoTypeface(anchor: ParagraphEditAnchor, line: PdfLineMetric | undefined): EchoTypeface {
   const size = anchor.font_size_bp;
-  const font = `${anchor.font_style === "italic" ? "italic " : ""}${anchor.font_weight === "bold" ? 700 : 400} ${size}px ${ECHO_SERIF}`;
+  const style = `${anchor.font_style === "italic" ? "italic " : ""}${anchor.font_weight === "bold" ? 700 : 400} ${size}px`;
   const chars = Array.from(line?.text ?? "");
   const xs = line?.char_xs_bp;
   let ink = "";
@@ -1200,8 +1217,24 @@ function echoTypeface(anchor: ParagraphEditAnchor, line: PdfLineMetric | undefin
       }
     });
   }
-  const measured = ink ? measureEcho(ink, font) : 0;
-  return { font, size, scale: measured > 0 ? Math.min(1.25, Math.max(0.8, width / measured)) : 1 };
+  let font = `${style} ${ECHO_CM}`;
+  let scale = 1;
+  let bestError = Infinity;
+  if (ink) {
+    for (const family of [ECHO_CM, ECHO_TIMES, ECHO_SANS]) {
+      const candidate = `${style} ${family}`;
+      const measured = measureEcho(ink, candidate);
+      if (!(measured > 0)) continue;
+      const ratio = width / measured;
+      const error = Math.abs(Math.log(ratio));
+      if (error < bestError) {
+        bestError = error;
+        font = candidate;
+        scale = Math.min(1.25, Math.max(0.8, ratio));
+      }
+    }
+  }
+  return { font, size, scale };
 }
 
 type EchoOp = { n: number; action: StageAEdit; at: number };
@@ -1314,9 +1347,21 @@ export function InstantProseEditor({
   // Apply a confirmed caret in the same commit as the new canvas, before React runs any effects.
   if (placement.turboCaret !== turboCaret) setPlacement({ caret: turboCaret ?? placement.caret, turboCaret, glide: false });
   const stageACaret = placement.caret;
+  const [caretActive, setCaretActive] = useState(true);
+  const caretTimer = useRef<number | undefined>(undefined);
+  const holdCaretSolid = useCallback(() => {
+    window.clearTimeout(caretTimer.current);
+    setCaretActive(true);
+    caretTimer.current = window.setTimeout(() => setCaretActive(false), CARET_SOLID_MS);
+  }, []);
+  useLayoutEffect(() => {
+    holdCaretSolid();
+    return () => window.clearTimeout(caretTimer.current);
+  }, [holdCaretSolid, turboCaret]);
   // Handlers read the caret through this ref so replayed keys see each other's moves.
   const caretRef = useRef(stageACaret);
   const placeCaret = (caret: PdfCaret) => {
+    holdCaretSolid();
     caretRef.current = caret;
     setPlacement({ caret, turboCaret, glide: true });
   };
@@ -1422,6 +1467,7 @@ export function InstantProseEditor({
 
   /** Returns true when Turbo echoes the edit, so a later queued caret move must wait again. */
   function editStageA(action: StageAEdit) {
+    holdCaretSolid();
     const handled = onStageAEdit(action, caretRef.current);
     if (typeof handled === "number") {
       const at = performance.now();
@@ -1528,6 +1574,7 @@ export function InstantProseEditor({
       <div
         aria-hidden
         data-stage-a-caret-visual=""
+        data-caret-solid={caretActive || echoPending ? "true" : undefined}
         data-stage-a-char={echo.charIdx}
         style={{
           height: `${caretHeightBp * scale}px`,
